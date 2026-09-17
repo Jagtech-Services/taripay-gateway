@@ -779,3 +779,144 @@ func transactionInfoStatusText(status tari_generated.TransactionStatus) string {
 		return status.String()
 	}
 }
+
+// PollOotleInvoiceFunc matches internal/ootlepay.Client.PollInvoice's exact signature
+// (task brief "Ootle L2 stablecoin/native-resource payment support in
+// taripay-gateway", section 3/4). Passed as a parameter to PollOotleInvoices below —
+// same "pass the external-call func in per call, not stored on Watcher" precedent
+// Reconcile's own GetCompletedByPaymentIDFunc parameter already sets for this package
+// — rather than added to NewWatcher's constructor, which would force every existing
+// 5-arg NewWatcher call site (including every test in this package) to change for a
+// feature most deployments (L1-only merchants) never use. Tests inject a fake so they
+// never touch a real Ootle indexer.
+type PollOotleInvoiceFunc func(ctx context.Context, componentAddress string) (paid bool, heldResources []string, err error)
+
+// PollOotleInvoices is the Ootle L2 polling loop's single pass (task brief section
+// 4): for every non-terminal chain='ootle' invoice (invoice.Store.ListNonTerminalOotle),
+// it calls pollInvoice against that invoice's OotleComponentAddress and applies the
+// task brief's exact status-transition rule:
+//
+//   - paid == true -> StatusConfirmed, reusing fireWebhook (the SAME atomic
+//     status-update + webhook-delivery path handleTransaction's live-stream/Reconcile
+//     callers already use — see confirmOotleInvoice), so an Ootle
+//     confirmation fires exactly the same "payment.confirmed" webhook shape an L1
+//     confirmation does. The Invoice template's `pay()` is an exact-amount match
+//     only (tari-ootle-invoice/src/lib.rs, "no tolerance range" per its own README),
+//     so the confirmed amount is always the invoice's own AmountUTari — there is no
+//     underpaid/overpaid concept on this chain in v1.
+//   - paid == false && len(heldResources) > 0 -> invoice.Store.FlagTrapdoor(inv.ID),
+//     NOT a status change (per the task brief's explicit instruction: money stuck is
+//     a distinct, admin-panel-visible signal, not a new invoice.Status value) and NOT
+//     a webhook (per this dispatch's "What NOT to do" section: no payment.trapdoor
+//     webhook event is added without a project-owner decision).
+//   - paid == false && len(heldResources) == 0 -> no change (still waiting for a
+//     payment).
+//
+// Mirrors Reconcile's own (examined int, err error) shape/semantics: examined counts
+// every non-terminal Ootle invoice looked at regardless of outcome; a per-invoice
+// pollInvoice failure is logged and that invoice skipped (not fatal to the rest of
+// the pass), matching handleTransaction/Reconcile's own "log and keep going"
+// precedent for a single bad read. A non-nil error is only returned for an
+// infra-level failure listing non-terminal Ootle invoices in the first place
+// (ListNonTerminalOotle).
+//
+// NOTE (this dispatch's confirmed open question, cited in internal/ootlepay's own
+// package doc comment): pollInvoice's real implementation (ootlepay.Client.PollInvoice)
+// currently always reports paid=false — a confirmed github.com/tari-project/ootle-go
+// v0.2.0 API gap, not a bug in this method — so in practice, until that upstream gap
+// is resolved, this loop will only ever flag trapdoors, never auto-confirm an Ootle
+// invoice. This method's own logic is written against the FULL documented contract
+// above regardless, so it needs no changes once that gap is closed upstream — see
+// this package's own tests, which exercise the paid==true path directly via a fake
+// pollInvoice.
+func (w *Watcher) PollOotleInvoices(ctx context.Context, pollInvoice PollOotleInvoiceFunc) (int, error) {
+	invoices, err := w.invoiceStore.ListNonTerminalOotle(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("eventwatcher: poll ootle invoices: list non-terminal ootle invoices: %w", err)
+	}
+
+	examined := 0
+	for _, inv := range invoices {
+		if ctx.Err() != nil {
+			return examined, ctx.Err()
+		}
+		examined++
+
+		if inv.OotleComponentAddress == nil || *inv.OotleComponentAddress == "" {
+			log.Printf("eventwatcher: poll ootle invoices: invoice %s has chain=ootle but no ootle_component_address, skipping", inv.ID)
+			continue
+		}
+		componentAddress := *inv.OotleComponentAddress
+
+		paid, heldResources, err := pollInvoice(ctx, componentAddress)
+		if err != nil {
+			log.Printf("eventwatcher: poll ootle invoices: poll component %s (invoice %s): %v (skipping)", componentAddress, inv.ID, err)
+			continue
+		}
+
+		switch {
+		case paid:
+			if err := w.confirmOotleInvoice(ctx, inv.ID, componentAddress); err != nil {
+				log.Printf("eventwatcher: poll ootle invoices: confirm invoice %s: %v (skipping)", inv.ID, err)
+			}
+		case len(heldResources) > 0:
+			if err := w.invoiceStore.FlagTrapdoor(ctx, inv.ID); err != nil {
+				log.Printf("eventwatcher: poll ootle invoices: flag trapdoor for invoice %s: %v", inv.ID, err)
+			}
+		default:
+			// No change: still waiting for a payment, nothing held.
+		}
+	}
+	return examined, nil
+}
+
+// confirmOotleInvoice marks an Ootle invoice paid in full, the same way an L1
+// payment does: under the invoice's row lock, in one database transaction, it
+// records the payment in the ledger (keyed on the invoice's component address, so a
+// repeated poll never counts it twice), sets the status to confirmed and queues
+// "payment.confirmed". The Invoice template only reports paid for an exact-amount
+// payment, so the amount recorded is the invoiced amount. An invoice that has been
+// closed in the meantime is left alone apart from the ledger entry.
+func (w *Watcher) confirmOotleInvoice(ctx context.Context, id uuid.UUID, componentAddress string) error {
+	tx, err := w.invoiceStore.Pool().Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	inv, err := w.invoiceStore.GetByIDForUpdateTx(ctx, tx, id)
+	if err != nil {
+		return fmt.Errorf("lookup invoice: %w", err)
+	}
+	total, alreadyConfirmed, err := w.invoiceStore.RecordTransactionTx(ctx, tx, inv.ID, componentAddress, inv.AmountUTari, invoice.StatusConfirmed, "ootle invoice component paid", time.Time{})
+	if err != nil {
+		return fmt.Errorf("record payment: %w", err)
+	}
+
+	var delivery *webhook.Delivery
+	switch {
+	case isTerminalStatus(inv.Status):
+		if !alreadyConfirmed {
+			log.Printf("eventwatcher: PAYMENT ON CLOSED INVOICE: ootle invoice %s (order_ref=%s, status=%q) was paid on-chain (component %s) after it was closed — recorded, status unchanged, firing %s", inv.ID, inv.OrderRef, inv.Status, componentAddress, EventPaymentLate)
+			if delivery, err = w.queueWebhook(ctx, tx, inv, inv.Status, EventPaymentLate, componentAddress, total, nil); err != nil {
+				return err
+			}
+		}
+	default:
+		now := time.Now().UTC()
+		if err := w.invoiceStore.UpdateStatusTx(ctx, tx, inv.ID, invoice.StatusConfirmed, &now); err != nil {
+			return fmt.Errorf("update status: %w", err)
+		}
+		if delivery, err = w.queueWebhook(ctx, tx, inv, invoice.StatusConfirmed, EventPaymentConfirmed, componentAddress, total, &now); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit tx: %w", err)
+	}
+	if delivery != nil {
+		w.attemptAll(ctx, []*webhook.Delivery{delivery})
+	}
+	return nil
+}
