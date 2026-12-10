@@ -197,21 +197,14 @@ func main() {
 	}
 
 	// Wire the real walletGRPC.GetPaymentIdAddress as invoice.Store's address
-	// resolver, adapting its richer response down to the single base58 address
-	// string this repo persists. We use InteractiveAddressBase58 rather than the
-	// one-sided variant: an invoice payment is expected to be sent while this
-	// merchant's own wallet daemon is online to receive it (that's the whole premise
-	// of a self-hosted, always-running gateway per AGENTS.md's deployment model), so
-	// there is no reason to prefer the one-sided-only address form here.
+	// resolver — see invoiceAddress for which of the returned address forms an
+	// invoice hands out.
 	resolveAddress := func(paymentID string) (string, error) {
 		resp, err := walletGRPC.GetPaymentIdAddress(paymentID)
 		if err != nil {
 			return "", fmt.Errorf("walletGRPC.GetPaymentIdAddress: %w", err)
 		}
-		if resp.GetInteractiveAddressBase58() == "" {
-			return "", fmt.Errorf("walletGRPC.GetPaymentIdAddress: empty interactive address for payment_id %s", paymentID)
-		}
-		return resp.GetInteractiveAddressBase58(), nil
+		return invoiceAddress(resp, paymentID)
 	}
 
 	invoiceStore := invoice.NewStore(database.Pool, resolveAddress)
@@ -265,6 +258,21 @@ func main() {
 		log.Fatalf("gateway: %v", err)
 	}
 	log.Printf("gateway: shutting down")
+}
+
+// invoiceAddress picks the address an invoice hands to the payer out of
+// walletGRPC.GetPaymentIdAddress's response: the ONE-SIDED base58 address, which has
+// the invoice's payment ID embedded (an integrated address). Project-owner decision
+// (Alex, 2026-12-10): invoices use the one-sided integrated address, not the
+// interactive one this gateway originally handed out. Returns an error rather than
+// an empty address if the wallet did not supply one, so no invoice is ever created
+// without somewhere to pay.
+func invoiceAddress(resp *tari_generated.GetCompleteAddressResponse, paymentID string) (string, error) {
+	address := resp.GetOneSidedAddressBase58()
+	if address == "" {
+		return "", fmt.Errorf("walletGRPC.GetPaymentIdAddress: empty one-sided address for payment_id %s", paymentID)
+	}
+	return address, nil
 }
 
 // checkWebhookConfig resolves the combined webhook-callback-URL/HMAC-secret startup
