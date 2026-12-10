@@ -48,7 +48,7 @@ func setupTestServer(t *testing.T, resolveErr error) *httptest.Server {
 	t.Cleanup(pool.Close)
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -411,7 +411,7 @@ func TestGetInvoice_DBErrorDoesNotLeakDetail(t *testing.T) {
 	t.Cleanup(pool.Close)
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -534,7 +534,7 @@ func TestHealth_WalletUnreachableReturns503(t *testing.T) {
 	t.Cleanup(pool.Close)
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -593,7 +593,7 @@ func TestHealth_DBUnreachableReturns503(t *testing.T) {
 	}
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -658,7 +658,7 @@ func setupAdminServer(t *testing.T) *admin.Server {
 	t.Cleanup(pool.Close)
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -776,7 +776,7 @@ func setupWebhookStore(t *testing.T) *webhook.Store {
 	t.Cleanup(pool.Close)
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -841,7 +841,7 @@ func TestRunTTLSweepLoop_StopsOnContextCancellation(t *testing.T) {
 	t.Cleanup(pool.Close)
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {

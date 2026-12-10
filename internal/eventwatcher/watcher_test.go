@@ -40,7 +40,7 @@ func setupStores(t *testing.T) (*invoice.Store, *webhook.Store) {
 	t.Cleanup(pool.Close)
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -604,9 +604,8 @@ func TestRun_TerminalStatusGuard_ConfirmedIgnoresLaterRejectedEvent(t *testing.T
 
 // TestRun_TerminalStatusGuard_RejectedIgnoresLaterConfirmedEvent covers the reverse
 // direction: a rejected (terminal) invoice must not be "revived" to confirmed by a
-// later event, and — critically — AddReceivedAmount must not even run for it (the
-// terminal check happens before any amount accumulation), so AmountReceivedUTari
-// stays untouched too.
+// later event and no webhook fires for it. The confirmed funds ARE recorded in the
+// ledger, though, so AmountReceivedUTari shows the merchant that money arrived.
 func TestRun_TerminalStatusGuard_RejectedIgnoresLaterConfirmedEvent(t *testing.T) {
 	invoiceStore, webhookStore := setupStores(t)
 	ctx := context.Background()
@@ -637,8 +636,8 @@ func TestRun_TerminalStatusGuard_RejectedIgnoresLaterConfirmedEvent(t *testing.T
 	if got.ConfirmedAt != nil {
 		t.Errorf("ConfirmedAt = %v, want nil (invoice never actually confirmed)", got.ConfirmedAt)
 	}
-	if got.AmountReceivedUTari != 0 {
-		t.Errorf("AmountReceivedUTari = %d, want 0 (AddReceivedAmount must not run for a terminal invoice)", got.AmountReceivedUTari)
+	if got.AmountReceivedUTari != 1000 {
+		t.Errorf("AmountReceivedUTari = %d, want 1000 (a confirmed payment to a terminal invoice must still be recorded)", got.AmountReceivedUTari)
 	}
 
 	if got := spy.callCount(); got != 1 {
@@ -654,13 +653,11 @@ func TestRun_TerminalStatusGuard_RejectedIgnoresLaterConfirmedEvent(t *testing.T
 	}
 }
 
-// TestUpdateStatusAndCreateDelivery_AtomicRollbackOnDeliveryFailure proves the
-// webhook-delivery-reliability fix (task brief part 2, item 1) is actually atomic —
-// not just "both steps sequentially attempted" — by forcing the delivery-row-creation
-// step to fail (a deliberately malformed payload that fails webhook_deliveries'
-// payload::jsonb cast) and confirming the invoice's status update was ALSO rolled
-// back, not left committed.
-func TestUpdateStatusAndCreateDelivery_AtomicRollbackOnDeliveryFailure(t *testing.T) {
+// TestApplyTransaction_RollsBackEverythingOnDeliveryRowFailure proves the ledger
+// write, the received total, the status update and the delivery row really are one
+// atomic unit: the delivery-row insert is forced to fail (the webhook_deliveries
+// table is dropped), and nothing else may be left committed.
+func TestApplyTransaction_RollsBackEverythingOnDeliveryRowFailure(t *testing.T) {
 	invoiceStore, webhookStore := setupStores(t)
 	ctx := context.Background()
 
@@ -668,23 +665,20 @@ func TestUpdateStatusAndCreateDelivery_AtomicRollbackOnDeliveryFailure(t *testin
 	if err != nil {
 		t.Fatalf("create invoice: %v", err)
 	}
-	if inv.Status != invoice.StatusPending {
-		t.Fatalf("precondition: invoice.Status = %q, want %q", inv.Status, invoice.StatusPending)
+
+	if _, err := invoiceStore.Pool().Exec(ctx, `DROP TABLE webhook_deliveries`); err != nil {
+		t.Fatalf("drop webhook_deliveries: %v", err)
 	}
 
 	spy := &spySender{}
 	w := NewWatcher(invoiceStore, webhookStore, spy, "https://merchant.example/webhook", nil)
 
-	now := time.Now().UTC()
-	// Deliberately malformed JSON: webhook_deliveries.payload is a jsonb column, and
-	// createDelivery's INSERT casts the payload string via an explicit ::jsonb cast
-	// — invalid JSON makes that cast fail inside the SAME transaction as the
-	// invoice UPDATE that ran just before it, exercising exactly the failure mode
-	// this fix guards against (a delivery-row-creation failure after the status
-	// update would otherwise already have committed).
-	_, err = w.updateStatusAndCreateDelivery(ctx, inv.ID, invoice.StatusConfirmed, &now, []byte("this is not valid json"))
+	delivery, err := w.applyTransaction(ctx, inv.PaymentID, "tx-1", "Mined Confirmed", 1000)
 	if err == nil {
-		t.Fatal("updateStatusAndCreateDelivery() error = nil, want a non-nil error from the malformed-payload delivery-row insert")
+		t.Fatal("applyTransaction() error = nil, want a non-nil error from the failed delivery-row insert")
+	}
+	if delivery != nil {
+		t.Errorf("applyTransaction() delivery = %v, want nil", delivery)
 	}
 
 	got, err := invoiceStore.GetByID(ctx, inv.ID)
@@ -692,21 +686,245 @@ func TestUpdateStatusAndCreateDelivery_AtomicRollbackOnDeliveryFailure(t *testin
 		t.Fatalf("GetByID() error = %v", err)
 	}
 	if got.Status != invoice.StatusPending {
-		t.Errorf("Status = %q, want %q (the failed delivery-row insert must have rolled back the status update too — not just been sequentially attempted)", got.Status, invoice.StatusPending)
+		t.Errorf("Status = %q, want %q (status update must have been rolled back)", got.Status, invoice.StatusPending)
 	}
 	if got.ConfirmedAt != nil {
-		t.Errorf("ConfirmedAt = %v, want nil (status update must have been rolled back)", got.ConfirmedAt)
+		t.Errorf("ConfirmedAt = %v, want nil", got.ConfirmedAt)
 	}
-
-	deliveries, err := webhookStore.ListRecent(ctx, 10)
-	if err != nil {
-		t.Fatalf("ListRecent() error = %v", err)
+	if got.AmountReceivedUTari != 0 {
+		t.Errorf("AmountReceivedUTari = %d, want 0 (received total must have been rolled back)", got.AmountReceivedUTari)
 	}
-	if len(deliveries) != 0 {
-		t.Errorf("len(deliveries) = %d, want 0 (the failed insert must not have left a partial delivery row either)", len(deliveries))
+	if n := ledgerRowCount(t, invoiceStore, inv); n != 0 {
+		t.Errorf("ledger rows = %d, want 0 (ledger write must have been rolled back)", n)
 	}
 	if spy.callCount() != 0 {
-		t.Errorf("spy.callCount() = %d, want 0 (Attempt/Send must never be reached when the atomic commit itself failed)", spy.callCount())
+		t.Errorf("spy.callCount() = %d, want 0", spy.callCount())
+	}
+}
+
+// ledgerRowCount returns how many invoice_transactions rows exist for inv.
+func ledgerRowCount(t *testing.T, invoiceStore *invoice.Store, inv *invoice.Invoice) int {
+	t.Helper()
+	var n int
+	if err := invoiceStore.Pool().QueryRow(context.Background(), `SELECT count(*) FROM invoice_transactions WHERE invoice_id = $1`, inv.ID).Scan(&n); err != nil {
+		t.Fatalf("count ledger rows: %v", err)
+	}
+	return n
+}
+
+// ---- ledger / double-counting tests ----
+
+// TestRun_RepeatedConfirmedEventForSameTxDoesNotDoubleCount: the wallet emitting
+// "Mined Confirmed" twice for the same underpaying transaction must not turn an
+// underpaid invoice into a confirmed one.
+func TestRun_RepeatedConfirmedEventForSameTxDoesNotDoubleCount(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+
+	inv, err := invoiceStore.Create(ctx, "order-dup-event", 5000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+
+	events := []*tari_generated.TransactionEventResponse{
+		inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "7001", 2500),
+		inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "7001", 2500),
+		inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "7001", 2500),
+	}
+	spy := &spySender{}
+	w := NewWatcher(invoiceStore, webhookStore, spy, "https://merchant.example/webhook", fakeEventSource(events))
+	if err := w.Run(ctx); err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+
+	got, err := invoiceStore.GetByID(ctx, inv.ID)
+	if err != nil {
+		t.Fatalf("GetByID() error = %v", err)
+	}
+	if got.Status != invoice.StatusUnderpaid {
+		t.Errorf("Status = %q, want %q (one 2500 payment against a 5000 invoice)", got.Status, invoice.StatusUnderpaid)
+	}
+	if got.AmountReceivedUTari != 2500 {
+		t.Errorf("AmountReceivedUTari = %d, want 2500", got.AmountReceivedUTari)
+	}
+	if got := spy.callCount(); got != 1 {
+		t.Errorf("spy.callCount() = %d, want 1 (one payment.underpaid, nothing for the repeats)", got)
+	}
+}
+
+// TestReconcile_RepeatedPassesDoNotDoubleCount is the payment-bypass regression
+// test: an underpaid invoice must stay underpaid, with the same received total, no
+// matter how many times Reconcile re-reads the same transaction from the wallet
+// (it runs on every gateway start and every stream reconnect).
+func TestReconcile_RepeatedPassesDoNotDoubleCount(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+
+	inv, err := invoiceStore.Create(ctx, "order-reconcile-repeat", 5000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+
+	getCompleted := func(paymentID string) ([]*tari_generated.TransactionInfo, error) {
+		return []*tari_generated.TransactionInfo{
+			inboundCompletedTxn(tari_generated.TransactionStatus_TRANSACTION_STATUS_MINED_CONFIRMED, 7002, 2500),
+		}, nil
+	}
+	spy := &spySender{}
+	w := NewWatcher(invoiceStore, webhookStore, spy, "https://merchant.example/webhook", nil)
+
+	for i := 0; i < 4; i++ {
+		if _, err := w.Reconcile(ctx, getCompleted); err != nil {
+			t.Fatalf("Reconcile() pass %d error = %v", i+1, err)
+		}
+	}
+
+	got, err := invoiceStore.GetByID(ctx, inv.ID)
+	if err != nil {
+		t.Fatalf("GetByID() error = %v", err)
+	}
+	if got.Status != invoice.StatusUnderpaid {
+		t.Errorf("Status = %q, want %q after 4 reconcile passes over one 2500 payment", got.Status, invoice.StatusUnderpaid)
+	}
+	if got.AmountReceivedUTari != 2500 {
+		t.Errorf("AmountReceivedUTari = %d, want 2500", got.AmountReceivedUTari)
+	}
+	if n := ledgerRowCount(t, invoiceStore, inv); n != 1 {
+		t.Errorf("ledger rows = %d, want 1", n)
+	}
+	if got := spy.callCount(); got != 1 {
+		t.Errorf("spy.callCount() = %d, want 1", got)
+	}
+}
+
+// TestReconcile_AfterLiveEventForSameTxDoesNotDoubleCount: a transaction first seen
+// on the live stream (string tx_id) and then re-read by Reconcile (uint64 tx_id) is
+// the same ledger row, and a genuine second transaction still tops the invoice up.
+func TestReconcile_AfterLiveEventForSameTxDoesNotDoubleCount(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+
+	inv, err := invoiceStore.Create(ctx, "order-live-then-reconcile", 5000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+
+	spy := &spySender{}
+	live := []*tari_generated.TransactionEventResponse{
+		inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "7003", 2500),
+	}
+	w := NewWatcher(invoiceStore, webhookStore, spy, "https://merchant.example/webhook", fakeEventSource(live))
+	if err := w.Run(ctx); err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+
+	history := []*tari_generated.TransactionInfo{
+		inboundCompletedTxn(tari_generated.TransactionStatus_TRANSACTION_STATUS_MINED_CONFIRMED, 7003, 2500),
+	}
+	getCompleted := func(paymentID string) ([]*tari_generated.TransactionInfo, error) { return history, nil }
+
+	if _, err := w.Reconcile(ctx, getCompleted); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	got, err := invoiceStore.GetByID(ctx, inv.ID)
+	if err != nil {
+		t.Fatalf("GetByID() error = %v", err)
+	}
+	if got.Status != invoice.StatusUnderpaid || got.AmountReceivedUTari != 2500 {
+		t.Fatalf("after reconcile of the same tx: Status = %q, AmountReceivedUTari = %d, want %q, 2500", got.Status, got.AmountReceivedUTari, invoice.StatusUnderpaid)
+	}
+
+	// A real top-up transaction appears in wallet history.
+	history = append(history, inboundCompletedTxn(tari_generated.TransactionStatus_TRANSACTION_STATUS_MINED_CONFIRMED, 7004, 2500))
+	if _, err := w.Reconcile(ctx, getCompleted); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	got, err = invoiceStore.GetByID(ctx, inv.ID)
+	if err != nil {
+		t.Fatalf("GetByID() error = %v", err)
+	}
+	if got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 5000 {
+		t.Errorf("after top-up: Status = %q, AmountReceivedUTari = %d, want %q, 5000", got.Status, got.AmountReceivedUTari, invoice.StatusConfirmed)
+	}
+	if got := spy.callCount(); got != 2 {
+		t.Errorf("spy.callCount() = %d, want 2 (payment.underpaid, then payment.confirmed)", got)
+	}
+}
+
+// TestRun_StaleStatusForConfirmedTxDoesNotRegressInvoice: once a transaction is
+// confirmed in the ledger, a later non-confirmed status for that same transaction
+// must not move an underpaid invoice backwards or reject it.
+func TestRun_StaleStatusForConfirmedTxDoesNotRegressInvoice(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+
+	inv, err := invoiceStore.Create(ctx, "order-stale-status", 5000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+
+	events := []*tari_generated.TransactionEventResponse{
+		inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "7005", 2500),
+		inboundEventWithAmount(inv.PaymentID, "Mined Unconfirmed", "7005", 2500),
+		inboundEventWithAmount(inv.PaymentID, "Rejected", "7005", 2500),
+	}
+	spy := &spySender{}
+	w := NewWatcher(invoiceStore, webhookStore, spy, "https://merchant.example/webhook", fakeEventSource(events))
+	if err := w.Run(ctx); err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+
+	got, err := invoiceStore.GetByID(ctx, inv.ID)
+	if err != nil {
+		t.Fatalf("GetByID() error = %v", err)
+	}
+	if got.Status != invoice.StatusUnderpaid {
+		t.Errorf("Status = %q, want %q", got.Status, invoice.StatusUnderpaid)
+	}
+	if got.AmountReceivedUTari != 2500 {
+		t.Errorf("AmountReceivedUTari = %d, want 2500", got.AmountReceivedUTari)
+	}
+	if got := spy.callCount(); got != 1 {
+		t.Errorf("spy.callCount() = %d, want 1", got)
+	}
+}
+
+// TestRun_PaymentAfterSweepExpiryIsRecorded: an invoice already expired by the TTL
+// sweep stays expired and fires no webhook when a payment later confirms, but the
+// funds are recorded against it.
+func TestRun_PaymentAfterSweepExpiryIsRecorded(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+
+	inv, err := invoiceStore.Create(ctx, "order-paid-after-expiry", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	if err := invoiceStore.UpdateStatus(ctx, inv.ID, invoice.StatusExpired, nil); err != nil {
+		t.Fatalf("expire invoice: %v", err)
+	}
+
+	events := []*tari_generated.TransactionEventResponse{
+		inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "7006", 1000),
+	}
+	spy := &spySender{}
+	w := NewWatcher(invoiceStore, webhookStore, spy, "https://merchant.example/webhook", fakeEventSource(events))
+	if err := w.Run(ctx); err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+
+	got, err := invoiceStore.GetByID(ctx, inv.ID)
+	if err != nil {
+		t.Fatalf("GetByID() error = %v", err)
+	}
+	if got.Status != invoice.StatusExpired {
+		t.Errorf("Status = %q, want %q", got.Status, invoice.StatusExpired)
+	}
+	if got.AmountReceivedUTari != 1000 {
+		t.Errorf("AmountReceivedUTari = %d, want 1000 (payment to an expired invoice must be recorded)", got.AmountReceivedUTari)
+	}
+	if got := spy.callCount(); got != 0 {
+		t.Errorf("spy.callCount() = %d, want 0", got)
 	}
 }
 

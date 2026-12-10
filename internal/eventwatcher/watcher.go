@@ -13,8 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
-
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
@@ -223,11 +221,7 @@ func (w *Watcher) Run(ctx context.Context) error {
 
 // handleEvent processes a single live-stream transaction event: filters to inbound
 // events, then normalizes it down to handleTransaction's plain
-// (paymentID, txID, status, amount) shape and calls that shared core logic. This
-// function's own body is now ONLY the TransactionEventResponse-specific adapter
-// step — see handleTransaction's doc comment for why the actual status-mapping/
-// amount-check/terminal-guard/webhook decision logic lives there instead, shared
-// with Reconcile's historical-transaction path.
+// (paymentID, txID, status, amount) shape and calls that shared core logic.
 func (w *Watcher) handleEvent(ctx context.Context, ev *tari_generated.TransactionEventResponse) {
 	if ev == nil || ev.Transaction == nil {
 		log.Printf("eventwatcher: received event with nil Transaction, skipping")
@@ -255,249 +249,190 @@ func (w *Watcher) handleEvent(ctx context.Context, ev *tari_generated.Transactio
 	w.handleTransaction(ctx, paymentID, txn.TxId, txn.Status, txn.Amount)
 }
 
-// handleTransaction is the shared core "given a payment_id-correlated status +
-// amount, decide the new invoice state and possibly fire a webhook" logic —
-// factored out of what used to be handleEvent's entire body (task brief part 1's
-// prerequisite refactor) so there is exactly ONE implementation of this decision,
+// handleTransaction is the shared core "given a payment_id-correlated transaction
+// status + amount, decide the new invoice state and possibly fire a webhook" logic,
 // called from two places: the live event-stream path (handleEvent above, adapting a
 // *tari_generated.TransactionEvent) and the reconciliation path (Reconcile below,
-// adapting a *tari_generated.TransactionInfo). Neither caller duplicates any of this
-// logic — see Reconcile's doc comment for its own adapter step.
+// adapting a *tari_generated.TransactionInfo).
 //
-// status must already be in the same short, space/hyphen-separated wire form
-// mapStatus expects (mapStatus itself is unchanged by this refactor — see that
-// function's doc comment) — transactionInfoStatusText below is the adapter that
-// produces this form from TransactionInfo.Status's long enum-name form.
+// status must already be in the short, space/hyphen-separated wire form mapStatus
+// expects — transactionInfoStatusText below is the adapter that produces this form
+// from TransactionInfo.Status's long enum-name form.
+//
+// All database writes for one transaction happen in applyTransaction, inside a single
+// database transaction; the webhook HTTP send (if any) happens here, after that
+// commit, since an outbound HTTP call has no business holding a database
+// transaction and an invoice row lock open around it.
 func (w *Watcher) handleTransaction(ctx context.Context, paymentID, txID, status string, amount uint64) {
-	inv, err := w.invoiceStore.GetByPaymentID(ctx, paymentID)
+	delivery, err := w.applyTransaction(ctx, paymentID, txID, status, amount)
+	if err != nil {
+		// Nothing was committed (applyTransaction rolls back on any error), so
+		// this event had no effect at all. A later event for the same payment,
+		// or the next Reconcile pass, re-reads the transaction from the wallet
+		// and applies it — safely, since the ledger makes that idempotent.
+		log.Printf("eventwatcher: apply transaction (payment_id=%q, tx_id=%s, status=%q): %v (skipping event)", paymentID, txID, status, err)
+		return
+	}
+	if delivery == nil {
+		return
+	}
+	if err := webhook.Attempt(ctx, w.webhookStore, w.sender, delivery); err != nil {
+		log.Printf("eventwatcher: webhook delivery attempt bookkeeping for invoice %s: %v", delivery.InvoiceID, err)
+	}
+}
+
+// applyTransaction records one wallet transaction against its invoice and applies
+// whatever invoice status transition follows from it, atomically: the ledger upsert,
+// the recomputed received total, the status update, and the pending webhook-delivery
+// row (if a transition happened and a callback URL is configured) all commit
+// together or not at all. The invoice row is locked (SELECT ... FOR UPDATE) for the
+// duration, so events for the same invoice are serialized and the TTL sweep cannot
+// change the invoice's status between the decision and the write.
+//
+// Returns the delivery row to attempt, or nil if there is nothing to send.
+//
+// Received-amount accounting goes through the invoice_transactions ledger
+// (invoice.Store.RecordTransactionTx), keyed on tx_id: seeing the same transaction
+// again — a duplicate stream event, or Reconcile re-reading wallet history after a
+// restart/reconnect — never counts its amount twice. Only transactions the wallet
+// reports as confirmed count toward the received total.
+//
+// The ledger is updated even when the invoice is already terminal. The terminal
+// guard still means no status change and no webhook, but a payment that confirms
+// after the invoice expired/was rejected (or a second payment to an already
+// confirmed invoice) is now recorded and reflected in AmountReceivedUTari instead
+// of leaving only a log line.
+func (w *Watcher) applyTransaction(ctx context.Context, paymentID, txID, status string, amount uint64) (*webhook.Delivery, error) {
+	tx, err := w.invoiceStore.Pool().Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin tx: %w", err)
+	}
+	// Rollback is a safe no-op once Commit has succeeded.
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	inv, err := w.invoiceStore.GetByPaymentIDForUpdateTx(ctx, tx, paymentID)
 	if err != nil {
 		if errors.Is(err, invoice.ErrNotFound) {
-			// Could be an event/transaction for an invoice created before this
-			// gateway started, or unrelated wallet activity — not an error.
+			// Could be unrelated wallet activity — not an error.
 			log.Printf("eventwatcher: no invoice found for payment_id %q, skipping (tx_id=%s)", paymentID, txID)
-			return
+			return nil, nil
 		}
-		// A transient DB error on lookup: log and skip this event rather than
-		// crashing the whole watcher loop over one bad read. This does mean a
-		// transient DB blip can silently drop an event's effect — acceptable
-		// for v1 (the wallet will typically emit further events for the same
-		// payment as it progresses through statuses, giving another chance to
-		// pick it up), but flagged here as a known v1 tradeoff.
-		log.Printf("eventwatcher: lookup invoice for payment_id %q: %v (skipping event)", paymentID, err)
-		return
+		return nil, fmt.Errorf("lookup invoice: %w", err)
 	}
 
 	mappedStatus, webhookEvent := mapStatus(status)
 	previousStatus := inv.Status
 
-	// Terminal-state guard (task brief part 1, S2/AI-05 fix): once an invoice has
-	// reached a terminal status (invoice.TerminalStatuses — confirmed, rejected,
-	// expired, cancelled), NO later event may change it, full stop, regardless of
-	// what mapStatus computed for this event. This must run before the
-	// AddReceivedAmount/UpdateStatus/webhook logic below entirely — not just
-	// before UpdateStatus — so a stray re-broadcast/reorg-driven event on an
-	// already-terminal invoice also can't corrupt AmountReceivedUTari's running
-	// total. This is not an error: reorgs and duplicate/stray events are expected
-	// wallet behavior, not a bug in this gateway.
-	if isTerminalStatus(previousStatus) {
-		log.Printf("eventwatcher: invoice %s already in terminal status %q, ignoring post-terminal event (tx_id=%s, computed_status=%q)", inv.ID, previousStatus, txID, mappedStatus)
-		return
+	total, alreadyConfirmed, err := w.invoiceStore.RecordTransactionTx(ctx, tx, inv.ID, txID, amount, mappedStatus, status)
+	if err != nil {
+		return nil, fmt.Errorf("record transaction for invoice %s: %w", inv.ID, err)
 	}
 
-	// newStatus/confirmedAt/amountReceived default to mappedStatus's own verdict
-	// and are only overridden below for the confirmed-vs-underpaid decision (the
-	// C2 fix, task brief part 1). This is deliberately scoped to ONLY the
-	// mapStatus-computed-StatusConfirmed case: a chain-level status downgrade on
-	// a later event (e.g. mapStatus returning StatusRejected) must not re-run
-	// amount accumulation, per the brief's explicit "write this defensively"
-	// instruction.
+	// Terminal-state guard (S2/AI-05): once an invoice has reached a terminal
+	// status (invoice.TerminalStatuses), no later event may change its status or
+	// fire a webhook. The ledger row and received total written above are still
+	// committed.
+	if isTerminalStatus(previousStatus) {
+		if err := tx.Commit(ctx); err != nil {
+			return nil, fmt.Errorf("commit tx: %w", err)
+		}
+		if mappedStatus == invoice.StatusConfirmed && !alreadyConfirmed {
+			log.Printf("eventwatcher: PAYMENT ON TERMINAL INVOICE: invoice %s (payment_id=%s, order_ref=%s, status=%q) received a confirmed transaction (tx_id=%s, %d utari; received total now %d/%d utari) — recorded, status unchanged, no webhook", inv.ID, inv.PaymentID, inv.OrderRef, previousStatus, txID, amount, total, inv.AmountUTari)
+		} else {
+			log.Printf("eventwatcher: invoice %s already in terminal status %q, ignoring post-terminal event (tx_id=%s, computed_status=%q)", inv.ID, previousStatus, txID, mappedStatus)
+		}
+		return nil, nil
+	}
+
+	// This transaction is already confirmed in the ledger and the wallet now
+	// reports it as something else. RecordTransactionTx left the ledger untouched
+	// (see its doc comment: reorg handling is not built yet), and the invoice
+	// must not move backwards (e.g. underpaid -> seen/rejected) on the strength of
+	// a stale or reorg-driven status for funds already counted.
+	if alreadyConfirmed && mappedStatus != invoice.StatusConfirmed {
+		log.Printf("eventwatcher: invoice %s: tx_id=%s is already recorded as confirmed but the wallet now reports %q — ignoring (possible reorg; not handled automatically)", inv.ID, txID, status)
+		return nil, nil
+	}
+
 	newStatus := mappedStatus
 	var confirmedAt *time.Time
-	amountReceived := inv.AmountReceivedUTari
 
 	if mappedStatus == invoice.StatusConfirmed {
-		// Design decision (per the task brief, not reopened here): "received >=
-		// invoiced" is the pass condition. Exact-match would be too strict for
-		// real-world transfer-fee/rounding edge cases; no check at all (the
-		// original C2 bug) let anyone who knew the payment_id confirm an
-		// invoice for an arbitrary, possibly much smaller, amount. Overpayment
-		// is accepted and confirms normally — a merchant can always manually
-		// refund/credit the difference; underpayment does NOT confirm, and
-		// instead lands the invoice in StatusUnderpaid (see that constant's
-		// doc comment) until a later event's cumulative total catches up.
-		//
-		// AddReceivedAmount does an atomic accumulate-and-return rather than a
-		// read-then-write, so the invoice's running total (not just this one
-		// event's amount in isolation) is what's compared below — this is
-		// what lets a second, top-up transfer for the same invoice eventually
-		// push it from underpaid to confirmed.
-		total, err := w.invoiceStore.AddReceivedAmount(ctx, inv.ID, amount)
-		if err != nil {
-			log.Printf("eventwatcher: add received amount for invoice %s: %v", inv.ID, err)
-			return
-		}
-		amountReceived = total
-
+		// "received >= invoiced" is the pass condition (design decision from the
+		// C2 fix, not reopened here): overpayment confirms normally, underpayment
+		// lands in StatusUnderpaid until further confirmed transactions bring the
+		// ledger total up to the invoiced amount.
+		now := time.Now().UTC()
 		switch {
 		case total < inv.AmountUTari:
 			newStatus = invoice.StatusUnderpaid
 			webhookEvent = "payment.underpaid"
-		case time.Now().UTC().After(inv.ExpiresAt):
-			// TTL confirm-time check (task brief part 2, item 2): a periodic
-			// ExpireStale sweep (see cmd/gateway's runTTLSweepLoop) alone can
-			// still lose a race against a payment landing in the exact window
-			// between the invoice's expires_at passing and the next sweep
-			// tick — this check closes that window at the only point that
-			// actually matters, confirm time, rather than relying on sweep
-			// timing alone. A payment that would otherwise confirm but
-			// arrives after expires_at is a genuinely interesting case (a
-			// late payment to an abandoned order) worth its own loud log
-			// line, not a silent drop — the merchant can still see it via
-			// AmountReceivedUTari (already updated by AddReceivedAmount
-			// above) and the invoice's `expired` status through GetByID/
-			// List/the admin UI even though no webhook fires for it.
-			//
-			// Decision (call this out explicitly, not an oversight, per the
-			// task brief): this does NOT introduce a new `payment.late`
-			// webhook event in this pass. Doing so would be a merchant-
-			// plugin-contract change (a new event value the WooCommerce
-			// plugin, built separately, would need to learn to handle), not
-			// just a gateway-internal fix — out of scope here and flagged
-			// for the project owner (Alex) to decide on separately, same
-			// "flag as unconfirmed, don't silently decide it" treatment
-			// AGENTS.md requires for the confirmation-depth/TTL/overpayment-
-			// tolerance defaults.
-			log.Printf("eventwatcher: LATE PAYMENT: invoice %s (payment_id=%s, order_ref=%s) received a confirming amount (%d/%d utari, tx_id=%s) AFTER its expires_at (%s, now %s) — leaving status expired, NOT firing payment.confirmed", inv.ID, inv.PaymentID, inv.OrderRef, total, inv.AmountUTari, txID, inv.ExpiresAt.Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339))
-			if err := w.invoiceStore.UpdateStatus(ctx, inv.ID, invoice.StatusExpired, nil); err != nil {
-				log.Printf("eventwatcher: update status for invoice %s to %q (late payment): %v", inv.ID, invoice.StatusExpired, err)
+		case now.After(inv.ExpiresAt):
+			// TTL confirm-time check: the periodic ExpireStale sweep alone can
+			// lose a race against a payment landing between expires_at passing
+			// and the next sweep tick. The payment is recorded in the ledger
+			// (above); the invoice goes to expired and — unchanged from before,
+			// and still an open decision for the project owner — no webhook
+			// fires for it.
+			log.Printf("eventwatcher: LATE PAYMENT: invoice %s (payment_id=%s, order_ref=%s) received a confirming amount (%d/%d utari, tx_id=%s) AFTER its expires_at (%s, now %s) — setting status expired, NOT firing payment.confirmed", inv.ID, inv.PaymentID, inv.OrderRef, total, inv.AmountUTari, txID, inv.ExpiresAt.Format(time.RFC3339), now.Format(time.RFC3339))
+			if err := w.invoiceStore.UpdateStatusTx(ctx, tx, inv.ID, invoice.StatusExpired, nil); err != nil {
+				return nil, fmt.Errorf("update status to %q (late payment): %w", invoice.StatusExpired, err)
 			}
-			return
+			if err := tx.Commit(ctx); err != nil {
+				return nil, fmt.Errorf("commit tx: %w", err)
+			}
+			return nil, nil
 		default:
-			now := time.Now().UTC()
 			confirmedAt = &now
 		}
 	}
 
 	if previousStatus == newStatus {
-		// No actual transition (e.g. a repeat MINED_CONFIRMED event for an
-		// already-confirmed invoice) — UpdateStatus is harmless/idempotent, but
-		// do NOT refire a webhook for it, and no delivery row is needed, so no
-		// atomicity concern here. This guard applies uniformly to StatusUnderpaid
-		// too (per the task brief): if the same transaction is somehow
-		// re-processed while the invoice is already underpaid, no duplicate
-		// payment.underpaid webhook fires either.
-		if err := w.invoiceStore.UpdateStatus(ctx, inv.ID, newStatus, confirmedAt); err != nil {
-			log.Printf("eventwatcher: update status for invoice %s to %q: %v", inv.ID, newStatus, err)
+		// No status transition (e.g. a repeat event) — commit the ledger write,
+		// fire no webhook.
+		if err := tx.Commit(ctx); err != nil {
+			return nil, fmt.Errorf("commit tx: %w", err)
 		}
-		return
+		return nil, nil
 	}
 
-	w.fireWebhook(ctx, inv, newStatus, webhookEvent, txID, confirmedAt, amountReceived)
-}
+	if err := w.invoiceStore.UpdateStatusTx(ctx, tx, inv.ID, newStatus, confirmedAt); err != nil {
+		return nil, fmt.Errorf("update status to %q: %w", newStatus, err)
+	}
 
-// fireWebhook handles an actual status transition (previousStatus != newStatus,
-// already established by handleTransaction): if no webhook callback URL is
-// configured, it just performs the plain invoice.Store.UpdateStatus (no delivery row
-// is needed at all in that case — see NewWatcher's doc comment). Otherwise it
-// atomically commits the status update together with a new pending delivery row
-// (task brief part 2, item 1 — see updateStatusAndCreateDelivery), then attempts
-// delivery. txID is the correlated transaction's ID as a string — TransactionEvent's
-// TxId is already a string; TransactionInfo's TxId is a uint64 that Reconcile's
-// adapter step formats to a string before reaching handleTransaction/fireWebhook, so
-// this function itself needs no knowledge of which wallet-gRPC shape it came from.
-func (w *Watcher) fireWebhook(ctx context.Context, inv *invoice.Invoice, newStatus, webhookEvent, txID string, confirmedAt *time.Time, amountReceived uint64) {
+	var delivery *webhook.Delivery
 	if w.callbackURL == "" {
 		log.Printf("eventwatcher: webhook callback URL not configured, skipping webhook for invoice %s (event=%s)", inv.ID, webhookEvent)
-		if err := w.invoiceStore.UpdateStatus(ctx, inv.ID, newStatus, confirmedAt); err != nil {
-			log.Printf("eventwatcher: update status for invoice %s to %q: %v", inv.ID, newStatus, err)
+	} else {
+		payload := webhook.Payload{
+			InvoiceID:           inv.ID.String(),
+			PaymentID:           inv.PaymentID,
+			OrderRef:            inv.OrderRef,
+			Status:              newStatus,
+			AmountUTari:         inv.AmountUTari,
+			AmountReceivedUTari: total,
+			TxID:                txID,
+			Event:               webhookEvent,
 		}
-		return
-	}
-
-	payload := webhook.Payload{
-		InvoiceID:           inv.ID.String(),
-		PaymentID:           inv.PaymentID,
-		OrderRef:            inv.OrderRef,
-		Status:              newStatus,
-		AmountUTari:         inv.AmountUTari,
-		AmountReceivedUTari: amountReceived,
-		TxID:                txID,
-		Event:               webhookEvent,
-	}
-	if confirmedAt != nil {
-		payload.ConfirmedAt = confirmedAt.Format(time.RFC3339)
-	}
-
-	body, err := json.Marshal(payload)
-	if err != nil {
-		// json.Marshal of this fixed, simple struct essentially never fails in
-		// practice, but if it somehow does, fall back to a plain (non-atomic)
-		// status update rather than losing the transition entirely — there is
-		// no payload to create a delivery row with anyway, so atomicity with a
-		// delivery row is moot here.
-		log.Printf("eventwatcher: marshal webhook payload for invoice %s: %v (status update proceeding without a webhook)", inv.ID, err)
-		if err := w.invoiceStore.UpdateStatus(ctx, inv.ID, newStatus, confirmedAt); err != nil {
-			log.Printf("eventwatcher: update status for invoice %s to %q: %v", inv.ID, newStatus, err)
+		if confirmedAt != nil {
+			payload.ConfirmedAt = confirmedAt.Format(time.RFC3339)
 		}
-		return
-	}
-
-	delivery, err := w.updateStatusAndCreateDelivery(ctx, inv.ID, newStatus, confirmedAt, body)
-	if err != nil {
-		log.Printf("eventwatcher: atomic status update + webhook delivery row creation for invoice %s: %v", inv.ID, err)
-		return
-	}
-
-	if err := webhook.Attempt(ctx, w.webhookStore, w.sender, delivery); err != nil {
-		log.Printf("eventwatcher: webhook delivery attempt bookkeeping for invoice %s: %v", inv.ID, err)
-	}
-}
-
-// updateStatusAndCreateDelivery is the webhook-delivery-reliability fix (task brief
-// part 2, item 1): it commits an invoice's status update and its corresponding
-// pending webhook-delivery row in a SINGLE database transaction, so it is impossible
-// for one to succeed without the other. Before this fix, w.invoiceStore.UpdateStatus
-// and w.webhookStore.Create were two independent statements — if Create failed after
-// UpdateStatus had already committed (e.g. a crash, or a transient DB blip between
-// the two calls), the invoice would have silently transitioned with NO delivery row
-// ever created for it, and thus nothing for RetryFailedDeliveries (task brief part 2,
-// item 2) to ever find and retry. Wrapping both writes in one pgx.Tx closes that
-// window entirely: either both the UPDATE and the INSERT commit, or neither does.
-//
-// This deliberately begins the transaction on w.invoiceStore.Pool() (see that
-// method's doc comment on why this only works because invoiceStore and webhookStore
-// are always constructed against the same underlying *pgxpool.Pool in this repo) —
-// there is no "transaction spanning two Stores" primitive in either package, and
-// building one felt like overkill for what is, underneath, one pool being asked for
-// one transaction that two different Store methods happen to write through.
-//
-// The delivery's actual HTTP send attempt (webhook.Attempt) deliberately happens
-// AFTER this function returns/commits, not inside the same transaction: Attempt does
-// its own separate, already-idempotent-enough bookkeeping writes (IncrementAttempts,
-// then MarkDelivered/MarkFailed), and a real outbound HTTP call has no business
-// holding a database transaction open around it.
-func (w *Watcher) updateStatusAndCreateDelivery(ctx context.Context, invoiceID uuid.UUID, newStatus string, confirmedAt *time.Time, payload []byte) (*webhook.Delivery, error) {
-	tx, err := w.invoiceStore.Pool().Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("begin tx: %w", err)
-	}
-	// Rollback is a safe no-op if Commit below already succeeded (pgx.Tx.Rollback's
-	// own doc comment: safe to call multiple times / after a closed tx).
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if err := w.invoiceStore.UpdateStatusTx(ctx, tx, invoiceID, newStatus, confirmedAt); err != nil {
-		return nil, fmt.Errorf("update status (tx): %w", err)
-	}
-
-	delivery, err := w.webhookStore.CreateTx(ctx, tx, invoiceID, w.callbackURL, payload)
-	if err != nil {
-		return nil, fmt.Errorf("create delivery row (tx): %w", err)
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("marshal webhook payload: %w", err)
+		}
+		// The delivery row is created in the same transaction as the status
+		// update, so an invoice can never transition without a delivery row
+		// existing for webhook.RetryFailedDeliveries to find.
+		delivery, err = w.webhookStore.CreateTx(ctx, tx, inv.ID, w.callbackURL, body)
+		if err != nil {
+			return nil, fmt.Errorf("create delivery row: %w", err)
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit tx: %w", err)
 	}
-
 	return delivery, nil
 }
 
@@ -542,20 +477,13 @@ type GetCompletedByPaymentIDFunc func(paymentID string) ([]*tari_generated.Trans
 // "log and keep going" precedent handleTransaction itself uses for a transient
 // invoice-lookup failure.
 //
-// KNOWN LIMITATION, flagged rather than silently worked around (per AGENTS.md's
-// "don't silently pick... without citing it clearly" rule): getCompletedByPaymentID
-// returns EVERY known transaction for a payment ID, not just ones not yet seen by
-// this gateway — there is no tx_id-level dedup here or in AddReceivedAmount. For the
-// common case this fix targets (an invoice that missed its ONE confirming
-// transaction entirely while this gateway was down) that's exactly right: the first
-// Reconcile pass after restart applies it once, the invoice becomes terminal
-// (confirmed/underpaid-then-later-confirmed), and no further Reconcile pass ever
-// re-examines it. But an invoice that stays non-terminal (StatusUnderpaid) across
-// MULTIPLE restarts would have its already-counted historical transaction(s)
-// re-applied on each subsequent Reconcile pass, double-counting AmountReceivedUTari.
-// Closing that fully would need a tx_id-level idempotency table (a real schema
-// addition), which is out of scope for this pass — flagged here for the project
-// owner (Alex) rather than treated as solved.
+// getCompletedByPaymentID returns EVERY known transaction for a payment ID, including
+// ones this gateway has already processed. That is safe: handleTransaction records
+// each transaction in the invoice_transactions ledger keyed on its tx_id, so
+// re-applying history on every restart/reconnect never counts an amount twice. This
+// relies on TransactionInfo.TxId (uint64, formatted in decimal here) and the live
+// stream's TransactionEvent.TxId (string) being the same decimal form for the same
+// transaction.
 func (w *Watcher) Reconcile(ctx context.Context, getCompletedByPaymentID GetCompletedByPaymentIDFunc) (int, error) {
 	invoices, err := w.invoiceStore.ListNonTerminal(ctx)
 	if err != nil {

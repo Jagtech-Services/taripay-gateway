@@ -11,10 +11,12 @@
 // method for the admin UI's invoice-listing views.
 //
 // A later fix (the C2 readiness-review finding, task brief "fix C2 and add auth")
-// adds one more small, additive thing: the StatusUnderpaid constant and the
-// AddReceivedAmount method, so internal/eventwatcher can compare the amount actually
-// received against the invoiced amount before confirming an invoice instead of
-// trusting the chain-level status alone.
+// adds one more small, additive thing: the StatusUnderpaid constant and received-amount
+// tracking, so internal/eventwatcher can compare the amount actually received against
+// the invoiced amount before confirming an invoice instead of trusting the
+// chain-level status alone. Received amounts are tracked per wallet transaction in
+// the invoice_transactions ledger (RecordTransactionTx), so each transaction is
+// counted exactly once however many times it is observed.
 //
 // The 2026-09-13 reconciliation-and-TTL-enforcement fix adds one more: the
 // ListNonTerminal method, so internal/eventwatcher's startup/reconnect
@@ -32,6 +34,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/google/uuid"
@@ -56,13 +59,11 @@ type Invoice struct {
 	ExpiresAt   time.Time
 	ConfirmedAt *time.Time
 
-	// AmountReceivedUTari is the cumulative amount actually received across every
-	// inbound transaction event processed for this invoice's payment_id so far —
-	// see AddReceivedAmount's doc comment. Added by the C2 fix (task brief part
-	// 1): internal/eventwatcher's handleEvent compares this running total against
-	// AmountUTari to decide confirmed vs. underpaid, rather than trusting a
-	// single event's amount (or, before this fix, not checking the amount at
-	// all).
+	// AmountReceivedUTari is the sum of every CONFIRMED wallet transaction recorded
+	// for this invoice in the invoice_transactions ledger — a cached value,
+	// recomputed by RecordTransactionTx whenever a transaction is recorded.
+	// internal/eventwatcher compares it against AmountUTari to decide confirmed
+	// vs. underpaid.
 	AmountReceivedUTari uint64
 }
 
@@ -118,7 +119,7 @@ const (
 // StatusPending, StatusSeen, StatusUnderpaid are deliberately NOT included: an
 // invoice must still be able to transition normally between these — including the
 // existing StatusUnderpaid -> StatusConfirmed top-up path (the C2 fix, see
-// AddReceivedAmount's doc comment) — until it reaches one of the terminal statuses
+// RecordTransactionTx's doc comment) — until it reaches one of the terminal statuses
 // below.
 var TerminalStatuses = map[string]bool{
 	StatusConfirmed: true,
@@ -315,30 +316,88 @@ func (s *Store) UpdateStatusTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, sta
 	return updateStatus(ctx, tx, id, status, confirmedAt)
 }
 
-// AddReceivedAmount atomically increments an invoice's cumulative received-amount
-// counter (amount_received_utari) by amount and returns the resulting new running
-// total. Implemented as a single `UPDATE ... SET amount_received_utari =
-// amount_received_utari + $2 RETURNING amount_received_utari` rather than a
-// read-then-write pair specifically to avoid a lost-update race if two events for the
-// same invoice were somehow processed concurrently — see the C2-fix task brief's
-// explicit rationale for this shape. In practice internal/eventwatcher's Watcher
-// processes events serially off a single stream, so this race is not expected to
-// actually occur, but the atomic form costs nothing and removes the assumption
-// entirely. Returns ErrNotFound if no such invoice exists.
-func (s *Store) AddReceivedAmount(ctx context.Context, id uuid.UUID, amount uint64) (newTotal uint64, err error) {
+// ErrInvalidTransaction is returned by RecordTransactionTx for a transaction that
+// cannot be recorded in the ledger at all: an empty tx_id (nothing to deduplicate
+// on) or an amount that does not fit the BIGINT column.
+var ErrInvalidTransaction = errors.New("invoice: invalid transaction")
+
+// GetByPaymentIDForUpdateTx is GetByPaymentID inside tx, taking a row lock (SELECT
+// ... FOR UPDATE) on the invoice until tx ends. internal/eventwatcher holds this lock
+// across "record the transaction, recompute the received total, decide and write the
+// new status" so two events for the same invoice can never interleave, and so the
+// TTL sweep cannot change the status underneath that decision.
+func (s *Store) GetByPaymentIDForUpdateTx(ctx context.Context, tx pgx.Tx, paymentID string) (*Invoice, error) {
+	row := tx.QueryRow(ctx, `
+		SELECT id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari
+		FROM invoices WHERE payment_id = $1
+		FOR UPDATE
+	`, paymentID)
+	return scanInvoice(row)
+}
+
+// RecordTransactionTx upserts one wallet transaction into the invoice's ledger
+// (invoice_transactions, keyed on invoice_id + tx_id) and recomputes the invoice's
+// amount_received_utari as the sum of its confirmed ledger rows, all inside tx.
+// Returns that recomputed total.
+//
+// This is what makes received-amount accounting idempotent: processing the same
+// transaction any number of times (duplicate stream events, a Reconcile pass
+// re-reading wallet history) leaves exactly one ledger row and the same total.
+//
+// status is the gateway's mapped status for the transaction (StatusSeen,
+// StatusConfirmed or StatusRejected); walletStatus is the wallet's own status text,
+// stored for diagnosis only.
+//
+// A ledger row that is already confirmed is never changed by a later call: in that
+// case alreadyConfirmed is true and the row keeps its confirmed status and amount.
+// This means a wallet event that reports a previously-confirmed transaction as
+// something else (which would indicate a chain reorg) does NOT reduce the received
+// total — reorg handling is not built yet, and silently un-counting funds here
+// without it would be worse. Callers should log that case.
+//
+// Callers must hold the invoice's row lock (GetByPaymentIDForUpdateTx) in tx.
+func (s *Store) RecordTransactionTx(ctx context.Context, tx pgx.Tx, invoiceID uuid.UUID, txID string, amount uint64, status, walletStatus string) (confirmedTotal uint64, alreadyConfirmed bool, err error) {
+	if txID == "" {
+		return 0, false, fmt.Errorf("%w: empty tx_id", ErrInvalidTransaction)
+	}
+	if amount > math.MaxInt64 {
+		return 0, false, fmt.Errorf("%w: amount %d exceeds BIGINT range", ErrInvalidTransaction, amount)
+	}
+
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO invoice_transactions (invoice_id, tx_id, amount_utari, status, wallet_status, confirmed_at)
+		VALUES ($1, $2, $3, $4::text, $5, CASE WHEN $4::text = $6 THEN now() END)
+		ON CONFLICT (invoice_id, tx_id) DO UPDATE
+		SET amount_utari = EXCLUDED.amount_utari,
+		    status = EXCLUDED.status,
+		    wallet_status = EXCLUDED.wallet_status,
+		    updated_at = now(),
+		    confirmed_at = EXCLUDED.confirmed_at
+		WHERE invoice_transactions.status <> $6
+	`, invoiceID, txID, int64(amount), status, walletStatus, StatusConfirmed)
+	if err != nil {
+		return 0, false, fmt.Errorf("invoice: record transaction: %w", err)
+	}
+	alreadyConfirmed = tag.RowsAffected() == 0
+
 	var total int64
-	err = s.db.QueryRow(ctx, `
-		UPDATE invoices SET amount_received_utari = amount_received_utari + $2
+	err = tx.QueryRow(ctx, `
+		UPDATE invoices
+		SET amount_received_utari = (
+			SELECT COALESCE(SUM(amount_utari), 0)::bigint
+			FROM invoice_transactions
+			WHERE invoice_id = $1 AND status = $2
+		)
 		WHERE id = $1
 		RETURNING amount_received_utari
-	`, id, int64(amount)).Scan(&total)
+	`, invoiceID, StatusConfirmed).Scan(&total)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return 0, ErrNotFound
+			return 0, false, ErrNotFound
 		}
-		return 0, fmt.Errorf("invoice: add received amount: %w", err)
+		return 0, false, fmt.Errorf("invoice: recompute received amount: %w", err)
 	}
-	return uint64(total), nil
+	return uint64(total), alreadyConfirmed, nil
 }
 
 // ExpireStale sets any pending/seen invoice whose expires_at has passed to expired,
