@@ -3,6 +3,7 @@ package invoice
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
 	"testing"
 	"time"
@@ -34,7 +35,7 @@ func setupStore(t *testing.T, resolveAddress ResolveAddressFunc) *Store {
 	t.Cleanup(pool.Close)
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -303,17 +304,39 @@ func TestUpdateStatus(t *testing.T) {
 	}
 }
 
-// TestAddReceivedAmount covers the C2-fix addition (task brief "fix C2 and add
-// auth", part 1): AddReceivedAmount must accumulate correctly across multiple calls
-// (simulating multiple transaction events for the same invoice) and return the new
-// running total each time, against real Postgres — verifying the atomic
-// UPDATE ... RETURNING form actually persists and reflects accumulation, not just a
-// mocked/in-memory counter.
-func TestAddReceivedAmount(t *testing.T) {
+// recordTx runs RecordTransactionTx the way internal/eventwatcher does: inside its
+// own database transaction, holding the invoice's row lock.
+func recordTx(t *testing.T, s *Store, paymentID, txID string, amount uint64, status string) (total uint64, alreadyConfirmed bool, err error) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := s.Pool().Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin() error = %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	inv, err := s.GetByPaymentIDForUpdateTx(ctx, tx, paymentID)
+	if err != nil {
+		t.Fatalf("GetByPaymentIDForUpdateTx() error = %v", err)
+	}
+	total, alreadyConfirmed, err = s.RecordTransactionTx(ctx, tx, inv.ID, txID, amount, status, "wallet-status-text")
+	if err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit() error = %v", err)
+	}
+	return total, alreadyConfirmed, nil
+}
+
+// TestRecordTransactionTx_CountsEachTransactionOnce is the ledger's core guarantee:
+// the received total is the sum of distinct confirmed transactions, however many
+// times each one is recorded.
+func TestRecordTransactionTx_CountsEachTransactionOnce(t *testing.T) {
 	s := setupStore(t, nil)
 	ctx := context.Background()
 
-	inv, err := s.Create(ctx, "order-received", 5000, time.Hour)
+	inv, err := s.Create(ctx, "order-ledger", 5000, time.Hour)
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -321,24 +344,37 @@ func TestAddReceivedAmount(t *testing.T) {
 		t.Errorf("AmountReceivedUTari on creation = %d, want 0", inv.AmountReceivedUTari)
 	}
 
-	total, err := s.AddReceivedAmount(ctx, inv.ID, 3000)
-	if err != nil {
-		t.Fatalf("AddReceivedAmount(3000) error = %v", err)
+	steps := []struct {
+		name                 string
+		txID                 string
+		amount               uint64
+		status               string
+		wantTotal            uint64
+		wantAlreadyConfirmed bool
+	}{
+		{"unconfirmed tx does not count", "tx-1", 3000, StatusSeen, 0, false},
+		{"same tx confirms", "tx-1", 3000, StatusConfirmed, 3000, false},
+		{"same tx confirmed again is not double-counted", "tx-1", 3000, StatusConfirmed, 3000, true},
+		{"stale seen for a confirmed tx does not un-count it", "tx-1", 3000, StatusSeen, 3000, true},
+		{"stale rejected for a confirmed tx does not un-count it", "tx-1", 3000, StatusRejected, 3000, true},
+		{"second tx adds", "tx-2", 2500, StatusConfirmed, 5500, false},
+		{"rejected tx does not count", "tx-3", 9999, StatusRejected, 5500, false},
+		{"second tx confirmed again", "tx-2", 2500, StatusConfirmed, 5500, true},
 	}
-	if total != 3000 {
-		t.Errorf("AddReceivedAmount(3000) returned total = %d, want 3000", total)
+	for _, step := range steps {
+		total, alreadyConfirmed, err := recordTx(t, s, inv.PaymentID, step.txID, step.amount, step.status)
+		if err != nil {
+			t.Fatalf("%s: RecordTransactionTx() error = %v", step.name, err)
+		}
+		if total != step.wantTotal {
+			t.Errorf("%s: total = %d, want %d", step.name, total, step.wantTotal)
+		}
+		if alreadyConfirmed != step.wantAlreadyConfirmed {
+			t.Errorf("%s: alreadyConfirmed = %v, want %v", step.name, alreadyConfirmed, step.wantAlreadyConfirmed)
+		}
 	}
 
-	total, err = s.AddReceivedAmount(ctx, inv.ID, 2500)
-	if err != nil {
-		t.Fatalf("AddReceivedAmount(2500) error = %v", err)
-	}
-	if total != 5500 {
-		t.Errorf("AddReceivedAmount(2500) returned total = %d, want 5500 (cumulative)", total)
-	}
-
-	// Round-trip through the DB confirms the accumulated total was actually
-	// persisted, not just returned in-memory.
+	// Round-trip through the DB: the cached column matches the ledger total.
 	got, err := s.GetByID(ctx, inv.ID)
 	if err != nil {
 		t.Fatalf("GetByID() error = %v", err)
@@ -347,8 +383,63 @@ func TestAddReceivedAmount(t *testing.T) {
 		t.Errorf("GetByID().AmountReceivedUTari = %d, want 5500", got.AmountReceivedUTari)
 	}
 
-	if _, err := s.AddReceivedAmount(ctx, uuid.New(), 100); !errors.Is(err, ErrNotFound) {
-		t.Errorf("AddReceivedAmount(unknown id) error = %v, want ErrNotFound", err)
+	var rows int
+	if err := s.Pool().QueryRow(ctx, `SELECT count(*) FROM invoice_transactions WHERE invoice_id = $1`, inv.ID).Scan(&rows); err != nil {
+		t.Fatalf("count ledger rows: %v", err)
+	}
+	if rows != 3 {
+		t.Errorf("ledger rows = %d, want 3 (one per distinct tx_id)", rows)
+	}
+}
+
+// TestRecordTransactionTx_SameTxIDOnDifferentInvoicesIsIndependent: the ledger key
+// is (invoice_id, tx_id), so one invoice's transactions never affect another's total.
+func TestRecordTransactionTx_SameTxIDOnDifferentInvoicesIsIndependent(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+
+	a, err := s.Create(ctx, "order-ledger-a", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create(a) error = %v", err)
+	}
+	b, err := s.Create(ctx, "order-ledger-b", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create(b) error = %v", err)
+	}
+
+	if total, _, err := recordTx(t, s, a.PaymentID, "tx-1", 700, StatusConfirmed); err != nil || total != 700 {
+		t.Errorf("invoice a: total = %d, err = %v, want 700, nil", total, err)
+	}
+	if total, _, err := recordTx(t, s, b.PaymentID, "tx-1", 400, StatusConfirmed); err != nil || total != 400 {
+		t.Errorf("invoice b: total = %d, err = %v, want 400, nil", total, err)
+	}
+}
+
+// TestRecordTransactionTx_RejectsUnrecordableTransactions: an empty tx_id (nothing
+// to deduplicate on) or an amount outside BIGINT range must be refused rather than
+// recorded wrongly.
+func TestRecordTransactionTx_RejectsUnrecordableTransactions(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+
+	inv, err := s.Create(ctx, "order-ledger-invalid", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	if _, _, err := recordTx(t, s, inv.PaymentID, "", 1000, StatusConfirmed); !errors.Is(err, ErrInvalidTransaction) {
+		t.Errorf("empty tx_id: error = %v, want ErrInvalidTransaction", err)
+	}
+	if _, _, err := recordTx(t, s, inv.PaymentID, "tx-1", math.MaxInt64+1, StatusConfirmed); !errors.Is(err, ErrInvalidTransaction) {
+		t.Errorf("oversized amount: error = %v, want ErrInvalidTransaction", err)
+	}
+
+	got, err := s.GetByID(ctx, inv.ID)
+	if err != nil {
+		t.Fatalf("GetByID() error = %v", err)
+	}
+	if got.AmountReceivedUTari != 0 {
+		t.Errorf("AmountReceivedUTari = %d, want 0", got.AmountReceivedUTari)
 	}
 }
 
