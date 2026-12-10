@@ -93,6 +93,18 @@ const (
 	httpServerIdleTimeout       = 60 * time.Second
 )
 
+// walletRPCTimeout bounds every unary wallet gRPC call this gateway makes (address
+// resolution on POST /invoice, Reconcile's per-invoice history lookup, the admin
+// dashboard's identity/balance reads). Before this, those calls went through
+// go-tari-lib's deprecated package-level functions, which hardcode
+// context.Background(): a hung wallet stalled invoice creation and blocked the
+// event watcher from ever starting. The live event stream is NOT bounded by this —
+// it is long-lived by design and is cancelled by the shutdown context instead.
+//
+// 15s is a PLACEHOLDER, UNCONFIRMED value — same "reasonable-sounding guess, not
+// project-owner-approved" caveat as this file's other tunables.
+const walletRPCTimeout = 15 * time.Second
+
 // parseFlags registers this binary's CLI flags on fs and parses args against them,
 // returning the resulting config.Flags (ready to pass straight into config.Load) and
 // whether -version was passed. Extracted out of main() specifically so
@@ -180,11 +192,15 @@ func main() {
 		log.Printf("gateway: WARNING: no admin auth token configured (TARIPAY_ADMIN_AUTH_TOKEN) — admin routes (/admin, /admin/invoices, /admin/webhooks/*/retry) will NOT be registered at all until this is set")
 	}
 
-	// InitWalletGRPC establishes the wallet gRPC connection go-tari-lib's walletGRPC
-	// package uses internally for every subsequent call in this process — it must be
-	// called exactly once, before any other walletGRPC function, per that package's
-	// own contract.
-	walletGRPC.InitWalletGRPC(cfg.WalletGRPCAddress)
+	// One wallet gRPC client for the whole process (single-tenant: one gateway, one
+	// wallet). walletGRPC.New performs no I/O — the connection is established
+	// lazily on first use — so a wallet that is down at startup surfaces through
+	// the individual calls and GET /health, not here.
+	wallet, err := walletGRPC.New(cfg.WalletGRPCAddress)
+	if err != nil {
+		log.Fatalf("gateway: wallet grpc client: %v", err)
+	}
+	defer func() { _ = wallet.Close() }()
 
 	database, err := db.Connect(ctx, cfg.PostgresDSN)
 	if err != nil {
@@ -200,19 +216,43 @@ func main() {
 	// resolver — see invoiceAddress for which of the returned address forms an
 	// invoice hands out.
 	resolveAddress := func(paymentID string) (string, error) {
-		resp, err := walletGRPC.GetPaymentIdAddress(paymentID)
+		callCtx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
+		defer cancel()
+		resp, err := wallet.GetPaymentIdAddress(callCtx, paymentID)
 		if err != nil {
-			return "", fmt.Errorf("walletGRPC.GetPaymentIdAddress: %w", err)
+			return "", fmt.Errorf("wallet GetPaymentIdAddress: %w", err)
 		}
 		return invoiceAddress(resp, paymentID)
+	}
+	getCompletedByPaymentID := func(paymentID string) ([]*tari_generated.TransactionInfo, error) {
+		callCtx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
+		defer cancel()
+		return wallet.GetCompletedTransactionsByPaymentID(callCtx, paymentID)
+	}
+	identify := func() (*tari_generated.GetIdentityResponse, error) {
+		callCtx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
+		defer cancel()
+		return wallet.Identify(callCtx)
+	}
+	getBalances := func() (*tari_generated.GetBalanceResponse, error) {
+		callCtx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
+		defer cancel()
+		return wallet.GetBalances(callCtx)
+	}
+	getWalletConnectivity := func() (*tari_generated.CheckConnectivityResponse, error) {
+		// Bounded by healthCheckTimeout so GET /health's wallet check cannot
+		// outlive the probe's own deadline.
+		callCtx, cancel := context.WithTimeout(ctx, healthCheckTimeout)
+		defer cancel()
+		return wallet.GetWalletConnectivity(callCtx)
 	}
 
 	invoiceStore := invoice.NewStore(database.Pool, resolveAddress)
 	webhookStore := webhook.NewStore(database.Pool)
 	sender := webhook.NewSender(cfg.WebhookHMACSecret)
 
-	watcher := eventwatcher.NewWatcher(invoiceStore, webhookStore, sender, cfg.WebhookCallbackURL, walletGRPC.StreamTransactionEvents)
-	go runEventWatcherWithBackoff(ctx, watcher, walletGRPC.GetCompletedTransactionsByPaymentID)
+	watcher := eventwatcher.NewWatcher(invoiceStore, webhookStore, sender, cfg.WebhookCallbackURL, wallet.StreamTransactionEvents)
+	go runEventWatcherWithBackoff(ctx, watcher, getCompletedByPaymentID)
 
 	// TTL enforcement's periodic sweep half (task brief part 2, item 1) — the
 	// other half, the confirm-time check, lives in
@@ -229,12 +269,12 @@ func main() {
 	// UI's manual retry button.
 	go runWebhookRetryLoop(ctx, webhookStore, sender, webhookRetryTickerInterval)
 
-	adminServer, err := admin.New(invoiceStore, webhookStore, sender, walletGRPC.Identify, walletGRPC.GetBalances, cfg.WebhookCallbackURL)
+	adminServer, err := admin.New(invoiceStore, webhookStore, sender, identify, getBalances, cfg.WebhookCallbackURL)
 	if err != nil {
 		log.Fatalf("gateway: admin: %v", err)
 	}
 
-	handler := newHandler(invoiceStore, time.Duration(cfg.InvoiceTTLMinutes)*time.Minute, database.Pool, walletGRPC.GetWalletConnectivity, version)
+	handler := newHandler(invoiceStore, time.Duration(cfg.InvoiceTTLMinutes)*time.Minute, database.Pool, getWalletConnectivity, version)
 	registerAdminRoutes(handler, adminServer, cfg.AdminAuthToken)
 
 	log.Printf("gateway: version %s, listening on %s (wallet grpc: %s)", version, cfg.HTTPListenAddr, cfg.WalletGRPCAddress)
