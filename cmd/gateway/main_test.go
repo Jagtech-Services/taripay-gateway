@@ -1007,3 +1007,32 @@ func TestParseFlags_VersionFlag(t *testing.T) {
 		t.Error("printVersion = false, want true (-version was passed)")
 	}
 }
+
+// TestInvoiceAddress_UsesOneSidedAddress pins which of GetPaymentIdAddress's address
+// forms an invoice hands out: the one-sided (integrated) base58 address, never the
+// interactive one.
+func TestInvoiceAddress_UsesOneSidedAddress(t *testing.T) {
+	resp := &tari_generated.GetCompleteAddressResponse{
+		InteractiveAddressBase58: "interactive-address",
+		OneSidedAddressBase58:    "one-sided-address",
+	}
+	got, err := invoiceAddress(resp, "pid")
+	if err != nil {
+		t.Fatalf("invoiceAddress() error = %v", err)
+	}
+	if got != "one-sided-address" {
+		t.Errorf("invoiceAddress() = %q, want %q", got, "one-sided-address")
+	}
+}
+
+// TestInvoiceAddress_EmptyOneSidedAddressIsAnError: an interactive address alone is
+// not an acceptable fallback, and a nil response must not panic.
+func TestInvoiceAddress_EmptyOneSidedAddressIsAnError(t *testing.T) {
+	onlyInteractive := &tari_generated.GetCompleteAddressResponse{InteractiveAddressBase58: "interactive-address"}
+	if got, err := invoiceAddress(onlyInteractive, "pid"); err == nil {
+		t.Errorf("invoiceAddress(only interactive) = %q, nil; want an error", got)
+	}
+	if got, err := invoiceAddress(nil, "pid"); err == nil {
+		t.Errorf("invoiceAddress(nil) = %q, nil; want an error", got)
+	}
+}
