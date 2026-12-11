@@ -67,6 +67,7 @@ const (
 	envWebhookCallbackURL = "TARIPAY_WEBHOOK_CALLBACK_URL"
 	envWebhookHMACSecret  = "TARIPAY_WEBHOOK_HMAC_SECRET"
 	envAdminAuthToken     = "TARIPAY_ADMIN_AUTH_TOKEN"
+	envAPIAuthToken       = "TARIPAY_API_AUTH_TOKEN"
 )
 
 // Config is the fully-resolved, ready-to-use configuration.
@@ -96,6 +97,13 @@ type Config struct {
 	WebhookCallbackURL        string
 	WebhookHMACSecret         string
 	AdminAuthToken            string
+	// APIAuthToken is the shared bearer token the store's plugin must send to
+	// create invoices (POST /invoice). No default. Like PostgresDSN and
+	// WebhookHMACSecret it is env-var/config-file only, never a CLI flag. If it
+	// is unset, invoice creation is disabled (the endpoint answers 503) rather
+	// than left open: anyone who could reach the port could otherwise mint
+	// invoices and wallet addresses.
+	APIAuthToken string
 }
 
 // Flags holds every CLI-flag-shaped override this package accepts. Callers (cmd/*
@@ -148,6 +156,7 @@ type fileConfig struct {
 	WebhookCallbackURL        string `toml:"webhook_callback_url"`
 	WebhookHMACSecret         string `toml:"webhook_hmac_secret"`
 	AdminAuthToken            string `toml:"admin_auth_token"`
+	APIAuthToken              string `toml:"api_auth_token"`
 }
 
 // Load resolves a Config from flags, env vars, an optional TOML config file, and this
@@ -224,6 +233,7 @@ func Load(flags Flags) (*Config, error) {
 		WebhookCallbackURL:        webhookCallbackURL,
 		WebhookHMACSecret:         webhookHMACSecret,
 		AdminAuthToken:            adminAuthToken,
+		APIAuthToken:              firstNonEmpty(os.Getenv(envAPIAuthToken), file.APIAuthToken),
 	}, nil
 }
 

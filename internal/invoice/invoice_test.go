@@ -129,15 +129,15 @@ func TestCreate_IdempotentWhileNonTerminal(t *testing.T) {
 		t.Fatalf("Create() #1 Status = %q, want %q", first.Status, StatusPending)
 	}
 
-	second, err := s.Create(ctx, "order-idempotent", 9999, time.Hour)
+	second, err := s.Create(ctx, "order-idempotent", 1000, time.Hour)
 	if err != nil {
 		t.Fatalf("Create() #2 error = %v", err)
 	}
 	if second.ID != first.ID {
 		t.Errorf("Create() #2 ID = %v, want it to equal Create() #1's ID %v (idempotent retry must return the same invoice)", second.ID, first.ID)
 	}
-	// The second call's differing amount must be ignored — the existing
-	// invoice's own amount/address are returned unchanged, not overwritten.
+	// The existing invoice's own amount/address are returned unchanged. (A retry
+	// with a DIFFERENT amount is a conflict: see TestCreateOrGet.)
 	if second.AmountUTari != first.AmountUTari {
 		t.Errorf("Create() #2 AmountUTari = %d, want %d (unchanged from the original invoice)", second.AmountUTari, first.AmountUTari)
 	}
@@ -612,5 +612,105 @@ func TestLedgerSummaryTx(t *testing.T) {
 	}
 	if !summary.TxFirstSeenAt.Equal(before) {
 		t.Errorf("TxFirstSeenAt = %v, want %v (first_seen_at is set once)", summary.TxFirstSeenAt, before)
+	}
+}
+
+func TestCreateOrGet(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+
+	first, created, err := s.CreateOrGet(ctx, "order-cog", 1000, time.Hour)
+	if err != nil || !created {
+		t.Fatalf("first CreateOrGet() = created %v, err %v; want created, nil", created, err)
+	}
+
+	again, created, err := s.CreateOrGet(ctx, "order-cog", 1000, time.Hour)
+	if err != nil || created {
+		t.Fatalf("repeat CreateOrGet() = created %v, err %v; want not created, nil", created, err)
+	}
+	if again.ID != first.ID {
+		t.Errorf("repeat CreateOrGet() returned %s, want the existing %s", again.ID, first.ID)
+	}
+
+	if _, _, err := s.CreateOrGet(ctx, "order-cog", 999, time.Hour); !errors.Is(err, ErrOrderRefConflict) {
+		t.Errorf("CreateOrGet() with a different amount: error = %v, want ErrOrderRefConflict", err)
+	}
+
+	// A pending invoice past its expires_at is about to be swept: it must not
+	// be handed back, and a different amount is then not a conflict either.
+	if _, err := s.db.Exec(ctx, `UPDATE invoices SET expires_at = now() - interval '1 minute' WHERE id = $1`, first.ID); err != nil {
+		t.Fatalf("backdate expires_at: %v", err)
+	}
+	fresh, created, err := s.CreateOrGet(ctx, "order-cog", 999, time.Hour)
+	if err != nil || !created {
+		t.Fatalf("CreateOrGet() over an overdue pending invoice = created %v, err %v; want created, nil", created, err)
+	}
+	if fresh.ID == first.ID {
+		t.Error("CreateOrGet() returned the overdue pending invoice, want a new one")
+	}
+}
+
+// An overdue invoice that has a payment in flight is still alive (it may be within
+// its settlement grace period) and must be reused, not replaced.
+func TestCreateOrGet_OverdueSeenInvoiceIsReused(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+
+	inv, err := s.Create(ctx, "order-cog-seen", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if err := s.UpdateStatus(ctx, inv.ID, StatusSeen, nil); err != nil {
+		t.Fatalf("UpdateStatus() error = %v", err)
+	}
+	if _, err := s.db.Exec(ctx, `UPDATE invoices SET expires_at = now() - interval '1 minute' WHERE id = $1`, inv.ID); err != nil {
+		t.Fatalf("backdate expires_at: %v", err)
+	}
+
+	got, created, err := s.CreateOrGet(ctx, "order-cog-seen", 1000, time.Hour)
+	if err != nil || created {
+		t.Fatalf("CreateOrGet() = created %v, err %v; want not created, nil", created, err)
+	}
+	if got.ID != inv.ID {
+		t.Errorf("CreateOrGet() returned %s, want %s", got.ID, inv.ID)
+	}
+}
+
+// Concurrent requests for the same order must end up with exactly one invoice.
+func TestCreateOrGet_ConcurrentRequestsCreateOneInvoice(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+
+	const n = 8
+	ids := make(chan uuid.UUID, n)
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			inv, _, err := s.CreateOrGet(ctx, "order-cog-race", 1000, time.Hour)
+			if err != nil {
+				errs <- err
+				return
+			}
+			ids <- inv.ID
+		}()
+	}
+	seen := map[uuid.UUID]bool{}
+	for i := 0; i < n; i++ {
+		select {
+		case err := <-errs:
+			t.Fatalf("CreateOrGet() error = %v", err)
+		case id := <-ids:
+			seen[id] = true
+		}
+	}
+	if len(seen) != 1 {
+		t.Errorf("concurrent CreateOrGet() produced %d distinct invoices, want 1", len(seen))
+	}
+	var rows int
+	if err := s.db.QueryRow(ctx, `SELECT count(*) FROM invoices WHERE order_ref = 'order-cog-race'`).Scan(&rows); err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if rows != 1 {
+		t.Errorf("invoice rows for the order = %d, want 1", rows)
 	}
 }
