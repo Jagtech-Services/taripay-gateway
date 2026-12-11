@@ -15,6 +15,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -78,6 +79,14 @@ type Payload struct {
 	// merchant's plugin show both numbers (invoiced vs. received) rather than
 	// just "something went wrong".
 	AmountReceivedUTari uint64 `json:"amount_received_utari,omitempty"`
+
+	// DeliveryID identifies this webhook. It is the same on every retry of the
+	// same webhook, and it is inside the signed body, so a receiver can use it to
+	// ignore a webhook it has already processed (retries, or a replayed request).
+	DeliveryID string `json:"delivery_id,omitempty"`
+	// CreatedAt is when the event happened (RFC 3339, UTC) — not when this
+	// particular attempt was sent.
+	CreatedAt string `json:"created_at,omitempty"`
 }
 
 // Store wraps a *pgxpool.Pool with this package's webhook-delivery persistence
@@ -104,7 +113,7 @@ func (s *Store) Create(ctx context.Context, invoiceID uuid.UUID, callbackURL str
 // status transition and its corresponding webhook delivery row commit together or
 // not at all — it must be impossible for the invoice to transition without a
 // corresponding delivery row existing (even a never-attempted one, for
-// RetryFailedDeliveries to eventually find). tx must have been started against the
+// the delivery worker to eventually find). tx must have been started against the
 // same underlying database this Store's pool points at (true for every call site in
 // this repo; see invoice.Store.Pool's doc comment).
 func (s *Store) CreateTx(ctx context.Context, tx pgx.Tx, invoiceID uuid.UUID, callbackURL string, payload []byte) (*Delivery, error) {
@@ -116,6 +125,31 @@ func (s *Store) CreateTx(ctx context.Context, tx pgx.Tx, invoiceID uuid.UUID, ca
 // standalone statement against the pool (Create) or as one statement inside a
 // caller-managed transaction (CreateTx), sharing the exact same SQL/error handling
 // either way.
+// CreateEventTx is CreateTx for a Payload: it assigns the delivery's ID, stamps
+// payload.DeliveryID and payload.CreatedAt with it, and stores the marshalled result.
+// This is how every real webhook is queued; Create/CreateTx take raw bytes for tests
+// and tools that need to store an exact body.
+func (s *Store) CreateEventTx(ctx context.Context, tx pgx.Tx, invoiceID uuid.UUID, callbackURL string, payload Payload) (*Delivery, error) {
+	d := &Delivery{
+		ID:          uuid.New(),
+		InvoiceID:   invoiceID,
+		CallbackURL: callbackURL,
+		Status:      StatusPending,
+		CreatedAt:   time.Now().UTC(),
+	}
+	payload.DeliveryID = d.ID.String()
+	payload.CreatedAt = d.CreatedAt.Format(time.RFC3339)
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("webhook: marshal payload: %w", err)
+	}
+	d.Payload = body
+	if err := insertDelivery(ctx, tx, d); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
 type execer interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 }
@@ -136,14 +170,21 @@ func createDelivery(ctx context.Context, db execer, invoiceID uuid.UUID, callbac
 	// against a jsonb column (which otherwise risks being sent as bytea and
 	// rejected by Postgres) — string(payload) is safe here since payload is
 	// always valid UTF-8 JSON produced by json.Marshal in this package's callers.
+	if err := insertDelivery(ctx, db, d); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+func insertDelivery(ctx context.Context, db execer, d *Delivery) error {
 	_, err := db.Exec(ctx, `
 		INSERT INTO webhook_deliveries (id, invoice_id, callback_url, payload, status, attempts, created_at)
 		VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7)
 	`, d.ID, d.InvoiceID, d.CallbackURL, string(d.Payload), d.Status, d.Attempts, d.CreatedAt)
 	if err != nil {
-		return nil, fmt.Errorf("webhook: insert: %w", err)
+		return fmt.Errorf("webhook: insert: %w", err)
 	}
-	return d, nil
+	return nil
 }
 
 // GetByID looks up a delivery by its primary key. Returns ErrNotFound if no such row
@@ -208,9 +249,10 @@ func (s *Store) MarkDelivered(ctx context.Context, id uuid.UUID, responseCode in
 func (s *Store) MarkFailed(ctx context.Context, id uuid.UUID, statusCode *int, errMsg string) error {
 	tag, err := s.db.Exec(ctx, `
 		UPDATE webhook_deliveries
-		SET status = $2, response_code = $3, last_error = $4
+		SET status = $2, response_code = $3, last_error = $4,
+		    next_attempt_at = now() + make_interval(secs => LEAST($6::float8, $5::float8 * power(2, GREATEST(attempts - 1, 0))))
 		WHERE id = $1
-	`, id, StatusFailed, statusCode, errMsg)
+	`, id, StatusFailed, statusCode, errMsg, RetryBackoffBase.Seconds(), RetryBackoffMax.Seconds())
 	if err != nil {
 		return fmt.Errorf("webhook: mark failed: %w", err)
 	}
@@ -236,40 +278,50 @@ func (s *Store) IncrementAttempts(ctx context.Context, id uuid.UUID) error {
 	return nil
 }
 
-// ListRetryable returns every delivery eligible for an automatic background retry
-// (task brief part 2, item 2): status pending or failed, created within the last
-// maxAge, and with fewer than maxAttempts attempts so far. Oldest-first, so a long
-// backlog is worked through in the order it accumulated rather than newest-first.
-func (s *Store) ListRetryable(ctx context.Context, maxAge time.Duration, maxAttempts int) ([]*Delivery, error) {
+// ClaimNext picks the next delivery that is due, marks it as being attempted, and
+// returns it; ErrNotFound means nothing is due.
+//
+// Claiming increments attempts and pushes next_attempt_at out by lease, so the row
+// is not picked again (by this or any other process) while the send is in flight. A
+// send that never reports back (a crash mid-send) becomes due again when the lease
+// runs out.
+//
+// A delivery is due when it is pending or failed, its next_attempt_at has passed, it
+// has attempts left (maxAttempts) and it is younger than maxAge. Deliveries for one
+// invoice go out in the order they were created: a delivery is held back while an
+// earlier one for the same invoice is still retryable, so a store never sees
+// "confirmed" before the "seen" that preceded it. An earlier delivery that has run
+// out of attempts or age no longer holds anything back.
+func (s *Store) ClaimNext(ctx context.Context, maxAge time.Duration, maxAttempts int, lease time.Duration) (*Delivery, error) {
 	cutoff := time.Now().UTC().Add(-maxAge)
-	rows, err := s.db.Query(ctx, `
-		SELECT id, invoice_id, callback_url, payload, status, attempts, last_error, response_code, created_at, delivered_at
-		FROM webhook_deliveries
-		WHERE status IN ($1, $2) AND created_at > $3 AND attempts < $4
-		ORDER BY created_at ASC
-	`, StatusFailed, StatusPending, cutoff, maxAttempts)
-	if err != nil {
-		return nil, fmt.Errorf("webhook: list retryable: %w", err)
-	}
-	defer rows.Close()
-
-	var out []*Delivery
-	for rows.Next() {
-		d, err := scanDelivery(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, d)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("webhook: list retryable: rows: %w", err)
-	}
-	return out, nil
+	row := s.db.QueryRow(ctx, `
+		UPDATE webhook_deliveries
+		SET attempts = attempts + 1,
+		    next_attempt_at = now() + make_interval(secs => $5::float8)
+		WHERE id = (
+			SELECT c.id
+			FROM webhook_deliveries c
+			WHERE c.status IN ($1, $2)
+			  AND c.next_attempt_at <= now()
+			  AND c.attempts < $3
+			  AND c.created_at > $4
+			  AND NOT EXISTS (
+				SELECT 1 FROM webhook_deliveries e
+				WHERE e.invoice_id = c.invoice_id
+				  AND e.seq < c.seq
+				  AND e.status IN ($1, $2)
+				  AND e.attempts < $3
+				  AND e.created_at > $4
+			  )
+			ORDER BY c.seq
+			FOR UPDATE SKIP LOCKED
+			LIMIT 1
+		)
+		RETURNING id, invoice_id, callback_url, payload, status, attempts, last_error, response_code, created_at, delivered_at
+	`, StatusPending, StatusFailed, maxAttempts, cutoff, lease.Seconds())
+	return scanDelivery(row)
 }
 
-// rowScanner is the subset of pgx.Row's/pgx.Rows' interface scanDelivery needs —
-// satisfied by both QueryRow's return value and a *pgx.Rows during Next() iteration,
-// mirroring internal/invoice's own rowScanner precedent.
 type rowScanner interface {
 	Scan(dest ...any) error
 }
@@ -363,7 +415,14 @@ func Attempt(ctx context.Context, store *Store, sender SenderInterface, delivery
 	if err := store.IncrementAttempts(ctx, delivery.ID); err != nil {
 		return fmt.Errorf("webhook: attempt: increment attempts: %w", err)
 	}
+	return sendAndRecord(ctx, store, sender, delivery)
+}
 
+// sendAndRecord sends delivery once and records the outcome. The attempt must
+// already have been counted (IncrementAttempts or ClaimNext). A send failure or
+// non-2xx response is not an error here: it is recorded on the row, which then
+// becomes due again after its retry backoff.
+func sendAndRecord(ctx context.Context, store *Store, sender SenderInterface, delivery *Delivery) error {
 	statusCode, err := sender.Send(ctx, delivery.CallbackURL, delivery.Payload)
 	if err != nil {
 		if markErr := store.MarkFailed(ctx, delivery.ID, nil, err.Error()); markErr != nil {
@@ -386,74 +445,100 @@ func Attempt(ctx context.Context, store *Store, sender SenderInterface, delivery
 	return nil
 }
 
-// DefaultRetryMaxAttempts caps how many total attempts (the initial delivery attempt
-// plus every retry, automatic or manual, combined) a delivery gets before
-// RetryFailedDeliveries stops picking it up automatically. An operator can still
-// force one more attempt past this cap via the admin UI's manual retry button (which
-// calls Attempt directly and does not consult this cap at all) — this only bounds the
-// *automatic* background retry loop, so a permanently-broken merchant callback URL
-// doesn't get hammered forever unattended.
+// Retry policy. ALL FOUR VALUES ARE PLACEHOLDERS, UNCONFIRMED by the project owner:
+// reasonable-sounding guesses, not settled policy.
 //
-// PLACEHOLDER, UNCONFIRMED default (same "reasonable-sounding guess, not
-// project-owner-approved" caveat as this repo's other placeholder defaults —
-// config.DefaultConfirmationDepth/DefaultInvoiceTTLMinutes,
-// cmd/gateway's eventWatcherMaxBackoff): 10 attempts, chosen so a genuinely transient
-// outage (a merchant's plugin/server restarting, a brief network blip) gets several
-// tries across the default 60s ticker interval (cmd/gateway's retryTickerInterval)
-// before this gateway gives up on it unattended, without retrying an obviously-dead
-// endpoint indefinitely.
-const DefaultRetryMaxAttempts = 10
+// A failed delivery is retried with exponential backoff: RetryBackoffBase after the
+// first failure, doubling each time, capped at RetryBackoffMax. Retrying stops when
+// the delivery is older than DefaultRetryMaxAge or has used DefaultRetryMaxAttempts,
+// whichever comes first. With these values that is roughly 30 attempts over 24
+// hours (the age limit is what normally ends it), so a store that is down for an
+// evening still gets its webhooks. After that the delivery stays "failed" and can
+// only be retried by hand from the admin UI.
+const (
+	RetryBackoffBase        = 30 * time.Second
+	RetryBackoffMax         = time.Hour
+	DefaultRetryMaxAge      = 24 * time.Hour
+	DefaultRetryMaxAttempts = 40
+)
 
-// DefaultRetryMaxAge bounds how far back RetryFailedDeliveries looks for eligible
-// pending/failed deliveries — rows older than this are treated as abandoned rather
-// than retried forever. A merchant callback URL that has been broken for longer than
-// this is a configuration problem worth a human operator's attention (via the admin
-// UI's webhook-deliveries log and its manual retry button), not something this
-// gateway should keep silently retrying in the background indefinitely.
-//
-// PLACEHOLDER, UNCONFIRMED default, same caveat as DefaultRetryMaxAttempts above: 24h
-// is a reasonable-sounding guess for "long enough to ride out a weekend outage,
-// short enough not to retry ancient rows forever" — not a value the project owner
-// (Alex) has explicitly signed off on.
-const DefaultRetryMaxAge = 24 * time.Hour
+// claimLease is how long a claimed delivery is hidden from other claims while its
+// send is in flight. It only needs to exceed the sender's HTTP timeout (10s).
+const claimLease = 2 * time.Minute
 
-// RetryFailedDeliveries is the automatic background retry loop (task brief part 2,
-// item 2): it queries store for every delivery currently eligible for retry (status
-// pending or failed, created within the last maxAge, attempts below
-// DefaultRetryMaxAttempts — see Store.ListRetryable) and calls Attempt for each one in
-// turn, via the exact same increment/send/mark sequence used by both the
-// event-watcher's initial delivery attempt and the admin UI's manual retry button —
-// this function does not duplicate that logic, only decides which rows to run it
-// against and when.
-//
-// Returns the count of deliveries actually processed (i.e. Attempt was called for
-// them) — regardless of whether that attempt itself then succeeded or failed;
-// "processed" means "given a retry try", not "delivered". A non-nil error is only
-// returned for an infra-level failure listing eligible rows in the first place (a
-// Store.ListRetryable failure); a per-delivery Attempt bookkeeping failure is logged
-// and that delivery is skipped (not counted, and not fatal to the rest of the batch)
-// rather than aborting the whole retry pass over one bad row — same
-// "log and keep going" precedent as internal/eventwatcher's handleEvent.
-//
-// This does NOT replace the admin UI's manual retry button (internal/admin's
-// handleWebhookRetry) — that remains available for an operator who wants to force an
-// immediate retry outside this function's periodic cycle (see
-// cmd/gateway/main.go's retry-ticker goroutine, which calls this on a fixed
-// interval). Both paths share the same underlying Attempt call, per the task brief's
-// explicit "don't duplicate the increment/send/mark logic" instruction.
-func RetryFailedDeliveries(ctx context.Context, store *Store, sender SenderInterface, maxAge time.Duration) (int, error) {
-	deliveries, err := store.ListRetryable(ctx, maxAge, DefaultRetryMaxAttempts)
-	if err != nil {
-		return 0, fmt.Errorf("webhook: retry failed deliveries: %w", err)
+// DefaultPollInterval is how often a Worker looks for due deliveries when nothing
+// has nudged it. New webhooks are sent immediately via Nudge; this interval only
+// bounds how late a RETRY can be. PLACEHOLDER, UNCONFIRMED.
+const DefaultPollInterval = 15 * time.Second
+
+// Worker sends queued webhook deliveries. It is the only thing that sends webhooks
+// (apart from the admin UI's manual retry button): the code that decides a webhook
+// is due just writes a delivery row, in the same database transaction as the invoice
+// change it reports, and nudges the worker. That keeps slow or failing store
+// endpoints from blocking payment processing, and means a webhook cannot be lost
+// between the invoice update and the send.
+type Worker struct {
+	store  *Store
+	sender SenderInterface
+	nudge  chan struct{}
+}
+
+func NewWorker(store *Store, sender SenderInterface) *Worker {
+	return &Worker{store: store, sender: sender, nudge: make(chan struct{}, 1)}
+}
+
+// Nudge asks the worker to look for due deliveries now. It never blocks; nudges
+// that arrive while one is already pending are coalesced.
+func (w *Worker) Nudge() {
+	select {
+	case w.nudge <- struct{}{}:
+	default:
 	}
+}
 
-	processed := 0
-	for _, d := range deliveries {
-		if err := Attempt(ctx, store, sender, d); err != nil {
-			log.Printf("webhook: retry failed deliveries: attempt bookkeeping for delivery %s: %v (skipping)", d.ID, err)
-			continue
+// Run sends due deliveries until ctx is cancelled: once at start (catching up on
+// anything queued while the gateway was down), then on every Nudge and every
+// interval.
+func (w *Worker) Run(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		if _, err := w.DeliverDue(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("webhook: worker: %v", err)
 		}
-		processed++
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.nudge:
+		case <-ticker.C:
+		}
 	}
-	return processed, nil
+}
+
+// maxDeliveriesPerPass bounds one DeliverDue call so a large backlog cannot keep it
+// from returning; the remainder is picked up on the next pass.
+const maxDeliveriesPerPass = 500
+
+// DeliverDue sends every delivery that is currently due, one at a time, and returns
+// how many it attempted.
+func (w *Worker) DeliverDue(ctx context.Context) (int, error) {
+	attempted := 0
+	for attempted < maxDeliveriesPerPass {
+		if ctx.Err() != nil {
+			return attempted, ctx.Err()
+		}
+		delivery, err := w.store.ClaimNext(ctx, DefaultRetryMaxAge, DefaultRetryMaxAttempts, claimLease)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return attempted, nil
+			}
+			return attempted, fmt.Errorf("claim next delivery: %w", err)
+		}
+		attempted++
+		if err := sendAndRecord(ctx, w.store, w.sender, delivery); err != nil {
+			log.Printf("webhook: worker: delivery %s: %v", delivery.ID, err)
+		}
+	}
+	return attempted, nil
 }

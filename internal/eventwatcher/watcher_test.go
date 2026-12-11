@@ -1635,3 +1635,52 @@ func TestTransactionInfoObservedAt(t *testing.T) {
 		}
 	}
 }
+
+// In async mode (how the gateway runs) the watcher never sends a webhook itself: it
+// queues the delivery and nudges the worker, so a slow store endpoint cannot hold up
+// wallet events.
+func TestWatcher_AsyncDeliveryQueuesAndLeavesSendingToTheWorker(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	inv, err := invoiceStore.Create(ctx, "order-async", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+
+	spy := &spySender{}
+	worker := webhook.NewWorker(webhookStore, spy)
+	w := NewWatcher(invoiceStore, webhookStore, spy, testCallbackURL, nil).WithAsyncDelivery(worker)
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "tx-1", 1000))
+
+	if got := mustInvoice(t, invoiceStore, inv.ID); got.Status != invoice.StatusConfirmed {
+		t.Errorf("Status = %q, want %q", got.Status, invoice.StatusConfirmed)
+	}
+	if got := spy.callCount(); got != 0 {
+		t.Errorf("spy.callCount() = %d, want 0 (the watcher must not send inline)", got)
+	}
+	deliveries, err := webhookStore.ListRecent(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListRecent() error = %v", err)
+	}
+	if len(deliveries) != 1 || deliveries[0].Status != webhook.StatusPending {
+		t.Fatalf("deliveries = %d (first status %v), want 1 pending", len(deliveries), deliveries)
+	}
+
+	// The queued webhook carries its own delivery ID in the signed body.
+	var p webhook.Payload
+	if err := json.Unmarshal(deliveries[0].Payload, &p); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	if p.DeliveryID != deliveries[0].ID.String() || p.CreatedAt == "" {
+		t.Errorf("payload delivery_id = %q, created_at = %q; want the delivery ID %s and a timestamp", p.DeliveryID, p.CreatedAt, deliveries[0].ID)
+	}
+
+	// The worker, once it runs, sends it.
+	if n, err := worker.DeliverDue(ctx); err != nil || n != 1 {
+		t.Fatalf("DeliverDue() = %d, %v; want 1, nil", n, err)
+	}
+	if got := spy.callCount(); got != 1 {
+		t.Errorf("spy.callCount() after the worker ran = %d, want 1", got)
+	}
+}
