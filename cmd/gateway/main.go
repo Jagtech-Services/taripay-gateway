@@ -56,16 +56,11 @@ const (
 // webhook.DefaultRetryMaxAge/DefaultRetryMaxAttempts.
 const webhookRetryTickerInterval = 60 * time.Second
 
-// ttlSweepTickerInterval is how often runTTLSweepLoop below calls
-// invoice.Store.ExpireStale (task brief part 2, item 1 — TTL enforcement). 60s is a
-// PLACEHOLDER, UNCONFIRMED value, same "reasonable-sounding guess, not
-// project-owner-approved" caveat as webhookRetryTickerInterval above and
-// config.DefaultInvoiceTTLMinutes: the invoice TTL itself is measured in minutes, so
-// a 60s sweep interval means an expired invoice is caught within, at worst, roughly
-// one sweep interval of its expires_at passing — the confirm-time check added
-// alongside this sweep (see internal/eventwatcher's handleTransaction) closes the
-// race this interval alone can't (a payment landing in the exact window between
-// expires_at passing and the next sweep tick).
+// ttlSweepTickerInterval is how often runTTLSweepLoop runs the expiry sweep. 60s is
+// a PLACEHOLDER, UNCONFIRMED value, same caveat as webhookRetryTickerInterval above:
+// an invoice past its deadline is closed within roughly one interval. A payment
+// event arriving inside that window is handled by eventwatcher's applyTransaction,
+// which applies the same deadline itself.
 const ttlSweepTickerInterval = 60 * time.Second
 
 // maxInvoiceBodyBytes caps POST /invoice's request body via http.MaxBytesReader
@@ -251,16 +246,14 @@ func main() {
 	webhookStore := webhook.NewStore(database.Pool)
 	sender := webhook.NewSender(cfg.WebhookHMACSecret)
 
-	watcher := eventwatcher.NewWatcher(invoiceStore, webhookStore, sender, cfg.WebhookCallbackURL, wallet.StreamTransactionEvents)
+	watcher := eventwatcher.NewWatcher(invoiceStore, webhookStore, sender, cfg.WebhookCallbackURL, wallet.StreamTransactionEvents).
+		WithSettleGrace(time.Duration(cfg.PaymentSettleGraceMinutes) * time.Minute)
 	go runEventWatcherWithBackoff(ctx, watcher, getCompletedByPaymentID)
 
-	// TTL enforcement's periodic sweep half (task brief part 2, item 1) — the
-	// other half, the confirm-time check, lives in
-	// internal/eventwatcher.handleTransaction (shared by both the live stream and
-	// Reconcile). Started alongside the event-watcher supervisor loop above,
-	// stopped cleanly on the same shutdown ctx — same shape as
-	// runWebhookRetryLoop below.
-	go runTTLSweepLoop(ctx, invoiceStore, ttlSweepTickerInterval)
+	// Expiry sweep: closes invoices past their deadline and fires invoice.expired.
+	// The rules (including the settlement grace period) live in
+	// internal/eventwatcher.Watcher.ExpireDue.
+	go runTTLSweepLoop(ctx, watcher.ExpireDue, ttlSweepTickerInterval)
 
 	// Automatic background retry loop for failed/stuck webhook deliveries (task
 	// brief part 2, item 2). Started alongside the event-watcher supervisor loop
@@ -391,7 +384,7 @@ func registerAdminRoutes(mux *http.ServeMux, adminServer *admin.Server, authToke
 // variant: running it synchronously avoids the double-count/race concern entirely
 // (no live event and no reconciled historical transaction can ever be "in flight"
 // for the same invoice at the same time), rather than relying on the
-// already-merged AddReceivedAmount atomic-accumulate fix to merely make such a race
+// transaction ledger's idempotence to merely make such a race
 // harmless. Reconciling a handful of non-terminal invoices via one gRPC call each
 // is expected to be fast relative to how rarely this runs (gateway startup, and
 // stream-error reconnects), so the added latency before the live stream (re)opens
@@ -473,21 +466,11 @@ func runWebhookRetryLoop(ctx context.Context, webhookStore *webhook.Store, sende
 	}
 }
 
-// runTTLSweepLoop is the periodic half of TTL enforcement (task brief part 2, item
-// 1): every interval, it calls invoice.Store.ExpireStale once (moving any
-// pending/seen invoice whose expires_at has passed to StatusExpired), logs the
-// outcome, and repeats, until ctx is cancelled. Same shape as runWebhookRetryLoop
-// above (ticker, select on ctx.Done()/ticker.C) — checking ctx.Done() in the select
-// (rather than only ever waiting on the ticker) means a context that's already
-// cancelled by the time this runs returns promptly without waiting for a full tick
-// interval first.
-//
-// This is only HALF of TTL enforcement — the other half, the confirm-time check
-// that closes the race this sweep alone can still lose (a payment landing in the
-// exact window between an invoice's expires_at passing and the next sweep tick),
-// lives in internal/eventwatcher.handleTransaction, shared by both the live event
-// stream and Reconcile.
-func runTTLSweepLoop(ctx context.Context, invoiceStore *invoice.Store, interval time.Duration) {
+// runTTLSweepLoop calls expireDue (eventwatcher.Watcher.ExpireDue in production)
+// once per interval until ctx is cancelled, logging the outcome. Checking ctx.Done()
+// in the select means an already-cancelled context returns promptly without waiting
+// for a tick.
+func runTTLSweepLoop(ctx context.Context, expireDue func(ctx context.Context) (int, error), interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -496,7 +479,7 @@ func runTTLSweepLoop(ctx context.Context, invoiceStore *invoice.Store, interval 
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			count, err := invoiceStore.ExpireStale(ctx)
+			count, err := expireDue(ctx)
 			if err != nil {
 				log.Printf("gateway: ttl sweep loop: %v", err)
 				continue

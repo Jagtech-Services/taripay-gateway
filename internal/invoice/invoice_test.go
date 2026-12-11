@@ -319,7 +319,7 @@ func recordTx(t *testing.T, s *Store, paymentID, txID string, amount uint64, sta
 	if err != nil {
 		t.Fatalf("GetByPaymentIDForUpdateTx() error = %v", err)
 	}
-	total, alreadyConfirmed, err = s.RecordTransactionTx(ctx, tx, inv.ID, txID, amount, status, "wallet-status-text")
+	total, alreadyConfirmed, err = s.RecordTransactionTx(ctx, tx, inv.ID, txID, amount, status, "wallet-status-text", time.Time{})
 	if err != nil {
 		return 0, false, err
 	}
@@ -502,75 +502,113 @@ func TestListNonTerminal(t *testing.T) {
 	}
 }
 
-func TestExpireStale(t *testing.T) {
+func TestListExpiryCandidates(t *testing.T) {
 	s := setupStore(t, nil)
 	ctx := context.Background()
 
-	// A pending invoice already past its expires_at.
-	stale, err := s.Create(ctx, "order-stale", 10, time.Hour)
-	if err != nil {
-		t.Fatalf("Create(stale) error = %v", err)
+	backdate := func(id uuid.UUID) {
+		t.Helper()
+		if _, err := s.db.Exec(ctx, `UPDATE invoices SET expires_at = now() - interval '1 minute' WHERE id = $1`, id); err != nil {
+			t.Fatalf("backdate expires_at: %v", err)
+		}
 	}
-	if _, err := s.db.Exec(ctx, `UPDATE invoices SET expires_at = now() - interval '1 minute' WHERE id = $1`, stale.ID); err != nil {
-		t.Fatalf("backdate expires_at: %v", err)
-	}
-
-	// A seen invoice, also stale.
-	seenStale, err := s.Create(ctx, "order-seen-stale", 10, time.Hour)
-	if err != nil {
-		t.Fatalf("Create(seenStale) error = %v", err)
-	}
-	if err := s.UpdateStatus(ctx, seenStale.ID, StatusSeen, nil); err != nil {
-		t.Fatalf("UpdateStatus(seenStale): %v", err)
-	}
-	if _, err := s.db.Exec(ctx, `UPDATE invoices SET expires_at = now() - interval '1 minute' WHERE id = $1`, seenStale.ID); err != nil {
-		t.Fatalf("backdate expires_at: %v", err)
-	}
-
-	// A fresh pending invoice, not stale — must not be touched.
-	fresh, err := s.Create(ctx, "order-fresh", 10, time.Hour)
-	if err != nil {
-		t.Fatalf("Create(fresh) error = %v", err)
-	}
-
-	// A confirmed invoice past expires_at — must not be touched (only
-	// pending/seen are eligible).
-	confirmedPast, err := s.Create(ctx, "order-confirmed-past", 10, time.Hour)
-	if err != nil {
-		t.Fatalf("Create(confirmedPast) error = %v", err)
-	}
-	now := time.Now().UTC()
-	if err := s.UpdateStatus(ctx, confirmedPast.ID, StatusConfirmed, &now); err != nil {
-		t.Fatalf("UpdateStatus(confirmedPast): %v", err)
-	}
-	if _, err := s.db.Exec(ctx, `UPDATE invoices SET expires_at = now() - interval '1 minute' WHERE id = $1`, confirmedPast.ID); err != nil {
-		t.Fatalf("backdate expires_at: %v", err)
-	}
-
-	count, err := s.ExpireStale(ctx)
-	if err != nil {
-		t.Fatalf("ExpireStale() error = %v", err)
-	}
-	if count != 2 {
-		t.Errorf("ExpireStale() count = %d, want 2", count)
-	}
-
-	for _, tc := range []struct {
-		name       string
-		id         uuid.UUID
-		wantStatus string
-	}{
-		{"stale pending -> expired", stale.ID, StatusExpired},
-		{"stale seen -> expired", seenStale.ID, StatusExpired},
-		{"fresh pending untouched", fresh.ID, StatusPending},
-		{"confirmed past untouched", confirmedPast.ID, StatusConfirmed},
-	} {
-		got, err := s.GetByID(ctx, tc.id)
+	create := func(orderRef, status string, overdue bool) uuid.UUID {
+		t.Helper()
+		inv, err := s.Create(ctx, orderRef, 10, time.Hour)
 		if err != nil {
-			t.Fatalf("%s: GetByID() error = %v", tc.name, err)
+			t.Fatalf("Create(%s) error = %v", orderRef, err)
 		}
-		if got.Status != tc.wantStatus {
-			t.Errorf("%s: Status = %q, want %q", tc.name, got.Status, tc.wantStatus)
+		if status != StatusPending {
+			if err := s.UpdateStatus(ctx, inv.ID, status, nil); err != nil {
+				t.Fatalf("UpdateStatus(%s): %v", orderRef, err)
+			}
 		}
+		if overdue {
+			backdate(inv.ID)
+		}
+		return inv.ID
+	}
+
+	want := map[uuid.UUID]bool{
+		create("pending-overdue", StatusPending, true):     true,
+		create("seen-overdue", StatusSeen, true):           true,
+		create("underpaid-overdue", StatusUnderpaid, true): true,
+	}
+	create("pending-fresh", StatusPending, false)
+	create("confirmed-overdue", StatusConfirmed, true)
+	create("expired-overdue", StatusExpired, true)
+	create("cancelled-overdue", StatusCancelled, true)
+
+	got, err := s.ListExpiryCandidates(ctx)
+	if err != nil {
+		t.Fatalf("ListExpiryCandidates() error = %v", err)
+	}
+	if len(got) != len(want) {
+		t.Errorf("ListExpiryCandidates() returned %d invoices, want %d", len(got), len(want))
+	}
+	for _, id := range got {
+		if !want[id] {
+			t.Errorf("ListExpiryCandidates() returned unexpected invoice %s", id)
+		}
+	}
+}
+
+func TestLedgerSummaryTx(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+	inv, err := s.Create(ctx, "order-summary", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	tx, err := s.Pool().Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin() error = %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	before := inv.ExpiresAt.Add(-time.Minute)
+	after := inv.ExpiresAt.Add(time.Minute)
+	record := func(txID, status string, observedAt time.Time) {
+		t.Helper()
+		if _, _, err := s.RecordTransactionTx(ctx, tx, inv.ID, txID, 100, status, "wallet", observedAt); err != nil {
+			t.Fatalf("RecordTransactionTx(%s) error = %v", txID, err)
+		}
+	}
+
+	summary, err := s.LedgerSummaryTx(ctx, tx, inv.ID, "missing", inv.ExpiresAt)
+	if err != nil {
+		t.Fatalf("LedgerSummaryTx() error = %v", err)
+	}
+	if summary.SeenCount != 0 || summary.OnTimeInFlight || !summary.TxFirstSeenAt.IsZero() {
+		t.Errorf("empty ledger summary = %+v, want zero value", summary)
+	}
+
+	record("late-seen", StatusSeen, after)
+	record("confirmed", StatusConfirmed, before)
+	record("rejected", StatusRejected, before)
+	summary, err = s.LedgerSummaryTx(ctx, tx, inv.ID, "late-seen", inv.ExpiresAt)
+	if err != nil {
+		t.Fatalf("LedgerSummaryTx() error = %v", err)
+	}
+	if summary.SeenCount != 1 || summary.OnTimeInFlight {
+		t.Errorf("summary = %+v, want SeenCount 1 and no on-time payment in flight (confirmed and rejected rows are not in flight)", summary)
+	}
+	if !summary.TxFirstSeenAt.Equal(after) {
+		t.Errorf("TxFirstSeenAt = %v, want %v", summary.TxFirstSeenAt, after)
+	}
+
+	record("on-time-seen", StatusSeen, before)
+	// A later event for the same transaction must not move its first_seen_at.
+	record("on-time-seen", StatusSeen, after)
+	summary, err = s.LedgerSummaryTx(ctx, tx, inv.ID, "on-time-seen", inv.ExpiresAt)
+	if err != nil {
+		t.Fatalf("LedgerSummaryTx() error = %v", err)
+	}
+	if summary.SeenCount != 2 || !summary.OnTimeInFlight {
+		t.Errorf("summary = %+v, want SeenCount 2 with an on-time payment in flight", summary)
+	}
+	if !summary.TxFirstSeenAt.Equal(before) {
+		t.Errorf("TxFirstSeenAt = %v, want %v (first_seen_at is set once)", summary.TxFirstSeenAt, before)
 	}
 }

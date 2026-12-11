@@ -44,6 +44,16 @@ const DefaultConfirmationDepth = 3
 // is set.
 const DefaultInvoiceTTLMinutes = 30
 
+// DefaultPaymentSettleGraceMinutes is a PLACEHOLDER, UNCONFIRMED default, same
+// caveat as DefaultConfirmationDepth above: not yet confirmed with the project owner.
+// It is how long past its expires_at an invoice stays open when a payment was first
+// seen on time but has not confirmed yet. 60 minutes is a guess sized to cover slow
+// confirmation, informed by one Esmeralda testnet run (2026-12-10) in which a
+// payment took about 8 minutes from first seen to confirmed; it is not derived from
+// Tari's confirmation rules. Override via TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES or
+// payment_settle_grace_minutes in a config file. 0 disables the grace period.
+const DefaultPaymentSettleGraceMinutes = 60
+
 // Env var names, following this org's <PROJECT>_<FIELD> convention (see
 // go-tari-ootle-explorer's TARI_OOTLE_EXPLORER_* / this repo's TARIPAY_* prefix).
 const (
@@ -53,6 +63,7 @@ const (
 	envHTTPListenAddr     = "TARIPAY_HTTP_LISTEN_ADDR"
 	envConfirmationDepth  = "TARIPAY_CONFIRMATION_DEPTH"
 	envInvoiceTTLMinutes  = "TARIPAY_INVOICE_TTL_MINUTES"
+	envSettleGraceMinutes = "TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES"
 	envWebhookCallbackURL = "TARIPAY_WEBHOOK_CALLBACK_URL"
 	envWebhookHMACSecret  = "TARIPAY_WEBHOOK_HMAC_SECRET"
 	envAdminAuthToken     = "TARIPAY_ADMIN_AUTH_TOKEN"
@@ -75,14 +86,16 @@ const (
 // the webhook fields. See cmd/gateway/main.go's admin-route wiring for that
 // enforcement; this package only resolves the value.
 type Config struct {
-	WalletGRPCAddress  string
-	PostgresDSN        string
-	HTTPListenAddr     string
-	ConfirmationDepth  int
-	InvoiceTTLMinutes  int
-	WebhookCallbackURL string
-	WebhookHMACSecret  string
-	AdminAuthToken     string
+	WalletGRPCAddress string
+	PostgresDSN       string
+	HTTPListenAddr    string
+	ConfirmationDepth int
+	InvoiceTTLMinutes int
+	// PaymentSettleGraceMinutes: see DefaultPaymentSettleGraceMinutes.
+	PaymentSettleGraceMinutes int
+	WebhookCallbackURL        string
+	WebhookHMACSecret         string
+	AdminAuthToken            string
 }
 
 // Flags holds every CLI-flag-shaped override this package accepts. Callers (cmd/*
@@ -109,15 +122,16 @@ type Config struct {
 // Load()-time-required default, so there's no ambiguity a pointer would need to
 // resolve).
 type Flags struct {
-	ConfigFile         string
-	WalletGRPCAddress  string
-	PostgresDSN        string
-	HTTPListenAddr     string
-	ConfirmationDepth  *int
-	InvoiceTTLMinutes  *int
-	WebhookCallbackURL string
-	WebhookHMACSecret  string
-	AdminAuthToken     string
+	ConfigFile                string
+	WalletGRPCAddress         string
+	PostgresDSN               string
+	HTTPListenAddr            string
+	ConfirmationDepth         *int
+	InvoiceTTLMinutes         *int
+	PaymentSettleGraceMinutes *int
+	WebhookCallbackURL        string
+	WebhookHMACSecret         string
+	AdminAuthToken            string
 }
 
 // fileConfig is the raw shape decoded from an optional TOML config file. A config file
@@ -125,14 +139,15 @@ type Flags struct {
 // default config file path, per AGENTS.md's rule against hardcoded/implicit infra
 // assumptions.
 type fileConfig struct {
-	WalletGRPCAddress  string `toml:"wallet_grpc_address"`
-	PostgresDSN        string `toml:"postgres_dsn"`
-	HTTPListenAddr     string `toml:"http_listen_addr"`
-	ConfirmationDepth  *int   `toml:"confirmation_depth"`
-	InvoiceTTLMinutes  *int   `toml:"invoice_ttl_minutes"`
-	WebhookCallbackURL string `toml:"webhook_callback_url"`
-	WebhookHMACSecret  string `toml:"webhook_hmac_secret"`
-	AdminAuthToken     string `toml:"admin_auth_token"`
+	WalletGRPCAddress         string `toml:"wallet_grpc_address"`
+	PostgresDSN               string `toml:"postgres_dsn"`
+	HTTPListenAddr            string `toml:"http_listen_addr"`
+	ConfirmationDepth         *int   `toml:"confirmation_depth"`
+	InvoiceTTLMinutes         *int   `toml:"invoice_ttl_minutes"`
+	PaymentSettleGraceMinutes *int   `toml:"payment_settle_grace_minutes"`
+	WebhookCallbackURL        string `toml:"webhook_callback_url"`
+	WebhookHMACSecret         string `toml:"webhook_hmac_secret"`
+	AdminAuthToken            string `toml:"admin_auth_token"`
 }
 
 // Load resolves a Config from flags, env vars, an optional TOML config file, and this
@@ -182,6 +197,14 @@ func Load(flags Flags) (*Config, error) {
 	// package's Config doc comment: cmd/gateway must still start and serve
 	// invoice creation/lookup with webhook delivery unconfigured, only warning
 	// (not failing) when either is empty.
+	settleGraceMinutes, err := firstNonZeroIntWithEnv(flags.PaymentSettleGraceMinutes, envSettleGraceMinutes, file.PaymentSettleGraceMinutes, DefaultPaymentSettleGraceMinutes)
+	if err != nil {
+		return nil, fmt.Errorf("config: %s: %w", envSettleGraceMinutes, err)
+	}
+	if settleGraceMinutes < 0 {
+		return nil, fmt.Errorf("config: %s: must not be negative, got %d", envSettleGraceMinutes, settleGraceMinutes)
+	}
+
 	webhookCallbackURL := firstNonEmpty(flags.WebhookCallbackURL, os.Getenv(envWebhookCallbackURL), file.WebhookCallbackURL)
 	webhookHMACSecret := firstNonEmpty(flags.WebhookHMACSecret, os.Getenv(envWebhookHMACSecret), file.WebhookHMACSecret)
 
@@ -192,14 +215,15 @@ func Load(flags Flags) (*Config, error) {
 	adminAuthToken := firstNonEmpty(flags.AdminAuthToken, os.Getenv(envAdminAuthToken), file.AdminAuthToken)
 
 	return &Config{
-		WalletGRPCAddress:  walletAddr,
-		PostgresDSN:        postgresDSN,
-		HTTPListenAddr:     httpAddr,
-		ConfirmationDepth:  confirmationDepth,
-		InvoiceTTLMinutes:  invoiceTTLMinutes,
-		WebhookCallbackURL: webhookCallbackURL,
-		WebhookHMACSecret:  webhookHMACSecret,
-		AdminAuthToken:     adminAuthToken,
+		WalletGRPCAddress:         walletAddr,
+		PostgresDSN:               postgresDSN,
+		HTTPListenAddr:            httpAddr,
+		ConfirmationDepth:         confirmationDepth,
+		InvoiceTTLMinutes:         invoiceTTLMinutes,
+		PaymentSettleGraceMinutes: settleGraceMinutes,
+		WebhookCallbackURL:        webhookCallbackURL,
+		WebhookHMACSecret:         webhookHMACSecret,
+		AdminAuthToken:            adminAuthToken,
 	}, nil
 }
 

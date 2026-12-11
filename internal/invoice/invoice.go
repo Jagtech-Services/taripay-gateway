@@ -5,7 +5,7 @@
 // Phase 1b (a separate, later dispatch — the event-watcher/webhook delivery loop and
 // the HTMX admin UI) imports this package's Store without full context of how it was
 // built, so its public surface was kept intentionally narrow through Phase 1a: Create,
-// GetByID, GetByPaymentID, UpdateStatus, ExpireStale. Phase 1b (this dispatch) adds
+// GetByID, GetByPaymentID, UpdateStatus. Phase 1b (this dispatch) adds
 // exactly two small, additive things on top, each cited at its own definition rather
 // than expanding the surface speculatively: the StatusRejected constant, and a List
 // method for the admin UI's invoice-listing views.
@@ -75,17 +75,13 @@ const (
 	StatusExpired   = "expired"
 	StatusCancelled = "cancelled"
 
-	// StatusRejected is a Phase 1b addition (see internal/eventwatcher's status-
-	// mapping doc comment for the full rationale): it means the wallet's own
-	// transaction-event stream reported a non-mined-confirmed, non-in-flight
-	// terminal status (e.g. TRANSACTION_STATUS_REJECTED,
-	// TRANSACTION_STATUS_NOT_FOUND) for this invoice's payment_id — the chain
-	// rejected/lost the transaction, as opposed to StatusCancelled, which means
-	// the merchant/customer explicitly cancelled the invoice before any payment
-	// was ever detected. Overloading StatusCancelled for both cases would make it
-	// impossible to tell "customer never paid, we gave up" apart from "customer's
-	// payment was rejected by the chain" from the status column alone, so this is
-	// kept as its own value per the task brief's explicit instruction.
+	// StatusRejected is used in two places. In the invoice_transactions ledger
+	// it marks a single transaction the wallet rejected. As an INVOICE status it
+	// is legacy: earlier versions closed an invoice as rejected when its payment
+	// was rejected (or the wallet reported a status they did not recognise). The
+	// gateway no longer does that — a rejected transaction leaves the invoice
+	// payable (see internal/eventwatcher's applyTransaction) — but invoices
+	// already in this status stay terminal.
 	StatusRejected = "rejected"
 
 	// StatusUnderpaid is a C2-fix addition (task brief part 1, same "narrow,
@@ -325,7 +321,7 @@ var ErrInvalidTransaction = errors.New("invoice: invalid transaction")
 // ... FOR UPDATE) on the invoice until tx ends. internal/eventwatcher holds this lock
 // across "record the transaction, recompute the received total, decide and write the
 // new status" so two events for the same invoice can never interleave, and so the
-// TTL sweep cannot change the status underneath that decision.
+// expiry sweep cannot change the status underneath that decision.
 func (s *Store) GetByPaymentIDForUpdateTx(ctx context.Context, tx pgx.Tx, paymentID string) (*Invoice, error) {
 	row := tx.QueryRow(ctx, `
 		SELECT id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari
@@ -356,7 +352,12 @@ func (s *Store) GetByPaymentIDForUpdateTx(ctx context.Context, tx pgx.Tx, paymen
 // without it would be worse. Callers should log that case.
 //
 // Callers must hold the invoice's row lock (GetByPaymentIDForUpdateTx) in tx.
-func (s *Store) RecordTransactionTx(ctx context.Context, tx pgx.Tx, invoiceID uuid.UUID, txID string, amount uint64, status, walletStatus string) (confirmedTotal uint64, alreadyConfirmed bool, err error) {
+//
+// observedAt is when the transaction was first observed, and is stored as the row's
+// first_seen_at only when the row is created (a later event never moves it). The
+// zero time means "now". It is what decides whether a payment arrived before the
+// invoice's expires_at (see LedgerSummaryTx).
+func (s *Store) RecordTransactionTx(ctx context.Context, tx pgx.Tx, invoiceID uuid.UUID, txID string, amount uint64, status, walletStatus string, observedAt time.Time) (confirmedTotal uint64, alreadyConfirmed bool, err error) {
 	if txID == "" {
 		return 0, false, fmt.Errorf("%w: empty tx_id", ErrInvalidTransaction)
 	}
@@ -364,9 +365,14 @@ func (s *Store) RecordTransactionTx(ctx context.Context, tx pgx.Tx, invoiceID uu
 		return 0, false, fmt.Errorf("%w: amount %d exceeds BIGINT range", ErrInvalidTransaction, amount)
 	}
 
+	var firstSeen *time.Time
+	if !observedAt.IsZero() {
+		firstSeen = &observedAt
+	}
+
 	tag, err := tx.Exec(ctx, `
-		INSERT INTO invoice_transactions (invoice_id, tx_id, amount_utari, status, wallet_status, confirmed_at)
-		VALUES ($1, $2, $3, $4::text, $5, CASE WHEN $4::text = $6 THEN now() END)
+		INSERT INTO invoice_transactions (invoice_id, tx_id, amount_utari, status, wallet_status, confirmed_at, first_seen_at)
+		VALUES ($1, $2, $3, $4::text, $5, CASE WHEN $4::text = $6 THEN now() END, COALESCE($7::timestamptz, now()))
 		ON CONFLICT (invoice_id, tx_id) DO UPDATE
 		SET amount_utari = EXCLUDED.amount_utari,
 		    status = EXCLUDED.status,
@@ -374,7 +380,7 @@ func (s *Store) RecordTransactionTx(ctx context.Context, tx pgx.Tx, invoiceID uu
 		    updated_at = now(),
 		    confirmed_at = EXCLUDED.confirmed_at
 		WHERE invoice_transactions.status <> $6
-	`, invoiceID, txID, int64(amount), status, walletStatus, StatusConfirmed)
+	`, invoiceID, txID, int64(amount), status, walletStatus, StatusConfirmed, firstSeen)
 	if err != nil {
 		return 0, false, fmt.Errorf("invoice: record transaction: %w", err)
 	}
@@ -400,18 +406,90 @@ func (s *Store) RecordTransactionTx(ctx context.Context, tx pgx.Tx, invoiceID uu
 	return uint64(total), alreadyConfirmed, nil
 }
 
-// ExpireStale sets any pending/seen invoice whose expires_at has passed to expired,
-// and returns the count of rows affected.
-func (s *Store) ExpireStale(ctx context.Context) (int64, error) {
-	tag, err := s.db.Exec(ctx, `
-		UPDATE invoices
-		SET status = $1
-		WHERE status IN ($2, $3) AND expires_at < now()
-	`, StatusExpired, StatusPending, StatusSeen)
+// LedgerSummary is what the lifecycle rules need to know about an invoice's ledger
+// beyond the confirmed total (which RecordTransactionTx already returns).
+type LedgerSummary struct {
+	// SeenCount is the number of transactions seen by the wallet but not yet
+	// confirmed (and not rejected).
+	SeenCount int
+	// OnTimeInFlight reports whether at least one of those unconfirmed transactions
+	// was first seen at or before the invoice's expires_at — i.e. the customer paid
+	// in time and the invoice is only waiting on the chain.
+	OnTimeInFlight bool
+	// TxFirstSeenAt is the first_seen_at of the transaction named in the call, or
+	// the zero time if there is no such row (or no transaction was named).
+	TxFirstSeenAt time.Time
+}
+
+// LedgerSummaryTx summarises invoiceID's ledger inside tx. txID may be empty.
+// Callers must hold the invoice's row lock in tx.
+func (s *Store) LedgerSummaryTx(ctx context.Context, tx pgx.Tx, invoiceID uuid.UUID, txID string, expiresAt time.Time) (LedgerSummary, error) {
+	var (
+		summary   LedgerSummary
+		onTime    int
+		firstSeen *time.Time
+	)
+	err := tx.QueryRow(ctx, `
+		SELECT
+			COUNT(*) FILTER (WHERE status = $2),
+			COUNT(*) FILTER (WHERE status = $2 AND first_seen_at <= $3),
+			MIN(first_seen_at) FILTER (WHERE tx_id = $4)
+		FROM invoice_transactions
+		WHERE invoice_id = $1
+	`, invoiceID, StatusSeen, expiresAt, txID).Scan(&summary.SeenCount, &onTime, &firstSeen)
 	if err != nil {
-		return 0, fmt.Errorf("invoice: expire stale: %w", err)
+		return LedgerSummary{}, fmt.Errorf("invoice: ledger summary: %w", err)
 	}
-	return tag.RowsAffected(), nil
+	summary.OnTimeInFlight = onTime > 0
+	if firstSeen != nil {
+		summary.TxFirstSeenAt = *firstSeen
+	}
+	return summary, nil
+}
+
+// GetByIDForUpdateTx is GetByID inside tx, taking a row lock (SELECT ... FOR
+// UPDATE), for the expiry sweep.
+func (s *Store) GetByIDForUpdateTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Invoice, error) {
+	row := tx.QueryRow(ctx, `
+		SELECT id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari
+		FROM invoices WHERE id = $1
+		FOR UPDATE
+	`, id)
+	return scanInvoice(row)
+}
+
+// ListExpiryCandidates returns the IDs of every non-terminal invoice whose
+// expires_at has passed. Being a candidate does not mean the invoice expires: an
+// invoice with an on-time payment still in flight gets a settlement grace period,
+// which internal/eventwatcher decides under the invoice's row lock.
+func (s *Store) ListExpiryCandidates(ctx context.Context) ([]uuid.UUID, error) {
+	terminal := make([]string, 0, len(TerminalStatuses))
+	for status := range TerminalStatuses {
+		terminal = append(terminal, status)
+	}
+
+	rows, err := s.db.Query(ctx, `
+		SELECT id FROM invoices
+		WHERE status != ALL($1) AND expires_at < now()
+		ORDER BY expires_at ASC
+	`, terminal)
+	if err != nil {
+		return nil, fmt.Errorf("invoice: list expiry candidates: %w", err)
+	}
+	defer rows.Close()
+
+	var out []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("invoice: list expiry candidates: scan: %w", err)
+		}
+		out = append(out, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("invoice: list expiry candidates: rows: %w", err)
+	}
+	return out, nil
 }
 
 // List returns invoices ordered newest-first, optionally filtered to a single status
