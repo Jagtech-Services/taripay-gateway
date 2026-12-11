@@ -336,6 +336,7 @@ func (w *Watcher) queueWebhook(ctx context.Context, tx pgx.Tx, inv *invoice.Invo
 		AmountReceivedUTari: received,
 		TxID:                txID,
 		Event:               event,
+		Chain:               inv.Chain,
 	}
 	if confirmedAt != nil {
 		payload.ConfirmedAt = confirmedAt.UTC().Format(time.RFC3339)
@@ -382,7 +383,15 @@ func (w *Watcher) applyTransaction(ctx context.Context, paymentID, txID, status 
 		log.Printf("eventwatcher: unrecognised wallet status %q (payment_id=%q, tx_id=%s) — ignoring event", status, paymentID, txID)
 		return nil, nil
 	}
+	return w.applyChainTransaction(ctx, invoice.ChainL1, paymentID, txID, txStatus, status, amount, observedAt)
+}
 
+// applyChainTransaction is applyTransaction for a payment seen on the given chain,
+// with the wallet's status already mapped to txStatus (confirmed, seen or
+// rejected). A payment only ever counts towards an invoice on the same chain: the
+// two chains carry different assets, so a payment on one must never settle an
+// invoice issued on the other, even if it quotes that invoice's payment ID.
+func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, txID, txStatus, status string, amount uint64, observedAt time.Time) ([]*webhook.Delivery, error) {
 	tx, err := w.invoiceStore.Pool().Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin tx: %w", err)
@@ -397,6 +406,10 @@ func (w *Watcher) applyTransaction(ctx context.Context, paymentID, txID, status 
 			return nil, nil
 		}
 		return nil, fmt.Errorf("lookup invoice: %w", err)
+	}
+	if inv.Chain != chain {
+		log.Printf("eventwatcher: WRONG CHAIN: a payment on chain %q (tx_id=%s, amount=%d) quotes payment_id %q, which belongs to invoice %s on chain %q — not counted", chain, txID, amount, paymentID, inv.ID, inv.Chain)
+		return nil, nil
 	}
 
 	total, alreadyConfirmed, err := w.invoiceStore.RecordTransactionTx(ctx, tx, inv.ID, txID, amount, txStatus, status, observedAt)
@@ -615,6 +628,10 @@ func (w *Watcher) Reconcile(ctx context.Context, getCompletedByPaymentID GetComp
 	for _, inv := range invoices {
 		if ctx.Err() != nil {
 			return examined, ctx.Err()
+		}
+		if inv.Chain != invoice.ChainL1 {
+			// Not a layer-1 invoice: this wallet has nothing to say about it.
+			continue
 		}
 		examined++
 

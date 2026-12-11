@@ -17,7 +17,7 @@
 {{else}}
 <table>
     <thead>
-    <tr><th>Created</th><th>Order Ref</th><th>Amount (uT)</th><th>Received (uT)</th><th>Status</th><th>Payment ID</th><th>Address</th><th>Expires</th><th>Confirmed</th></tr>
+    <tr><th>Created</th><th>Order Ref</th><th>Amount (uT)</th><th>Received (uT)</th><th>Status</th><th>Chain</th><th>Payment ID</th><th>Address</th><th>Expires</th><th>Confirmed</th></tr>
     </thead>
     <tbody>
     {{range .Invoices}}
@@ -27,6 +27,7 @@
         <td>{{.AmountUTari}}</td>
         <td>{{.AmountReceivedUTari}}</td>
         <td>{{.Status}}</td>
+        <td>{{.Chain}}</td>
         <td>{{.PaymentID}}</td>
         <td>{{.Address}}</td>
         <td>{{.ExpiresAtDisplay}}</td>

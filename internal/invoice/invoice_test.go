@@ -714,3 +714,53 @@ func TestCreateOrGet_ConcurrentRequestsCreateOneInvoice(t *testing.T) {
 		t.Errorf("invoice rows for the order = %d, want 1", rows)
 	}
 }
+
+func TestCreateOrGetOn_Chains(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+
+	if s.HasChain(ChainOotle) {
+		t.Fatal("HasChain(ootle) = true before a resolver is set")
+	}
+	if _, _, err := s.CreateOrGetOn(ctx, ChainOotle, "order-ootle", 1000, time.Hour); !errors.Is(err, ErrChainUnavailable) {
+		t.Fatalf("CreateOrGetOn(ootle) without a resolver: error = %v, want ErrChainUnavailable", err)
+	}
+
+	s.WithChainResolver(ChainOotle, func(paymentID string) (string, error) { return "otl-" + paymentID, nil })
+	if !s.HasChain(ChainOotle) || !s.HasChain(ChainL1) {
+		t.Fatal("HasChain() = false for a configured chain")
+	}
+
+	inv, created, err := s.CreateOrGetOn(ctx, ChainOotle, "order-ootle", 1000, time.Hour)
+	if err != nil || !created {
+		t.Fatalf("CreateOrGetOn(ootle) = created %t, error %v", created, err)
+	}
+	if inv.Chain != ChainOotle || inv.Address != "otl-"+inv.PaymentID {
+		t.Errorf("Chain = %q, Address = %q", inv.Chain, inv.Address)
+	}
+	got, err := s.GetByID(ctx, inv.ID)
+	if err != nil || got.Chain != ChainOotle {
+		t.Errorf("stored Chain = %q (error %v), want ootle", got.Chain, err)
+	}
+
+	// Same order, same chain and amount: the same invoice.
+	again, created, err := s.CreateOrGetOn(ctx, ChainOotle, "order-ootle", 1000, time.Hour)
+	if err != nil || created || again.ID != inv.ID {
+		t.Errorf("retry = id %v, created %t, error %v; want the first invoice", again, created, err)
+	}
+	// Same order on the other chain: a conflict while the first is open.
+	if _, _, err := s.CreateOrGetOn(ctx, ChainL1, "order-ootle", 1000, time.Hour); !errors.Is(err, ErrOrderRefConflict) {
+		t.Errorf("same order on l1: error = %v, want ErrOrderRefConflict", err)
+	}
+
+	// CreateOrGet and Create are layer 1.
+	l1, _, err := s.CreateOrGet(ctx, "order-l1", 1000, time.Hour)
+	if err != nil || l1.Chain != ChainL1 {
+		t.Errorf("CreateOrGet() chain = %q, error %v; want l1", l1.Chain, err)
+	}
+
+	// The database refuses a chain it does not know.
+	if _, err := s.Pool().Exec(ctx, `UPDATE invoices SET chain = 'bitcoin' WHERE id = $1`, l1.ID); err == nil {
+		t.Error("an unknown chain value was accepted by the database")
+	}
+}

@@ -70,6 +70,9 @@ type Payload struct {
 	ConfirmedAt string `json:"confirmed_at,omitempty"`
 	Event       string `json:"event"`
 
+	// Chain is the network the invoice is paid on: "l1" or "ootle".
+	Chain string `json:"chain,omitempty"`
+
 	// AmountReceivedUTari is a C2-fix addition (task brief "fix C2 and add
 	// auth", part 1): the cumulative amount actually received so far for this
 	// invoice (invoice.Invoice.AmountReceivedUTari at the time this webhook

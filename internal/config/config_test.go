@@ -270,3 +270,49 @@ func TestLoad_APIAuthToken(t *testing.T) {
 		t.Errorf("env APIAuthToken = %q, want %q (env beats file)", cfg.APIAuthToken, "from-env")
 	}
 }
+
+func TestLoad_Ootle(t *testing.T) {
+	t.Setenv(envPostgresDSN, "postgres://example/db")
+
+	cfg, err := Load(Flags{})
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.OotleWalletdURL != "" || cfg.OotleWalletdAPIKey != "" || cfg.OotleAccount != "" {
+		t.Errorf("ootle defaults = %q, %q, %q; want all empty (Ootle off by default)", cfg.OotleWalletdURL, cfg.OotleWalletdAPIKey, cfg.OotleAccount)
+	}
+	if cfg.OotleResourceAddress != DefaultOotleResourceAddress || cfg.OotlePollSeconds != DefaultOotlePollSeconds {
+		t.Errorf("ootle defaults: resource %q, poll %d", cfg.OotleResourceAddress, cfg.OotlePollSeconds)
+	}
+
+	path := writeTempConfig(t, "ootle_walletd_url = \"http://file:5100\"\nootle_walletd_api_key = \"file-key\"\nootle_account = \"shop\"\nootle_resource_address = \"resource_ff\"\nootle_poll_seconds = 5\n")
+	cfg, err = Load(Flags{ConfigFile: path})
+	if err != nil {
+		t.Fatalf("Load() with file error = %v", err)
+	}
+	if cfg.OotleWalletdURL != "http://file:5100" || cfg.OotleWalletdAPIKey != "file-key" || cfg.OotleAccount != "shop" || cfg.OotleResourceAddress != "resource_ff" || cfg.OotlePollSeconds != 5 {
+		t.Errorf("file values not applied: %+v", cfg)
+	}
+
+	t.Setenv(envOotleWalletdURL, "http://env:5100")
+	t.Setenv(envOotleWalletdAPIKey, "env-key")
+	t.Setenv(envOotlePollSeconds, "30")
+	cfg, err = Load(Flags{ConfigFile: path})
+	if err != nil {
+		t.Fatalf("Load() with env error = %v", err)
+	}
+	if cfg.OotleWalletdURL != "http://env:5100" || cfg.OotleWalletdAPIKey != "env-key" || cfg.OotlePollSeconds != 30 {
+		t.Errorf("env should beat file: url %q, key %q, poll %d", cfg.OotleWalletdURL, cfg.OotleWalletdAPIKey, cfg.OotlePollSeconds)
+	}
+	cfg, err = Load(Flags{ConfigFile: path, OotleWalletdURL: "http://flag:5100"})
+	if err != nil || cfg.OotleWalletdURL != "http://flag:5100" {
+		t.Errorf("flag should beat env: url %q, error %v", cfg.OotleWalletdURL, err)
+	}
+
+	for _, bad := range []string{"0", "-3", "soon"} {
+		t.Setenv(envOotlePollSeconds, bad)
+		if _, err := Load(Flags{}); err == nil {
+			t.Errorf("%s=%q was accepted", envOotlePollSeconds, bad)
+		}
+	}
+}

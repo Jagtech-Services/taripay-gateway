@@ -54,6 +54,21 @@ const DefaultInvoiceTTLMinutes = 30
 // payment_settle_grace_minutes in a config file. 0 disables the grace period.
 const DefaultPaymentSettleGraceMinutes = 60
 
+// DefaultOotleResourceAddress is the Ootle network's native Tari resource
+// (STEALTH_TARI_RESOURCE_ADDRESS in tari-ootle
+// crates/template_lib_types/src/constants.rs), whose smallest unit is the
+// microtari. It is what Ootle invoices are paid in unless
+// TARIPAY_OOTLE_RESOURCE_ADDRESS / ootle_resource_address names another resource.
+const DefaultOotleResourceAddress = "resource_0101010101010101010101010101010101010101010101010101010101010101"
+
+// DefaultOotlePollSeconds is a PLACEHOLDER, UNCONFIRMED default, same caveat as
+// DefaultConfirmationDepth above: how often the gateway asks the Ootle wallet
+// daemon for received payments. 15 seconds is a guess that keeps a customer's
+// wait short without hammering the wallet; it is not derived from the Ootle
+// network's block time. Override via TARIPAY_OOTLE_POLL_SECONDS or
+// ootle_poll_seconds in a config file.
+const DefaultOotlePollSeconds = 15
+
 // Env var names, following this org's <PROJECT>_<FIELD> convention (see
 // go-tari-ootle-explorer's TARI_OOTLE_EXPLORER_* / this repo's TARIPAY_* prefix).
 const (
@@ -68,6 +83,12 @@ const (
 	envWebhookHMACSecret  = "TARIPAY_WEBHOOK_HMAC_SECRET"
 	envAdminAuthToken     = "TARIPAY_ADMIN_AUTH_TOKEN"
 	envAPIAuthToken       = "TARIPAY_API_AUTH_TOKEN"
+
+	envOotleWalletdURL      = "TARIPAY_OOTLE_WALLETD_URL"
+	envOotleWalletdAPIKey   = "TARIPAY_OOTLE_WALLETD_API_KEY"
+	envOotleAccount         = "TARIPAY_OOTLE_ACCOUNT"
+	envOotleResourceAddress = "TARIPAY_OOTLE_RESOURCE_ADDRESS"
+	envOotlePollSeconds     = "TARIPAY_OOTLE_POLL_SECONDS"
 )
 
 // Config is the fully-resolved, ready-to-use configuration.
@@ -104,6 +125,24 @@ type Config struct {
 	// than left open: anyone who could reach the port could otherwise mint
 	// invoices and wallet addresses.
 	APIAuthToken string
+
+	// Ootle (layer 2) invoices. They are off unless OotleWalletdURL is set: it is
+	// the JSON-RPC address of the merchant's own tari_ootle_walletd (for example
+	// http://127.0.0.1:5100). There is no default, so a layer-1-only deployment is
+	// unaffected.
+	OotleWalletdURL string
+	// OotleWalletdAPIKey is a wallet daemon API key the gateway sends as a bearer
+	// token. Env var or config file only, never a CLI flag. If it is empty the
+	// gateway asks the daemon for short-lived read-only tokens instead, which only
+	// works against a daemon running with authentication "none".
+	OotleWalletdAPIKey string
+	// OotleAccount is the name of the wallet account that receives payments.
+	// Empty means the wallet's default account.
+	OotleAccount string
+	// OotleResourceAddress: see DefaultOotleResourceAddress.
+	OotleResourceAddress string
+	// OotlePollSeconds: see DefaultOotlePollSeconds.
+	OotlePollSeconds int
 }
 
 // Flags holds every CLI-flag-shaped override this package accepts. Callers (cmd/*
@@ -140,6 +179,7 @@ type Flags struct {
 	WebhookCallbackURL        string
 	WebhookHMACSecret         string
 	AdminAuthToken            string
+	OotleWalletdURL           string
 }
 
 // fileConfig is the raw shape decoded from an optional TOML config file. A config file
@@ -157,6 +197,11 @@ type fileConfig struct {
 	WebhookHMACSecret         string `toml:"webhook_hmac_secret"`
 	AdminAuthToken            string `toml:"admin_auth_token"`
 	APIAuthToken              string `toml:"api_auth_token"`
+	OotleWalletdURL           string `toml:"ootle_walletd_url"`
+	OotleWalletdAPIKey        string `toml:"ootle_walletd_api_key"`
+	OotleAccount              string `toml:"ootle_account"`
+	OotleResourceAddress      string `toml:"ootle_resource_address"`
+	OotlePollSeconds          *int   `toml:"ootle_poll_seconds"`
 }
 
 // Load resolves a Config from flags, env vars, an optional TOML config file, and this
@@ -223,6 +268,14 @@ func Load(flags Flags) (*Config, error) {
 	// "don't register the admin routes at all if unset" behavior.
 	adminAuthToken := firstNonEmpty(flags.AdminAuthToken, os.Getenv(envAdminAuthToken), file.AdminAuthToken)
 
+	ootlePollSeconds, err := firstNonZeroIntWithEnv(nil, envOotlePollSeconds, file.OotlePollSeconds, DefaultOotlePollSeconds)
+	if err != nil {
+		return nil, fmt.Errorf("config: %s: %w", envOotlePollSeconds, err)
+	}
+	if ootlePollSeconds < 1 {
+		return nil, fmt.Errorf("config: %s: must be at least 1, got %d", envOotlePollSeconds, ootlePollSeconds)
+	}
+
 	return &Config{
 		WalletGRPCAddress:         walletAddr,
 		PostgresDSN:               postgresDSN,
@@ -234,6 +287,11 @@ func Load(flags Flags) (*Config, error) {
 		WebhookHMACSecret:         webhookHMACSecret,
 		AdminAuthToken:            adminAuthToken,
 		APIAuthToken:              firstNonEmpty(os.Getenv(envAPIAuthToken), file.APIAuthToken),
+		OotleWalletdURL:           firstNonEmpty(flags.OotleWalletdURL, os.Getenv(envOotleWalletdURL), file.OotleWalletdURL),
+		OotleWalletdAPIKey:        firstNonEmpty(os.Getenv(envOotleWalletdAPIKey), file.OotleWalletdAPIKey),
+		OotleAccount:              firstNonEmpty(os.Getenv(envOotleAccount), file.OotleAccount),
+		OotleResourceAddress:      firstNonEmpty(os.Getenv(envOotleResourceAddress), file.OotleResourceAddress, DefaultOotleResourceAddress),
+		OotlePollSeconds:          ootlePollSeconds,
 	}, nil
 }
 

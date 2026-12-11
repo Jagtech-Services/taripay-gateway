@@ -47,6 +47,13 @@ func postInvoice(baseURL string, body []byte) (*http.Response, error) {
 
 func setupTestServer(t *testing.T, resolveErr error) *httptest.Server {
 	t.Helper()
+	return setupTestServerWithStore(t, resolveErr, nil)
+}
+
+// setupTestServerWithStore is setupTestServer with a hook to configure the invoice
+// store (for example to enable Ootle invoices) before the server starts.
+func setupTestServerWithStore(t *testing.T, resolveErr error, configure func(*invoice.Store)) *httptest.Server {
+	t.Helper()
 	dsn := os.Getenv("TARIPAY_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("SKIP: TARIPAY_TEST_POSTGRES_DSN not set, no live Postgres to test against")
@@ -76,6 +83,9 @@ func setupTestServer(t *testing.T, resolveErr error) *httptest.Server {
 		return "fake-address-for-" + paymentID, nil
 	}
 	store := invoice.NewStore(pool, resolveAddress)
+	if configure != nil {
+		configure(store)
+	}
 	// A real watcher (no callback URL, so it queues no webhooks) backs the
 	// cancel endpoint, so these tests exercise the production cancel rules.
 	watcher := eventwatcher.NewWatcher(store, webhook.NewStore(pool), nil, "", nil)
