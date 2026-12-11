@@ -113,6 +113,7 @@ const (
 	EventPaymentOverpaid  = "payment.overpaid"  // further confirmed payment on an already-confirmed invoice
 	EventPaymentLate      = "payment.late"      // confirmed payment on an expired/cancelled invoice
 	EventInvoiceExpired   = "invoice.expired"   // invoice closed unpaid or part-paid
+	EventInvoiceCancelled = "invoice.cancelled" // invoice cancelled by the store before any payment
 )
 
 // WithSettleGrace sets how long past its expires_at an invoice stays open while a
@@ -639,6 +640,62 @@ func (w *Watcher) Reconcile(ctx context.Context, getCompletedByPaymentID GetComp
 		}
 	}
 	return examined, nil
+}
+
+// ErrNotCancellable is returned by Cancel for an invoice that has a payment against
+// it or is already closed in some other way.
+var ErrNotCancellable = errors.New("eventwatcher: invoice cannot be cancelled")
+
+// Cancel closes an invoice the store no longer wants paid (an abandoned or cancelled
+// order) and fires "invoice.cancelled". It returns the invoice as it stands
+// afterwards.
+//
+// Only a "pending" invoice — one no payment has been seen for — can be cancelled.
+// Once a payment is seen or part-confirmed, money is involved and cancelling would
+// hide that from the merchant, so those are ErrNotCancellable (as are confirmed and
+// expired invoices). Cancelling an already-cancelled invoice succeeds and changes
+// nothing, so the call is safe to retry.
+//
+// A customer can still pay the address of a cancelled invoice. Such a payment is
+// recorded and reported as "payment.late"; it never reopens the invoice.
+//
+// The decision is made under the invoice's row lock, in one database transaction
+// with the status change and the webhook row, like every other status change.
+func (w *Watcher) Cancel(ctx context.Context, id uuid.UUID) (*invoice.Invoice, error) {
+	tx, err := w.invoiceStore.Pool().Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("eventwatcher: cancel: begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	inv, err := w.invoiceStore.GetByIDForUpdateTx(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	switch inv.Status {
+	case invoice.StatusCancelled:
+		return inv, nil
+	case invoice.StatusPending:
+	default:
+		return inv, fmt.Errorf("%w: invoice %s is %q", ErrNotCancellable, inv.ID, inv.Status)
+	}
+
+	if err := w.invoiceStore.UpdateStatusTx(ctx, tx, inv.ID, invoice.StatusCancelled, nil); err != nil {
+		return nil, fmt.Errorf("eventwatcher: cancel: update status: %w", err)
+	}
+	delivery, err := w.queueWebhook(ctx, tx, inv, invoice.StatusCancelled, EventInvoiceCancelled, "", inv.AmountReceivedUTari, nil)
+	if err != nil {
+		return nil, fmt.Errorf("eventwatcher: cancel: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("eventwatcher: cancel: commit tx: %w", err)
+	}
+	inv.Status = invoice.StatusCancelled
+
+	if delivery != nil {
+		w.attemptAll(ctx, []*webhook.Delivery{delivery})
+	}
+	return inv, nil
 }
 
 // transactionInfoObservedAt is when a transaction found in wallet history should be

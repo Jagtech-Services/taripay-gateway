@@ -32,12 +32,13 @@ flag-settable as usual — this fix covers only the two values called out above.
 | Endpoint | Auth | Purpose |
 |---|---|---|
 | `POST /invoice` | `Authorization: Bearer <API token>` | Create an invoice: `{"order_ref": "...", "amount_utari": 1000000}`. |
+| `POST /invoice/{id}/cancel` | `Authorization: Bearer <API token>` | Cancel an invoice no payment has been seen for. `409` if it has a payment or is otherwise closed; safe to retry. |
 | `GET /invoice/{id}` | none (the id is an unguessable UUID) | Read an invoice's status and amounts. |
 | `GET /health` | none | Wallet and database reachability. |
 
 The API token is `TARIPAY_API_AUTH_TOKEN` (or `api_auth_token` in the config file); like
-the other secrets it has no CLI flag. **If it is not set, `POST /invoice` is disabled and
-answers `503`** — invoice creation is never left open.
+the other secrets it has no CLI flag. **If it is not set, both `POST` endpoints are disabled and
+answer `503`** — invoice creation is never left open.
 
 `POST /invoice` is safe to retry. While an order has an open invoice:
 
@@ -100,3 +101,4 @@ before trusting anything in the body.
 | `payment.overpaid` | A further confirmed payment on an already-confirmed invoice. |
 | `payment.late` | A confirmed payment on an expired (or cancelled) invoice. |
 | `invoice.expired` | Invoice closed unpaid or part-paid. |
+| `invoice.cancelled` | Invoice cancelled by the store before any payment was seen. |

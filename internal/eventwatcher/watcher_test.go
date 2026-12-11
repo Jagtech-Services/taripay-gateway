@@ -1684,3 +1684,79 @@ func TestWatcher_AsyncDeliveryQueuesAndLeavesSendingToTheWorker(t *testing.T) {
 		t.Errorf("spy.callCount() after the worker ran = %d, want 1", got)
 	}
 }
+
+// ---- Cancel ----
+
+func TestCancel_PendingInvoiceIsCancelledAndReported(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	inv, err := invoiceStore.Create(ctx, "order-cancel", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil)
+
+	got, err := w.Cancel(ctx, inv.ID)
+	if err != nil {
+		t.Fatalf("Cancel() error = %v", err)
+	}
+	if got.Status != invoice.StatusCancelled {
+		t.Errorf("returned Status = %q, want %q", got.Status, invoice.StatusCancelled)
+	}
+	if stored := mustInvoice(t, invoiceStore, inv.ID); stored.Status != invoice.StatusCancelled {
+		t.Errorf("stored Status = %q, want %q", stored.Status, invoice.StatusCancelled)
+	}
+	wantEvents(t, webhookStore, EventInvoiceCancelled)
+
+	// Cancelling again succeeds and does not fire a second webhook.
+	if _, err := w.Cancel(ctx, inv.ID); err != nil {
+		t.Errorf("repeat Cancel() error = %v, want nil", err)
+	}
+	wantEvents(t, webhookStore, EventInvoiceCancelled)
+
+	// Money that still arrives is recorded and reported; the invoice stays cancelled.
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "tx-after-cancel", 1000))
+	stored := mustInvoice(t, invoiceStore, inv.ID)
+	if stored.Status != invoice.StatusCancelled || stored.AmountReceivedUTari != 1000 {
+		t.Errorf("after a payment: Status = %q, received = %d; want %q, 1000", stored.Status, stored.AmountReceivedUTari, invoice.StatusCancelled)
+	}
+	wantEvents(t, webhookStore, EventInvoiceCancelled, EventPaymentLate)
+}
+
+func TestCancel_InvoiceWithAPaymentCannotBeCancelled(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil)
+
+	for _, tc := range []struct {
+		orderRef     string
+		walletStatus string
+		amount       uint64
+		wantStatus   string
+	}{
+		{"order-cancel-seen", "Broadcast", 1000, invoice.StatusSeen},
+		{"order-cancel-underpaid", "Mined Confirmed", 400, invoice.StatusUnderpaid},
+		{"order-cancel-confirmed", "Mined Confirmed", 1000, invoice.StatusConfirmed},
+	} {
+		inv, err := invoiceStore.Create(ctx, tc.orderRef, 1000, time.Hour)
+		if err != nil {
+			t.Fatalf("create %s: %v", tc.orderRef, err)
+		}
+		w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, tc.walletStatus, "tx-"+tc.orderRef, tc.amount))
+
+		got, err := w.Cancel(ctx, inv.ID)
+		if !errors.Is(err, ErrNotCancellable) {
+			t.Errorf("%s: Cancel() error = %v, want ErrNotCancellable", tc.orderRef, err)
+		}
+		if got == nil || got.Status != tc.wantStatus {
+			t.Errorf("%s: Cancel() returned invoice %v, want one with status %q", tc.orderRef, got, tc.wantStatus)
+		}
+		if stored := mustInvoice(t, invoiceStore, inv.ID); stored.Status != tc.wantStatus {
+			t.Errorf("%s: stored Status = %q, want %q (unchanged)", tc.orderRef, stored.Status, tc.wantStatus)
+		}
+	}
+
+	if _, err := w.Cancel(ctx, uuid.New()); !errors.Is(err, invoice.ErrNotFound) {
+		t.Errorf("Cancel() of an unknown invoice: error = %v, want invoice.ErrNotFound", err)
+	}
+}

@@ -23,6 +23,7 @@ import (
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/admin"
 	"github.com/Jagtech-Services/taripay-gateway/internal/db"
+	"github.com/Jagtech-Services/taripay-gateway/internal/eventwatcher"
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
 	"github.com/Jagtech-Services/taripay-gateway/internal/webhook"
 )
@@ -75,7 +76,10 @@ func setupTestServer(t *testing.T, resolveErr error) *httptest.Server {
 		return "fake-address-for-" + paymentID, nil
 	}
 	store := invoice.NewStore(pool, resolveAddress)
-	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, "test", testAPIToken)
+	// A real watcher (no callback URL, so it queues no webhooks) backs the
+	// cancel endpoint, so these tests exercise the production cancel rules.
+	watcher := eventwatcher.NewWatcher(store, webhook.NewStore(pool), nil, "", nil)
+	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, "test", testAPIToken, watcher.Cancel)
 
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
@@ -434,7 +438,7 @@ func TestGetInvoice_DBErrorDoesNotLeakDetail(t *testing.T) {
 	store := invoice.NewStore(pool, func(paymentID string) (string, error) {
 		return "fake-address-for-" + paymentID, nil
 	})
-	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, "test", testAPIToken)
+	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, "test", testAPIToken, nil)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -560,7 +564,7 @@ func TestHealth_WalletUnreachableReturns503(t *testing.T) {
 	fakeOffline := func() (*tari_generated.CheckConnectivityResponse, error) {
 		return nil, errors.New("wallet: connection refused")
 	}
-	handler := newHandler(store, 30*time.Minute, pool, fakeOffline, "test", testAPIToken)
+	handler := newHandler(store, 30*time.Minute, pool, fakeOffline, "test", testAPIToken, nil)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -616,7 +620,7 @@ func TestHealth_DBUnreachableReturns503(t *testing.T) {
 	store := invoice.NewStore(pool, func(paymentID string) (string, error) {
 		return "fake-address-for-" + paymentID, nil
 	})
-	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, "test", testAPIToken)
+	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, "test", testAPIToken, nil)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -1022,7 +1026,7 @@ func TestPostInvoice_RequiresAPIToken(t *testing.T) {
 // With no API token configured, invoice creation is disabled, not left open — even
 // for a request that sends some bearer token.
 func TestPostInvoice_DisabledWhenNoAPITokenConfigured(t *testing.T) {
-	handler := newHandler(nil, 30*time.Minute, nil, nil, "test", "")
+	handler := newHandler(nil, 30*time.Minute, nil, nil, "test", "", nil)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -1114,5 +1118,81 @@ func TestPostInvoice_OrderRefTooLong(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+	}
+}
+
+// ---- POST /invoice/{id}/cancel ----
+
+func cancelInvoiceRequest(t *testing.T, baseURL, id, token string) (int, invoiceResponse) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/invoice/"+id+"/cancel", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /invoice/%s/cancel: %v", id, err)
+	}
+	defer resp.Body.Close()
+	var got invoiceResponse
+	if resp.StatusCode == http.StatusOK {
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+	}
+	return resp.StatusCode, got
+}
+
+func createTestInvoice(t *testing.T, baseURL, orderRef string) invoiceResponse {
+	t.Helper()
+	body, _ := json.Marshal(createInvoiceRequest{OrderRef: orderRef, AmountUTari: 1000})
+	resp, err := postInvoice(baseURL, body)
+	if err != nil {
+		t.Fatalf("POST /invoice: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create status = %d, want %d", resp.StatusCode, http.StatusCreated)
+	}
+	var got invoiceResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	return got
+}
+
+func TestCancelInvoice(t *testing.T) {
+	srv := setupTestServer(t, nil)
+	inv := createTestInvoice(t, srv.URL, "order-cancel")
+
+	if status, _ := cancelInvoiceRequest(t, srv.URL, inv.ID, ""); status != http.StatusUnauthorized {
+		t.Errorf("cancel without a token: status = %d, want %d", status, http.StatusUnauthorized)
+	}
+
+	status, got := cancelInvoiceRequest(t, srv.URL, inv.ID, testAPIToken)
+	if status != http.StatusOK || got.Status != invoice.StatusCancelled {
+		t.Fatalf("cancel: status = %d, invoice status = %q; want 200, %q", status, got.Status, invoice.StatusCancelled)
+	}
+
+	// Cancelling again is a no-op success, so the call is safe to retry.
+	status, got = cancelInvoiceRequest(t, srv.URL, inv.ID, testAPIToken)
+	if status != http.StatusOK || got.Status != invoice.StatusCancelled {
+		t.Errorf("repeat cancel: status = %d, invoice status = %q; want 200, %q", status, got.Status, invoice.StatusCancelled)
+	}
+
+	// A cancelled invoice is closed: the same order_ref now gets a new invoice.
+	again := createTestInvoice(t, srv.URL, "order-cancel")
+	if again.ID == inv.ID {
+		t.Error("creating an invoice for a cancelled order returned the cancelled invoice")
+	}
+
+	if status, _ := cancelInvoiceRequest(t, srv.URL, uuid.New().String(), testAPIToken); status != http.StatusNotFound {
+		t.Errorf("cancel of an unknown invoice: status = %d, want %d", status, http.StatusNotFound)
+	}
+	if status, _ := cancelInvoiceRequest(t, srv.URL, "not-a-uuid", testAPIToken); status != http.StatusBadRequest {
+		t.Errorf("cancel with a malformed id: status = %d, want %d", status, http.StatusBadRequest)
 	}
 }
