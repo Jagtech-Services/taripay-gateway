@@ -43,9 +43,8 @@ var version = "dev"
 
 // eventWatcherInitialBackoff/eventWatcherMaxBackoff bound the restart-with-backoff
 // loop around Watcher.Run below: on a stream error, wait, then retry, doubling the
-// wait each time up to the cap. 30s is a PLACEHOLDER, UNCONFIRMED max — same
-// "reasonable-sounding guess, not project-owner-approved" caveat as
-// config.DefaultConfirmationDepth/DefaultInvoiceTTLMinutes.
+// wait each time up to the cap. 30s is a PLACEHOLDER, UNCONFIRMED max — a
+// reasonable-sounding guess, not project-owner-approved.
 const (
 	eventWatcherInitialBackoff = 1 * time.Second
 	eventWatcherMaxBackoff     = 30 * time.Second
@@ -82,6 +81,14 @@ const (
 	httpServerWriteTimeout      = 30 * time.Second
 	httpServerIdleTimeout       = 60 * time.Second
 )
+
+// confirmationCheckInterval is how often the gateway re-checks layer-1 payments
+// that are waiting to reach the confirmation depth (eventwatcher.Watcher.ConfirmDue).
+// The wallet sends no event when a payment merely gets deeper, so a payment is
+// confirmed within roughly one interval of reaching the depth. 30s is a
+// PLACEHOLDER, UNCONFIRMED value: short against Tari's two-minute target block
+// time, and one wallet call per waiting payment per pass.
+const confirmationCheckInterval = 30 * time.Second
 
 // walletRPCTimeout bounds every unary wallet gRPC call this gateway makes (address
 // resolution on POST /invoice, Reconcile's per-invoice history lookup, the admin
@@ -221,6 +228,17 @@ func main() {
 		defer cancel()
 		return wallet.GetCompletedTransactionsByPaymentID(callCtx, paymentID)
 	}
+	// tipHeight is the chain height payments' confirmations are counted against:
+	// the height the wallet has scanned up to.
+	tipHeight := func(ctx context.Context) (uint64, error) {
+		callCtx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
+		defer cancel()
+		state, err := wallet.GetWalletState(callCtx)
+		if err != nil {
+			return 0, fmt.Errorf("wallet GetState: %w", err)
+		}
+		return state.GetScannedHeight(), nil
+	}
 	// identify feeds the admin dashboard. Identify's own PublicAddress is the
 	// wallet's network (peer-to-peer) address, which a wallet that is not
 	// publicly reachable leaves empty (observed on Esmeralda, 2026-12-10). The
@@ -284,9 +302,14 @@ func main() {
 	go webhookWorker.Run(ctx, webhook.DefaultPollInterval)
 
 	watcher := eventwatcher.NewWatcher(invoiceStore, webhookStore, sender, cfg.WebhookCallbackURL, wallet.StreamTransactionEvents).
-		WithSettleGrace(time.Duration(cfg.PaymentSettleGraceMinutes) * time.Minute).
+		WithSettleGrace(time.Duration(cfg.PaymentSettleGraceMinutes)*time.Minute).
+		WithConfirmationDepth(cfg.ConfirmationDepth, tipHeight, getCompletedByPaymentID).
 		WithAsyncDelivery(webhookWorker)
 	go runEventWatcherWithBackoff(ctx, watcher, getCompletedByPaymentID)
+	go runConfirmationLoop(ctx, func(ctx context.Context) (int, error) {
+		return watcher.ConfirmDue(ctx, getCompletedByPaymentID)
+	}, confirmationCheckInterval)
+	log.Printf("gateway: layer-1 payments are confirmed at %d confirmation(s)", cfg.ConfirmationDepth)
 
 	// Expiry sweep: closes invoices past their deadline and fires invoice.expired.
 	// The rules (including the settlement grace period) live in
@@ -490,6 +513,25 @@ func runTTLSweepLoop(ctx context.Context, expireDue func(ctx context.Context) (i
 			}
 			if count > 0 {
 				log.Printf("gateway: ttl sweep loop: expired %d invoice(s)", count)
+			}
+		}
+	}
+}
+
+// runConfirmationLoop calls confirmDue (eventwatcher.Watcher.ConfirmDue in
+// production) once per interval until ctx is cancelled. Only failures are logged:
+// a pass that finds payments still waiting is the normal case.
+func runConfirmationLoop(ctx context.Context, confirmDue func(ctx context.Context) (int, error), interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := confirmDue(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("gateway: confirmation loop: %v", err)
 			}
 		}
 	}

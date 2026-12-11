@@ -36,7 +36,7 @@ func TestLoad_EnvVarsOverrideDefaults(t *testing.T) {
 	t.Setenv(envWalletGRPCAddress, "10.0.0.5:18143")
 	t.Setenv(envPostgresDSN, "postgres://env-user:env-pass@env-host:5432/env_db")
 	t.Setenv(envHTTPListenAddr, ":9999")
-	t.Setenv(envConfirmationDepth, "10")
+	t.Setenv(envConfirmationDepth, "6")
 	t.Setenv(envInvoiceTTLMinutes, "60")
 
 	cfg, err := Load(Flags{})
@@ -53,8 +53,8 @@ func TestLoad_EnvVarsOverrideDefaults(t *testing.T) {
 	if cfg.HTTPListenAddr != ":9999" {
 		t.Errorf("HTTPListenAddr = %q, want %q", cfg.HTTPListenAddr, ":9999")
 	}
-	if cfg.ConfirmationDepth != 10 {
-		t.Errorf("ConfirmationDepth = %d, want 10", cfg.ConfirmationDepth)
+	if cfg.ConfirmationDepth != 6 {
+		t.Errorf("ConfirmationDepth = %d, want 6", cfg.ConfirmationDepth)
 	}
 	if cfg.InvoiceTTLMinutes != 60 {
 		t.Errorf("InvoiceTTLMinutes = %d, want 60", cfg.InvoiceTTLMinutes)
@@ -112,17 +112,24 @@ func TestLoad_PrecedenceFlagOverEnvOverFileOverDefault(t *testing.T) {
 	}
 }
 
-// TestLoad_ExplicitZeroIntFlagIsNotIgnored confirms the *int pointer trick for
-// ConfirmationDepth/InvoiceTTLMinutes: an explicit 0 override must be honored, not
-// treated as "flag not set" and silently replaced by the default.
-func TestLoad_ExplicitZeroIntFlagIsNotIgnored(t *testing.T) {
+// TestLoad_ExplicitZeroConfirmationDepthRejected confirms an explicit 0 is seen as
+// an override (not "flag not set", silently replaced by the default) and is
+// rejected: a payment needs at least one confirmation.
+func TestLoad_ExplicitZeroConfirmationDepthRejected(t *testing.T) {
 	zero := 0
-	cfg, err := Load(Flags{PostgresDSN: "postgres://example/db", ConfirmationDepth: &zero})
+	if _, err := Load(Flags{PostgresDSN: "postgres://example/db", ConfirmationDepth: &zero}); err == nil {
+		t.Fatal("Load() error = nil, want an error for a confirmation depth of 0")
+	}
+}
+
+// TestLoad_DefaultConfirmationDepth pins the default the project owner chose.
+func TestLoad_DefaultConfirmationDepth(t *testing.T) {
+	cfg, err := Load(Flags{PostgresDSN: "postgres://example/db"})
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if cfg.ConfirmationDepth != 0 {
-		t.Errorf("ConfirmationDepth = %d, want 0 (explicit override must not be replaced by default)", cfg.ConfirmationDepth)
+	if cfg.ConfirmationDepth != 10 {
+		t.Errorf("ConfirmationDepth = %d, want 10", cfg.ConfirmationDepth)
 	}
 }
 

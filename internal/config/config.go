@@ -9,8 +9,8 @@
 //
 // Per AGENTS.md's "no static/hardcoded assumptions" rule, every field here is
 // config-driven; the only genuine defaults are ones documented and cited below (either
-// as a real upstream default, or explicitly flagged as an unconfirmed placeholder that
-// the human project owner has not yet locked in).
+// as a real upstream default, a value the project owner chose, or explicitly flagged
+// as an unconfirmed placeholder that the project owner has not yet locked in).
 package config
 
 import (
@@ -31,26 +31,26 @@ const DefaultWalletGRPCAddress = "127.0.0.1:18143"
 // DefaultHTTPListenAddr is the address cmd/gateway listens on absent an override.
 const DefaultHTTPListenAddr = ":8090"
 
-// DefaultConfirmationDepth is a PLACEHOLDER, UNCONFIRMED default. It has not been
-// validated against actual Tari testnet/mainnet block-time characteristics by the
-// project owner (Alex) — it is a reasonable-sounding guess, nothing more. Override via
-// TARIPAY_CONFIRMATION_DEPTH (or the -confirmation-depth flag) until a real value is
-// set; do not treat this constant as settled guidance.
-const DefaultConfirmationDepth = 3
+// DefaultConfirmationDepth is how many confirmations a layer-1 payment needs
+// before the gateway counts it as confirmed, the block holding the payment being
+// the first. 10 was chosen by the project owner (Alex) on 2026-12-11. The gateway
+// counts this itself against the wallet's chain height (see
+// eventwatcher.Watcher.WithConfirmationDepth); the wallet's own confirmation
+// setting does not shorten it. Override via TARIPAY_CONFIRMATION_DEPTH, the
+// -confirmation-depth flag, or confirmation_depth in a config file (minimum 1).
+const DefaultConfirmationDepth = 10
 
-// DefaultInvoiceTTLMinutes is a PLACEHOLDER, UNCONFIRMED default, same caveat as
-// DefaultConfirmationDepth above: not yet confirmed with the project owner. Override
-// via TARIPAY_INVOICE_TTL_MINUTES (or the -invoice-ttl-minutes flag) until a real value
-// is set.
+// DefaultInvoiceTTLMinutes is how long a new invoice can be paid. 30 minutes was
+// confirmed by the project owner (Alex) on 2026-12-11. Override via
+// TARIPAY_INVOICE_TTL_MINUTES, the -invoice-ttl-minutes flag, or
+// invoice_ttl_minutes in a config file.
 const DefaultInvoiceTTLMinutes = 30
 
-// DefaultPaymentSettleGraceMinutes is a PLACEHOLDER, UNCONFIRMED default, same
-// caveat as DefaultConfirmationDepth above: not yet confirmed with the project owner.
-// It is how long past its expires_at an invoice stays open when a payment was first
-// seen on time but has not confirmed yet. 60 minutes is a guess sized to cover slow
-// confirmation, informed by one Esmeralda testnet run (2026-12-10) in which a
-// payment took about 8 minutes from first seen to confirmed; it is not derived from
-// Tari's confirmation rules. Override via TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES or
+// DefaultPaymentSettleGraceMinutes is how long past its expires_at an invoice
+// stays open when a payment was first seen on time but has not confirmed yet. 60
+// minutes was confirmed by the project owner (Alex) on 2026-12-11; it comfortably
+// covers DefaultConfirmationDepth blocks at Tari's two-minute target block time.
+// Override via TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES or
 // payment_settle_grace_minutes in a config file. 0 disables the grace period.
 const DefaultPaymentSettleGraceMinutes = 60
 
@@ -61,12 +61,10 @@ const DefaultPaymentSettleGraceMinutes = 60
 // TARIPAY_OOTLE_RESOURCE_ADDRESS / ootle_resource_address names another resource.
 const DefaultOotleResourceAddress = "resource_0101010101010101010101010101010101010101010101010101010101010101"
 
-// DefaultOotlePollSeconds is a PLACEHOLDER, UNCONFIRMED default, same caveat as
-// DefaultConfirmationDepth above: how often the gateway asks the Ootle wallet
-// daemon for received payments. 15 seconds is a guess that keeps a customer's
-// wait short without hammering the wallet; it is not derived from the Ootle
-// network's block time. Override via TARIPAY_OOTLE_POLL_SECONDS or
-// ootle_poll_seconds in a config file.
+// DefaultOotlePollSeconds is how often the gateway asks the Ootle wallet daemon
+// for received payments. 15 seconds was confirmed by the project owner (Alex) on
+// 2026-12-11: it keeps a customer's wait short without hammering the wallet.
+// Override via TARIPAY_OOTLE_POLL_SECONDS or ootle_poll_seconds in a config file.
 const DefaultOotlePollSeconds = 15
 
 // Env var names, following this org's <PROJECT>_<FIELD> convention (see
@@ -239,6 +237,9 @@ func Load(flags Flags) (*Config, error) {
 	confirmationDepth, err := firstNonZeroIntWithEnv(flags.ConfirmationDepth, envConfirmationDepth, file.ConfirmationDepth, DefaultConfirmationDepth)
 	if err != nil {
 		return nil, fmt.Errorf("config: %s: %w", envConfirmationDepth, err)
+	}
+	if confirmationDepth < 1 {
+		return nil, fmt.Errorf("config: %s: must be at least 1, got %d", envConfirmationDepth, confirmationDepth)
 	}
 
 	invoiceTTLMinutes, err := firstNonZeroIntWithEnv(flags.InvoiceTTLMinutes, envInvoiceTTLMinutes, file.InvoiceTTLMinutes, DefaultInvoiceTTLMinutes)
