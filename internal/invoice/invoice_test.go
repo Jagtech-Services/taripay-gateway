@@ -567,8 +567,10 @@ func TestLedgerSummaryTx(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	before := inv.ExpiresAt.Add(-time.Minute)
-	after := inv.ExpiresAt.Add(time.Minute)
+	// Postgres timestamps have microsecond precision; truncate so the values
+	// read back compare equal on platforms whose clock is finer than that.
+	before := inv.ExpiresAt.Add(-time.Minute).Truncate(time.Microsecond)
+	after := inv.ExpiresAt.Add(time.Minute).Truncate(time.Microsecond)
 	record := func(txID, status string, observedAt time.Time) {
 		t.Helper()
 		if _, _, err := s.RecordTransactionTx(ctx, tx, inv.ID, txID, 100, status, "wallet", observedAt); err != nil {
