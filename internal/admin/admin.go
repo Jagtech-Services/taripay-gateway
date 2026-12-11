@@ -17,6 +17,8 @@ import (
 	"html/template"
 	"log"
 	"net/http"
+	"net/url"
+	"strconv"
 
 	"github.com/google/uuid"
 
@@ -131,7 +133,7 @@ func New(invoiceStore *invoice.Store, webhookStore *webhook.Store, sender webhoo
 func (s *Server) RegisterRoutes(mux *http.ServeMux, authToken string) {
 	mux.Handle("GET /admin", requireAuth(authToken, http.HandlerFunc(s.handleDashboard)))
 	mux.Handle("GET /admin/invoices", requireAuth(authToken, http.HandlerFunc(s.handleInvoices)))
-	mux.Handle("POST /admin/webhooks/{id}/retry", requireAuth(authToken, http.HandlerFunc(s.handleWebhookRetry)))
+	mux.Handle("POST /admin/webhooks/{id}/retry", crossOriginProtection(requireAuth(authToken, http.HandlerFunc(s.handleWebhookRetry))))
 
 	// GET /admin/static/htmx.min.js is deliberately NOT wrapped in
 	// requireAuth (task brief part 5, I11/I15): it's a static asset (this
@@ -347,6 +349,26 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 type invoicesData struct {
 	Invoices     []invoiceView
 	StatusFilter string
+	Page         int
+	PrevURL      string // empty on the first page
+	NextURL      string // empty on the last page
+}
+
+// InvoicesPageSize is how many invoices one page of GET /admin/invoices shows.
+const InvoicesPageSize = 50
+
+func invoicesPageURL(status string, page int) string {
+	q := url.Values{}
+	if status != "" {
+		q.Set("status", status)
+	}
+	if page > 1 {
+		q.Set("page", strconv.Itoa(page))
+	}
+	if len(q) == 0 {
+		return "/admin/invoices"
+	}
+	return "/admin/invoices?" + q.Encode()
 }
 
 // handleInvoices serves GET /admin/invoices: the full invoice list, optionally
@@ -357,14 +379,28 @@ type invoicesData struct {
 func (s *Server) handleInvoices(w http.ResponseWriter, r *http.Request) {
 	status := r.URL.Query().Get("status")
 
-	invoices, err := s.invoiceStore.List(r.Context(), status, 0)
+	page, err := strconv.Atoi(r.URL.Query().Get("page"))
+	if err != nil || page < 1 {
+		page = 1
+	}
+
+	// One row more than a page, to learn whether there is a next page.
+	invoices, err := s.invoiceStore.ListPage(r.Context(), status, InvoicesPageSize+1, (page-1)*InvoicesPageSize)
 	if err != nil {
 		http.Error(w, "failed to load invoices", http.StatusInternalServerError)
 		log.Printf("admin: list invoices (status=%q): %v", status, err)
 		return
 	}
 
-	data := invoicesData{Invoices: toInvoiceViews(invoices), StatusFilter: status}
+	data := invoicesData{StatusFilter: status, Page: page}
+	if len(invoices) > InvoicesPageSize {
+		invoices = invoices[:InvoicesPageSize]
+		data.NextURL = invoicesPageURL(status, page+1)
+	}
+	if page > 1 {
+		data.PrevURL = invoicesPageURL(status, page-1)
+	}
+	data.Invoices = toInvoiceViews(invoices)
 	if err := s.invoicesTmpl.Execute(w, data); err != nil {
 		log.Printf("admin: render invoices list: %v", err)
 	}

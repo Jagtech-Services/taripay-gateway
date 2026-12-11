@@ -536,19 +536,29 @@ func (s *Store) ListExpiryCandidates(ctx context.Context) ([]uuid.UUID, error) {
 // filterable by status") views — the only two Phase 1b callers, per this package's own
 // doc comment about not growing its surface ahead of actual need.
 func (s *Store) List(ctx context.Context, status string, limit int) ([]*Invoice, error) {
+	return s.ListPage(ctx, status, limit, 0)
+}
+
+// ListPage is List with an offset, for paging through invoices newest-first. The
+// order is made total with id as a tie-break so pages do not overlap or skip rows.
+func (s *Store) ListPage(ctx context.Context, status string, limit, offset int) ([]*Invoice, error) {
 	query := `
 		SELECT id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari
 		FROM invoices
 	`
 	var args []any
 	if status != "" {
-		query += fmt.Sprintf(" WHERE status = $%d", len(args)+1)
 		args = append(args, status)
+		query += fmt.Sprintf(" WHERE status = $%d", len(args))
 	}
-	query += " ORDER BY created_at DESC"
+	query += " ORDER BY created_at DESC, id DESC"
 	if limit > 0 {
-		query += fmt.Sprintf(" LIMIT $%d", len(args)+1)
 		args = append(args, limit)
+		query += fmt.Sprintf(" LIMIT $%d", len(args))
+	}
+	if offset > 0 {
+		args = append(args, offset)
+		query += fmt.Sprintf(" OFFSET $%d", len(args))
 	}
 
 	rows, err := s.db.Query(ctx, query, args...)
