@@ -855,12 +855,15 @@ func TestRunTTLSweepLoop_StopsOnContextCancellation(t *testing.T) {
 	runCtx, runCancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		runTTLSweepLoop(runCtx, invoiceStore, 5*time.Millisecond)
+		runTTLSweepLoop(runCtx, func(ctx context.Context) (int, error) {
+			ids, err := invoiceStore.ListExpiryCandidates(ctx)
+			return len(ids), err
+		}, 5*time.Millisecond)
 		close(done)
 	}()
 
 	// Give it a moment to actually start ticking (an empty invoices table means
-	// each tick's ExpireStale call is a fast, harmless no-op) before cancelling.
+	// each tick's sweep is a fast, harmless no-op) before cancelling.
 	time.Sleep(20 * time.Millisecond)
 	runCancel()
 

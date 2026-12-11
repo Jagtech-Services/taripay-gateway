@@ -204,3 +204,39 @@ func writeTempConfig(t *testing.T, contents string) string {
 	}
 	return path
 }
+
+func TestLoad_PaymentSettleGraceMinutes(t *testing.T) {
+	t.Setenv(envPostgresDSN, "postgres://example/db")
+
+	cfg, err := Load(Flags{})
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.PaymentSettleGraceMinutes != DefaultPaymentSettleGraceMinutes {
+		t.Errorf("default PaymentSettleGraceMinutes = %d, want %d", cfg.PaymentSettleGraceMinutes, DefaultPaymentSettleGraceMinutes)
+	}
+
+	path := writeTempConfig(t, "payment_settle_grace_minutes = 15\n")
+	cfg, err = Load(Flags{ConfigFile: path})
+	if err != nil {
+		t.Fatalf("Load() with file error = %v", err)
+	}
+	if cfg.PaymentSettleGraceMinutes != 15 {
+		t.Errorf("file PaymentSettleGraceMinutes = %d, want 15", cfg.PaymentSettleGraceMinutes)
+	}
+
+	// Env beats file, and an explicit 0 (no grace) is honoured, not defaulted.
+	t.Setenv(envSettleGraceMinutes, "0")
+	cfg, err = Load(Flags{ConfigFile: path})
+	if err != nil {
+		t.Fatalf("Load() with env error = %v", err)
+	}
+	if cfg.PaymentSettleGraceMinutes != 0 {
+		t.Errorf("env PaymentSettleGraceMinutes = %d, want 0", cfg.PaymentSettleGraceMinutes)
+	}
+
+	t.Setenv(envSettleGraceMinutes, "-5")
+	if _, err := Load(Flags{ConfigFile: path}); err == nil {
+		t.Error("Load() with a negative grace period: error = nil, want an error")
+	}
+}

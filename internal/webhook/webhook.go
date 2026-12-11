@@ -55,9 +55,10 @@ type Delivery struct {
 
 // Payload is the JSON body shape POSTed to a merchant's webhook callback URL, per the
 // task brief's "Webhook payload JSON shape" spec. Event distinguishes what triggered
-// this particular delivery (e.g. "payment.seen", "payment.confirmed",
-// "payment.rejected", "payment.underpaid") since a merchant may receive multiple
-// webhooks for one invoice as it transitions between statuses.
+// this particular delivery (the Event* constants in internal/eventwatcher, e.g.
+// "payment.seen", "payment.confirmed", "invoice.expired") since a merchant receives
+// several webhooks for one invoice over its life. TxID is empty for events not
+// caused by a transaction ("invoice.expired").
 type Payload struct {
 	InvoiceID   string `json:"invoice_id"`
 	PaymentID   string `json:"payment_id"`

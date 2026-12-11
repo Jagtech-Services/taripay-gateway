@@ -24,3 +24,37 @@ real exposure for two genuinely secret values. Every other setting (wallet gRPC
 address, HTTP listen address, webhook callback URL, admin auth token, etc.) remains
 flag-settable as usual — this fix covers only the two values called out above.
 
+## Invoice lifecycle and webhook events
+
+The timing rules below are defaults that have **not** been signed off by the project
+owner; treat them as provisional.
+
+An invoice is `pending` until the wallet sees a payment, then `seen`, then `confirmed`
+once confirmed payments cover the invoiced amount. Confirmed payments that do not
+cover it leave the invoice `underpaid` until a top-up arrives. Status is derived from
+the invoice's recorded transactions, so it does not move backwards (the one exception:
+if the only payment seen is rejected by the wallet, the invoice returns to `pending`
+and can be paid again).
+
+- **On time** means the payment was first *seen* at or before the invoice's
+  `expires_at`. It does not have to be confirmed by then.
+- An invoice not paid in full is closed as `expired` once `expires_at` passes. If an
+  on-time payment is still waiting to confirm, it stays open for a further grace
+  period (`TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES` / `payment_settle_grace_minutes`,
+  default 60, `0` to disable).
+- Money that arrives on a closed invoice never changes its status. It is still added
+  to `amount_received_utari` and reported, so the merchant can decide what to do.
+
+Every webhook carries the invoice's `status` after the event, `amount_utari`,
+`amount_received_utari` (confirmed funds only) and, where a transaction caused it,
+`tx_id`.
+
+| `event` | Meaning |
+|---|---|
+| `payment.seen` | First payment seen, not yet confirmed. |
+| `payment.underpaid` | Confirmed funds received, less than invoiced. Sent again for each further partial payment. |
+| `payment.confirmed` | Invoice paid in full. |
+| `payment.rejected` | The only payment seen was rejected; the invoice is `pending` again. |
+| `payment.overpaid` | A further confirmed payment on an already-confirmed invoice. |
+| `payment.late` | A confirmed payment on an expired (or cancelled) invoice. |
+| `invoice.expired` | Invoice closed unpaid or part-paid. |

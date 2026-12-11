@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
@@ -198,10 +201,10 @@ func TestRun_FullSequence(t *testing.T) {
 	events := []*tari_generated.TransactionEventResponse{
 		inboundEvent("unrelated-payment-id-does-not-exist", "Broadcast", "tx-unrelated"),
 		outboundEvent(invB.PaymentID, "Mined Confirmed", "tx-outbound-ignored"),
-		inboundEvent(invB.PaymentID, "Broadcast", "tx-b-1"),              // first-time seen
-		inboundEvent(invB.PaymentID, "Mined Confirmed", "tx-b-2"),        // first-time confirmed
-		inboundEvent(invB.PaymentID, "Mined Confirmed", "tx-b-2-repeat"), // repeat confirmed - must NOT refire
-		inboundEvent(invC.PaymentID, "Rejected", "tx-c-1"),               // rejected
+		inboundEvent(invB.PaymentID, "Broadcast", "tx-b-1"),       // first-time seen
+		inboundEvent(invB.PaymentID, "Mined Confirmed", "tx-b-2"), // first-time confirmed
+		inboundEvent(invB.PaymentID, "Mined Confirmed", "tx-b-2"), // repeat confirmed - must NOT refire
+		inboundEvent(invC.PaymentID, "Rejected", "tx-c-1"),        // a rejected payment that was never seen: invoice stays payable
 	}
 
 	spy := &spySender{}
@@ -223,8 +226,8 @@ func TestRun_FullSequence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetByID(invC) error = %v", err)
 	}
-	if gotC.Status != invoice.StatusRejected {
-		t.Errorf("invC.Status = %q, want %q", gotC.Status, invoice.StatusRejected)
+	if gotC.Status != invoice.StatusPending {
+		t.Errorf("invC.Status = %q, want %q (a rejected transaction must not close the invoice)", gotC.Status, invoice.StatusPending)
 	}
 
 	gotA, err := invoiceStore.GetByID(ctx, invA.ID)
@@ -235,18 +238,18 @@ func TestRun_FullSequence(t *testing.T) {
 		t.Errorf("invA.Status = %q, want %q (untouched by unrelated event)", gotA.Status, invoice.StatusPending)
 	}
 
-	// Exactly 3 webhooks fired: invB seen, invB confirmed, invC rejected. The
-	// repeat confirmed event for invB must NOT have fired a 4th.
-	if got := spy.callCount(); got != 3 {
-		t.Errorf("spy.callCount() = %d, want 3 (seen + confirmed + rejected, no refire on repeat confirmed)", got)
+	// Exactly 2 webhooks fired: invB seen, invB confirmed. The repeat confirmed
+	// event for invB must NOT have fired another, and invC never changed status.
+	if got := spy.callCount(); got != 2 {
+		t.Errorf("spy.callCount() = %d, want 2 (seen + confirmed, no refire on repeat confirmed)", got)
 	}
 
 	deliveries, err := webhookStore.ListRecent(ctx, 10)
 	if err != nil {
 		t.Fatalf("ListRecent() error = %v", err)
 	}
-	if len(deliveries) != 3 {
-		t.Fatalf("len(deliveries) = %d, want 3", len(deliveries))
+	if len(deliveries) != 2 {
+		t.Fatalf("len(deliveries) = %d, want 2", len(deliveries))
 	}
 	for _, d := range deliveries {
 		if d.Status != webhook.StatusDelivered {
@@ -602,11 +605,11 @@ func TestRun_TerminalStatusGuard_ConfirmedIgnoresLaterRejectedEvent(t *testing.T
 	}
 }
 
-// TestRun_TerminalStatusGuard_RejectedIgnoresLaterConfirmedEvent covers the reverse
-// direction: a rejected (terminal) invoice must not be "revived" to confirmed by a
-// later event and no webhook fires for it. The confirmed funds ARE recorded in the
-// ledger, though, so AmountReceivedUTari shows the merchant that money arrived.
-func TestRun_TerminalStatusGuard_RejectedIgnoresLaterConfirmedEvent(t *testing.T) {
+// TestRun_TerminalStatusGuard_RejectedInvoiceIsNotRevived: the gateway no longer
+// moves invoices to "rejected" itself, but invoices rejected by earlier versions
+// (or cancelled ones) are still closed. A confirmed payment to one must not revive
+// it; the funds are recorded and reported as payment.late.
+func TestRun_TerminalStatusGuard_RejectedInvoiceIsNotRevived(t *testing.T) {
 	invoiceStore, webhookStore := setupStores(t)
 	ctx := context.Background()
 
@@ -614,10 +617,12 @@ func TestRun_TerminalStatusGuard_RejectedIgnoresLaterConfirmedEvent(t *testing.T
 	if err != nil {
 		t.Fatalf("create invoice: %v", err)
 	}
+	if err := invoiceStore.UpdateStatus(ctx, inv.ID, invoice.StatusRejected, nil); err != nil {
+		t.Fatalf("reject invoice: %v", err)
+	}
 
 	events := []*tari_generated.TransactionEventResponse{
-		inboundEvent(inv.PaymentID, "Rejected", "tx-1"),                        // rejects
-		inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "tx-2", 1000), // stray later "confirmed" event, must be ignored
+		inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "tx-2", 1000),
 	}
 	spy := &spySender{}
 	w := NewWatcher(invoiceStore, webhookStore, spy, "https://merchant.example/webhook", fakeEventSource(events))
@@ -637,20 +642,9 @@ func TestRun_TerminalStatusGuard_RejectedIgnoresLaterConfirmedEvent(t *testing.T
 		t.Errorf("ConfirmedAt = %v, want nil (invoice never actually confirmed)", got.ConfirmedAt)
 	}
 	if got.AmountReceivedUTari != 1000 {
-		t.Errorf("AmountReceivedUTari = %d, want 1000 (a confirmed payment to a terminal invoice must still be recorded)", got.AmountReceivedUTari)
+		t.Errorf("AmountReceivedUTari = %d, want 1000 (a confirmed payment to a closed invoice must still be recorded)", got.AmountReceivedUTari)
 	}
-
-	if got := spy.callCount(); got != 1 {
-		t.Errorf("spy.callCount() = %d, want 1 (only the rejected transition; no webhook for the ignored confirmed event)", got)
-	}
-
-	deliveries, err := webhookStore.ListRecent(ctx, 10)
-	if err != nil {
-		t.Fatalf("ListRecent() error = %v", err)
-	}
-	if len(deliveries) != 1 {
-		t.Errorf("len(deliveries) = %d, want 1", len(deliveries))
-	}
+	wantEvents(t, webhookStore, EventPaymentLate)
 }
 
 // TestApplyTransaction_RollsBackEverythingOnDeliveryRowFailure proves the ledger
@@ -673,7 +667,7 @@ func TestApplyTransaction_RollsBackEverythingOnDeliveryRowFailure(t *testing.T) 
 	spy := &spySender{}
 	w := NewWatcher(invoiceStore, webhookStore, spy, "https://merchant.example/webhook", nil)
 
-	delivery, err := w.applyTransaction(ctx, inv.PaymentID, "tx-1", "Mined Confirmed", 1000)
+	delivery, err := w.applyTransaction(ctx, inv.PaymentID, "tx-1", "Mined Confirmed", 1000, time.Time{})
 	if err == nil {
 		t.Fatal("applyTransaction() error = nil, want a non-nil error from the failed delivery-row insert")
 	}
@@ -889,9 +883,9 @@ func TestRun_StaleStatusForConfirmedTxDoesNotRegressInvoice(t *testing.T) {
 	}
 }
 
-// TestRun_PaymentAfterSweepExpiryIsRecorded: an invoice already expired by the TTL
-// sweep stays expired and fires no webhook when a payment later confirms, but the
-// funds are recorded against it.
+// TestRun_PaymentAfterSweepExpiryIsRecorded: an invoice already expired by the
+// sweep stays expired when a payment later confirms; the funds are recorded against
+// it and reported once as payment.late.
 func TestRun_PaymentAfterSweepExpiryIsRecorded(t *testing.T) {
 	invoiceStore, webhookStore := setupStores(t)
 	ctx := context.Background()
@@ -923,9 +917,10 @@ func TestRun_PaymentAfterSweepExpiryIsRecorded(t *testing.T) {
 	if got.AmountReceivedUTari != 1000 {
 		t.Errorf("AmountReceivedUTari = %d, want 1000 (payment to an expired invoice must be recorded)", got.AmountReceivedUTari)
 	}
-	if got := spy.callCount(); got != 0 {
-		t.Errorf("spy.callCount() = %d, want 0", got)
+	if got := spy.callCount(); got != 1 {
+		t.Errorf("spy.callCount() = %d, want 1", got)
 	}
+	wantEvents(t, webhookStore, EventPaymentLate)
 }
 
 // TestRun_StreamErrorIsReturned verifies a non-nil error from the error channel is
@@ -1183,104 +1178,460 @@ func TestReconcile_OutboundTransactionsAreIgnored(t *testing.T) {
 	}
 }
 
-// ---- TTL enforcement tests (task brief part 2) ----
+// ---- lifecycle tests: expiry, late payments, status derivation ----
 
-// TestRun_LatePaymentAfterExpiryDoesNotConfirm covers the TTL confirm-time check
-// (task brief part 2, item 2): an event that would otherwise confirm an invoice, but
-// arrives after the invoice's expires_at has already passed, must NOT confirm it —
-// the invoice must end up StatusExpired (not StatusConfirmed), ConfirmedAt must stay
-// nil, and no payment.confirmed webhook (or any webhook at all, per this fix's
-// documented decision not to add a payment.late event) must fire.
-func TestRun_LatePaymentAfterExpiryDoesNotConfirm(t *testing.T) {
-	invoiceStore, webhookStore := setupStores(t)
-	ctx := context.Background()
+const testCallbackURL = "https://merchant.example/webhook"
 
-	// A negative TTL means the invoice is already past its expires_at the
-	// moment it's created — simpler and more deterministic than sleeping past a
-	// short positive TTL in a test.
-	inv, err := invoiceStore.Create(ctx, "order-late-payment", 1000, -time.Minute)
-	if err != nil {
-		t.Fatalf("create invoice: %v", err)
-	}
-	if inv.Status != invoice.StatusPending {
-		t.Fatalf("precondition: invoice.Status = %q, want %q", inv.Status, invoice.StatusPending)
-	}
-
-	events := []*tari_generated.TransactionEventResponse{
-		inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "tx-late-1", 1000),
-	}
-	spy := &spySender{}
-	w := NewWatcher(invoiceStore, webhookStore, spy, "https://merchant.example/webhook", fakeEventSource(events))
-
-	if err := w.Run(ctx); err != nil {
-		t.Fatalf("Run() error = %v, want nil", err)
-	}
-
-	got, err := invoiceStore.GetByID(ctx, inv.ID)
-	if err != nil {
-		t.Fatalf("GetByID() error = %v", err)
-	}
-	if got.Status != invoice.StatusExpired {
-		t.Errorf("Status = %q, want %q (late payment to an abandoned invoice must not confirm it)", got.Status, invoice.StatusExpired)
-	}
-	if got.ConfirmedAt != nil {
-		t.Errorf("ConfirmedAt = %v, want nil (invoice never actually confirmed)", got.ConfirmedAt)
-	}
-
-	if got := spy.callCount(); got != 0 {
-		t.Errorf("spy.callCount() = %d, want 0 (no payment.confirmed webhook, per this fix's documented decision)", got)
-	}
-
-	deliveries, err := webhookStore.ListRecent(ctx, 10)
+// webhookEvents returns the "event" of every webhook delivery row, sorted (rows
+// written in one database transaction share a created_at, so order is not
+// meaningful).
+func webhookEvents(t *testing.T, webhookStore *webhook.Store) []string {
+	t.Helper()
+	deliveries, err := webhookStore.ListRecent(context.Background(), 100)
 	if err != nil {
 		t.Fatalf("ListRecent() error = %v", err)
 	}
-	if len(deliveries) != 0 {
-		t.Errorf("len(deliveries) = %d, want 0", len(deliveries))
-	}
-}
-
-// ---- mapStatus tests (S5/AI-06 fix, task brief part 4) ----
-
-// TestMapStatus_CompletedMapsToSeenNotRejected covers the exact bug the review
-// flagged: a normal interactive payment's first status ("Completed", pre-broadcast)
-// must map to seen/payment.seen, NOT rejected/payment.rejected (the old default
-// branch's behavior, which fired a false payment.rejected webhook before the same
-// payment later correctly progressed).
-func TestMapStatus_CompletedMapsToSeenNotRejected(t *testing.T) {
-	gotStatus, gotEvent := mapStatus("Completed")
-	if gotStatus != invoice.StatusSeen {
-		t.Errorf("mapStatus(%q) status = %q, want %q", "Completed", gotStatus, invoice.StatusSeen)
-	}
-	if gotEvent != "payment.seen" {
-		t.Errorf("mapStatus(%q) event = %q, want %q", "Completed", gotEvent, "payment.seen")
-	}
-}
-
-// TestMapStatus_QueuedImportedCoinbaseMapToSeen covers the rest of the S5/AI-06
-// fix's explicit list of valid, in-progress/non-terminal statuses that must not fall
-// into the rejected default branch.
-func TestMapStatus_QueuedImportedCoinbaseMapToSeen(t *testing.T) {
-	for _, status := range []string{"Queued", "Imported", "Coinbase"} {
-		gotStatus, gotEvent := mapStatus(status)
-		if gotStatus != invoice.StatusSeen {
-			t.Errorf("mapStatus(%q) status = %q, want %q", status, gotStatus, invoice.StatusSeen)
+	events := make([]string, 0, len(deliveries))
+	for _, d := range deliveries {
+		var p webhook.Payload
+		if err := json.Unmarshal(d.Payload, &p); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
 		}
-		if gotEvent != "payment.seen" {
-			t.Errorf("mapStatus(%q) event = %q, want %q", status, gotEvent, "payment.seen")
+		events = append(events, p.Event)
+	}
+	sort.Strings(events)
+	return events
+}
+
+func wantEvents(t *testing.T, webhookStore *webhook.Store, want ...string) {
+	t.Helper()
+	sort.Strings(want)
+	got := webhookEvents(t, webhookStore)
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("webhook events = %v, want %v", got, want)
+	}
+}
+
+func mustInvoice(t *testing.T, invoiceStore *invoice.Store, id uuid.UUID) *invoice.Invoice {
+	t.Helper()
+	got, err := invoiceStore.GetByID(context.Background(), id)
+	if err != nil {
+		t.Fatalf("GetByID() error = %v", err)
+	}
+	return got
+}
+
+// makeOverdue moves inv's expires_at one minute into the past and backdates any
+// ledger rows it already has to ten minutes ago, i.e. "everything recorded so far
+// happened before the invoice expired".
+func makeOverdue(t *testing.T, invoiceStore *invoice.Store, inv *invoice.Invoice) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := invoiceStore.Pool().Exec(ctx, `UPDATE invoices SET expires_at = now() - interval '1 minute' WHERE id = $1`, inv.ID); err != nil {
+		t.Fatalf("backdate expires_at: %v", err)
+	}
+	if _, err := invoiceStore.Pool().Exec(ctx, `UPDATE invoice_transactions SET first_seen_at = now() - interval '10 minutes' WHERE invoice_id = $1`, inv.ID); err != nil {
+		t.Fatalf("backdate first_seen_at: %v", err)
+	}
+}
+
+func TestMapStatus(t *testing.T) {
+	for _, tc := range []struct {
+		status string
+		want   string
+	}{
+		{"Mined Confirmed", invoice.StatusConfirmed},
+		{"One-Sided Confirmed", invoice.StatusConfirmed},
+		{"one-sided confirmed", invoice.StatusConfirmed},
+		{"Broadcast", invoice.StatusSeen},
+		{"Pending", invoice.StatusSeen},
+		{"Mined Unconfirmed", invoice.StatusSeen},
+		{"One-Sided Unconfirmed", invoice.StatusSeen},
+		// A normal interactive payment's first status; not a rejection.
+		{"Completed", invoice.StatusSeen},
+		{"Queued", invoice.StatusSeen},
+		{"Imported", invoice.StatusSeen},
+		{"Coinbase", invoice.StatusSeen},
+		{"Rejected", invoice.StatusRejected},
+		{"Coinbase Not In Block Chain", invoice.StatusRejected},
+		// Unrecognised statuses are ignored, never treated as a rejection.
+		{"Not Found", ""},
+		{"Some Future Status", ""},
+		{"", ""},
+	} {
+		if got := mapStatus(tc.status); got != tc.want {
+			t.Errorf("mapStatus(%q) = %q, want %q", tc.status, got, tc.want)
 		}
 	}
 }
 
-// TestMapStatus_RejectedStillMapsToRejected confirms the narrowed default branch
-// still correctly treats a genuine rejection as rejected — the S5/AI-06 fix narrows
-// the default branch's scope, it does not remove rejected-handling entirely.
-func TestMapStatus_RejectedStillMapsToRejected(t *testing.T) {
-	gotStatus, gotEvent := mapStatus("Rejected")
-	if gotStatus != invoice.StatusRejected {
-		t.Errorf("mapStatus(%q) status = %q, want %q", "Rejected", gotStatus, invoice.StatusRejected)
+// A payment first seen after the invoice's expires_at does not pay it: the invoice
+// is closed, and the money is still recorded and reported.
+func TestLifecycle_PaymentFirstSeenAfterExpiryIsLate(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	inv, err := invoiceStore.Create(ctx, "order-late", 1000, -time.Minute)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
 	}
-	if gotEvent != "payment.rejected" {
-		t.Errorf("mapStatus(%q) event = %q, want %q", "Rejected", gotEvent, "payment.rejected")
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil).WithSettleGrace(time.Hour)
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "tx-late", 1000))
+
+	got := mustInvoice(t, invoiceStore, inv.ID)
+	if got.Status != invoice.StatusExpired {
+		t.Errorf("Status = %q, want %q", got.Status, invoice.StatusExpired)
+	}
+	if got.ConfirmedAt != nil {
+		t.Errorf("ConfirmedAt = %v, want nil", got.ConfirmedAt)
+	}
+	if got.AmountReceivedUTari != 1000 {
+		t.Errorf("AmountReceivedUTari = %d, want 1000 (late money is still recorded)", got.AmountReceivedUTari)
+	}
+	wantEvents(t, webhookStore, EventInvoiceExpired, EventPaymentLate)
+}
+
+// The bug this replaces: a customer who paid before expires_at was expired because
+// the chain confirmed the payment after it.
+func TestLifecycle_OnTimePaymentConfirmingAfterExpiryStillConfirms(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	inv, err := invoiceStore.Create(ctx, "order-on-time", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil).WithSettleGrace(time.Hour)
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Unconfirmed", "tx-1", 1000))
+	makeOverdue(t, invoiceStore, inv)
+
+	expired, err := w.ExpireDue(ctx)
+	if err != nil {
+		t.Fatalf("ExpireDue() error = %v", err)
+	}
+	if expired != 0 {
+		t.Errorf("ExpireDue() = %d, want 0 (an on-time payment is in flight, within the grace period)", expired)
+	}
+	if got := mustInvoice(t, invoiceStore, inv.ID); got.Status != invoice.StatusSeen {
+		t.Fatalf("Status after sweep = %q, want %q", got.Status, invoice.StatusSeen)
+	}
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Confirmed", "tx-1", 1000))
+
+	got := mustInvoice(t, invoiceStore, inv.ID)
+	if got.Status != invoice.StatusConfirmed {
+		t.Errorf("Status = %q, want %q", got.Status, invoice.StatusConfirmed)
+	}
+	if got.ConfirmedAt == nil {
+		t.Error("ConfirmedAt = nil, want set")
+	}
+	wantEvents(t, webhookStore, EventPaymentSeen, EventPaymentConfirmed)
+}
+
+// Once the grace period has run out the invoice is closed, and a confirmation
+// arriving after that is a late payment.
+func TestLifecycle_OnTimePaymentStillUnconfirmedAfterGraceExpires(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	inv, err := invoiceStore.Create(ctx, "order-grace-over", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	// Zero grace: expires_at alone decides.
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil)
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Broadcast", "tx-1", 1000))
+	makeOverdue(t, invoiceStore, inv)
+
+	expired, err := w.ExpireDue(ctx)
+	if err != nil {
+		t.Fatalf("ExpireDue() error = %v", err)
+	}
+	if expired != 1 {
+		t.Errorf("ExpireDue() = %d, want 1", expired)
+	}
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "tx-1", 1000))
+
+	got := mustInvoice(t, invoiceStore, inv.ID)
+	if got.Status != invoice.StatusExpired {
+		t.Errorf("Status = %q, want %q", got.Status, invoice.StatusExpired)
+	}
+	if got.AmountReceivedUTari != 1000 {
+		t.Errorf("AmountReceivedUTari = %d, want 1000", got.AmountReceivedUTari)
+	}
+	wantEvents(t, webhookStore, EventPaymentSeen, EventInvoiceExpired, EventPaymentLate)
+}
+
+func TestExpireDue(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil).WithSettleGrace(time.Hour)
+
+	create := func(orderRef string) *invoice.Invoice {
+		inv, err := invoiceStore.Create(ctx, orderRef, 1000, time.Hour)
+		if err != nil {
+			t.Fatalf("create %s: %v", orderRef, err)
+		}
+		return inv
+	}
+
+	unpaid := create("order-unpaid-overdue")
+	makeOverdue(t, invoiceStore, unpaid)
+
+	// Part-paid with confirmed funds and nothing in flight: no grace applies.
+	partPaid := create("order-part-paid-overdue")
+	w.handleEvent(ctx, inboundEventWithAmount(partPaid.PaymentID, "Mined Confirmed", "tx-part", 400))
+	makeOverdue(t, invoiceStore, partPaid)
+
+	inFlight := create("order-in-flight-overdue")
+	w.handleEvent(ctx, inboundEventWithAmount(inFlight.PaymentID, "Broadcast", "tx-flight", 1000))
+	makeOverdue(t, invoiceStore, inFlight)
+
+	fresh := create("order-fresh")
+
+	paid := create("order-paid-overdue")
+	w.handleEvent(ctx, inboundEventWithAmount(paid.PaymentID, "Mined Confirmed", "tx-paid", 1000))
+	makeOverdue(t, invoiceStore, paid)
+
+	expired, err := w.ExpireDue(ctx)
+	if err != nil {
+		t.Fatalf("ExpireDue() error = %v", err)
+	}
+	if expired != 2 {
+		t.Errorf("ExpireDue() = %d, want 2", expired)
+	}
+
+	for _, tc := range []struct {
+		inv  *invoice.Invoice
+		want string
+	}{
+		{unpaid, invoice.StatusExpired},
+		{partPaid, invoice.StatusExpired},
+		{inFlight, invoice.StatusSeen},
+		{fresh, invoice.StatusPending},
+		{paid, invoice.StatusConfirmed},
+	} {
+		if got := mustInvoice(t, invoiceStore, tc.inv.ID); got.Status != tc.want {
+			t.Errorf("%s: Status = %q, want %q", tc.inv.OrderRef, got.Status, tc.want)
+		}
+	}
+
+	// The part-paid invoice's expiry webhook must carry what was received.
+	deliveries, err := webhookStore.ListRecent(ctx, 100)
+	if err != nil {
+		t.Fatalf("ListRecent() error = %v", err)
+	}
+	expiredPayloads := map[string]uint64{}
+	for _, d := range deliveries {
+		var p webhook.Payload
+		if err := json.Unmarshal(d.Payload, &p); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		if p.Event == EventInvoiceExpired {
+			if p.Status != invoice.StatusExpired {
+				t.Errorf("invoice.expired payload status = %q, want %q", p.Status, invoice.StatusExpired)
+			}
+			expiredPayloads[p.OrderRef] = p.AmountReceivedUTari
+		}
+	}
+	if len(expiredPayloads) != 2 {
+		t.Fatalf("invoice.expired webhooks = %v, want exactly the two expired invoices", expiredPayloads)
+	}
+	if got := expiredPayloads[partPaid.OrderRef]; got != 400 {
+		t.Errorf("part-paid invoice.expired amount_received_utari = %d, want 400", got)
+	}
+
+	// A second sweep finds nothing left to do.
+	again, err := w.ExpireDue(ctx)
+	if err != nil {
+		t.Fatalf("second ExpireDue() error = %v", err)
+	}
+	if again != 0 {
+		t.Errorf("second ExpireDue() = %d, want 0", again)
+	}
+}
+
+// Observed on Esmeralda (2026-12-10): a top-up payment being merely seen moved an
+// underpaid invoice back to "seen" and re-fired payment.seen.
+func TestLifecycle_TopUpDoesNotMoveUnderpaidBackwards(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	inv, err := invoiceStore.Create(ctx, "order-top-up", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil)
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Confirmed", "tx-1", 400))
+	wantEvents(t, webhookStore, EventPaymentUnderpaid)
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Unconfirmed", "tx-2", 100))
+	if got := mustInvoice(t, invoiceStore, inv.ID); got.Status != invoice.StatusUnderpaid {
+		t.Errorf("Status after top-up seen = %q, want %q", got.Status, invoice.StatusUnderpaid)
+	}
+	wantEvents(t, webhookStore, EventPaymentUnderpaid)
+
+	// A further partial payment: status unchanged, but the merchant is told the
+	// new amount.
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Confirmed", "tx-2", 100))
+	if got := mustInvoice(t, invoiceStore, inv.ID); got.Status != invoice.StatusUnderpaid || got.AmountReceivedUTari != 500 {
+		t.Errorf("after second partial: Status = %q, received = %d; want %q, 500", got.Status, got.AmountReceivedUTari, invoice.StatusUnderpaid)
+	}
+	wantEvents(t, webhookStore, EventPaymentUnderpaid, EventPaymentUnderpaid)
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Confirmed", "tx-3", 500))
+	if got := mustInvoice(t, invoiceStore, inv.ID); got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 1000 {
+		t.Errorf("after final payment: Status = %q, received = %d; want %q, 1000", got.Status, got.AmountReceivedUTari, invoice.StatusConfirmed)
+	}
+	wantEvents(t, webhookStore, EventPaymentUnderpaid, EventPaymentUnderpaid, EventPaymentConfirmed)
+}
+
+// A rejected transaction does not close the invoice: the customer can pay again.
+func TestLifecycle_RejectedPaymentReturnsInvoiceToPending(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	inv, err := invoiceStore.Create(ctx, "order-rejected", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil)
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Broadcast", "tx-1", 1000))
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Rejected", "tx-1", 1000))
+
+	if got := mustInvoice(t, invoiceStore, inv.ID); got.Status != invoice.StatusPending {
+		t.Errorf("Status after rejection = %q, want %q", got.Status, invoice.StatusPending)
+	}
+	wantEvents(t, webhookStore, EventPaymentSeen, EventPaymentRejected)
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "tx-2", 1000))
+	if got := mustInvoice(t, invoiceStore, inv.ID); got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 1000 {
+		t.Errorf("after retry: Status = %q, received = %d; want %q, 1000", got.Status, got.AmountReceivedUTari, invoice.StatusConfirmed)
+	}
+	wantEvents(t, webhookStore, EventPaymentSeen, EventPaymentRejected, EventPaymentConfirmed)
+}
+
+// A rejection of one payment while another is still in flight changes nothing.
+func TestLifecycle_RejectedPaymentWithAnotherInFlightKeepsSeen(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	inv, err := invoiceStore.Create(ctx, "order-rejected-one-of-two", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil)
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Broadcast", "tx-1", 1000))
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Broadcast", "tx-2", 1000))
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Rejected", "tx-1", 1000))
+
+	if got := mustInvoice(t, invoiceStore, inv.ID); got.Status != invoice.StatusSeen {
+		t.Errorf("Status = %q, want %q", got.Status, invoice.StatusSeen)
+	}
+	wantEvents(t, webhookStore, EventPaymentSeen)
+}
+
+func TestLifecycle_UnrecognisedWalletStatusIsIgnored(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	inv, err := invoiceStore.Create(ctx, "order-unknown-status", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil)
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Some Future Status", "tx-1", 1000))
+
+	if got := mustInvoice(t, invoiceStore, inv.ID); got.Status != invoice.StatusPending {
+		t.Errorf("Status = %q, want %q", got.Status, invoice.StatusPending)
+	}
+	if n := ledgerRowCount(t, invoiceStore, inv); n != 0 {
+		t.Errorf("ledger rows = %d, want 0", n)
+	}
+	wantEvents(t, webhookStore)
+}
+
+func TestLifecycle_ExtraPaymentOnConfirmedInvoiceFiresOverpaid(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	inv, err := invoiceStore.Create(ctx, "order-paid-twice", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil)
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "tx-1", 1000))
+	first := mustInvoice(t, invoiceStore, inv.ID)
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "tx-2", 1000))
+	// The same extra payment reported again must not fire a second time.
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "tx-2", 1000))
+
+	got := mustInvoice(t, invoiceStore, inv.ID)
+	if got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 2000 {
+		t.Errorf("Status = %q, received = %d; want %q, 2000", got.Status, got.AmountReceivedUTari, invoice.StatusConfirmed)
+	}
+	if got.ConfirmedAt == nil || first.ConfirmedAt == nil || !got.ConfirmedAt.Equal(*first.ConfirmedAt) {
+		t.Errorf("ConfirmedAt changed from %v to %v, want unchanged", first.ConfirmedAt, got.ConfirmedAt)
+	}
+	wantEvents(t, webhookStore, EventPaymentConfirmed, EventPaymentOverpaid)
+}
+
+// A payment that arrived on time while the gateway was down is found by Reconcile
+// after expires_at has passed. The wallet's timestamp for it, not the time the
+// gateway came back, decides whether it was on time.
+func TestReconcile_PaymentThatArrivedOnTimeDuringDowntimeConfirms(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil)
+
+	onTime, err := invoiceStore.Create(ctx, "order-downtime-on-time", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	late, err := invoiceStore.Create(ctx, "order-downtime-late", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	makeOverdue(t, invoiceStore, onTime)
+	makeOverdue(t, invoiceStore, late)
+
+	txns := map[string]*tari_generated.TransactionInfo{
+		onTime.PaymentID: inboundCompletedTxn(tari_generated.TransactionStatus_TRANSACTION_STATUS_ONE_SIDED_CONFIRMED, 9001, 1000),
+		late.PaymentID:   inboundCompletedTxn(tari_generated.TransactionStatus_TRANSACTION_STATUS_ONE_SIDED_CONFIRMED, 9002, 1000),
+	}
+	txns[onTime.PaymentID].Timestamp = uint64(time.Now().Add(-10 * time.Minute).Unix())
+	txns[late.PaymentID].Timestamp = uint64(time.Now().Add(-10 * time.Second).Unix())
+
+	if _, err := w.Reconcile(ctx, func(paymentID string) ([]*tari_generated.TransactionInfo, error) {
+		return []*tari_generated.TransactionInfo{txns[paymentID]}, nil
+	}); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+
+	if got := mustInvoice(t, invoiceStore, onTime.ID); got.Status != invoice.StatusConfirmed {
+		t.Errorf("on-time invoice Status = %q, want %q", got.Status, invoice.StatusConfirmed)
+	}
+	if got := mustInvoice(t, invoiceStore, late.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 1000 {
+		t.Errorf("late invoice Status = %q, received = %d; want %q, 1000", got.Status, got.AmountReceivedUTari, invoice.StatusExpired)
+	}
+	wantEvents(t, webhookStore, EventPaymentConfirmed, EventInvoiceExpired, EventPaymentLate)
+}
+
+func TestTransactionInfoObservedAt(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	for _, tc := range []struct {
+		name      string
+		timestamp uint64
+		want      time.Time
+	}{
+		{"missing timestamp falls back to now", 0, now},
+		{"future timestamp falls back to now", uint64(now.Unix()) + 60, now},
+		{"past timestamp is used", uint64(now.Unix()) - 600, time.Unix(now.Unix()-600, 0)},
+	} {
+		got := transactionInfoObservedAt(&tari_generated.TransactionInfo{Timestamp: tc.timestamp}, now)
+		if !got.Equal(tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
