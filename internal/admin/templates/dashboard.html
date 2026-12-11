@@ -6,8 +6,8 @@
 {{else}}
 <div class="stat-grid">
     <div class="stat-card">
-        <div class="label">Wallet Public Address</div>
-        <div class="value" style="font-size: 0.9rem;">{{.Identity.PublicAddress}}</div>
+        <div class="label">Wallet Address</div>
+        <div class="value" style="font-size: 0.9rem; word-break: break-all;">{{if .Identity.PublicAddress}}{{.Identity.PublicAddress}}{{else}}<span class="empty-note">not reported by the wallet</span>{{end}}</div>
     </div>
     <div class="stat-card">
         <div class="label">Available Balance (uT)</div>

@@ -29,10 +29,25 @@ const bearerPrefix = "Bearer "
 //
 // On a missing/malformed Authorization header or a token mismatch, responds 401 with
 // a WWW-Authenticate header (per RFC 7235) and does not call next at all.
+//
+// Two ways to present the token are accepted:
+//
+//   - "Authorization: Bearer <token>", for scripts and API clients.
+//   - HTTP Basic, with the token as the PASSWORD and any username. This is what
+//     makes the admin UI usable from a browser: the 401 challenge below makes the
+//     browser show its own sign-in prompt, and it then sends the credentials with
+//     every request, including HTMX's.
+//
+// Because a browser attaches Basic credentials automatically, state-changing admin
+// routes must also be wrapped in crossOriginProtection (see RegisterRoutes).
+// Basic credentials are only as private as the connection: the admin UI must be
+// reached over TLS or a trusted network.
 func requireAuth(token string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !validBearerToken(token, r.Header.Get("Authorization")) {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="taripay-admin"`)
+		if !authorized(token, r) {
+			// Basic first: it is the challenge a browser acts on.
+			w.Header().Add("WWW-Authenticate", `Basic realm="taripay-admin", charset="UTF-8"`)
+			w.Header().Add("WWW-Authenticate", `Bearer realm="taripay-admin"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -40,25 +55,43 @@ func requireAuth(token string, next http.Handler) http.Handler {
 	})
 }
 
-// validBearerToken reports whether authHeader is a well-formed "Bearer <token>"
-// header whose token matches expectedToken, using a constant-time comparison.
-func validBearerToken(expectedToken, authHeader string) bool {
-	if expectedToken == "" {
-		// Fail closed: an empty expected token is a configuration error, never
-		// a "no auth required" signal — see this file's doc comment.
-		return false
+// authorized reports whether r carries the admin token, as a bearer token or as an
+// HTTP Basic password.
+func authorized(token string, r *http.Request) bool {
+	if validBearerToken(token, r.Header.Get("Authorization")) {
+		return true
 	}
+	if _, password, ok := r.BasicAuth(); ok {
+		return constantTimeEqual(token, password)
+	}
+	return false
+}
+
+// validBearerToken reports whether authHeader is "Bearer <expectedToken>". An empty
+// expectedToken never matches.
+func validBearerToken(expectedToken, authHeader string) bool {
 	provided, ok := strings.CutPrefix(authHeader, bearerPrefix)
 	if !ok {
 		return false
 	}
-	// subtle.ConstantTimeCompare requires equal-length inputs to be meaningful
-	// (it returns 0 immediately on a length mismatch, which is fine — that
-	// only leaks the *length* of the provided token, not anything about
-	// whether any of its bytes are correct). Padding isn't needed here: a
-	// length mismatch alone already returns 0/false with no further
-	// comparison, in constant time relative to the *content* comparison,
-	// which is all that matters for a secret-equality check.
-	return len(provided) == len(expectedToken) &&
-		subtle.ConstantTimeCompare([]byte(provided), []byte(expectedToken)) == 1
+	return constantTimeEqual(expectedToken, provided)
+}
+
+// constantTimeEqual compares a provided secret with the expected one in constant
+// time. An empty expected secret never matches anything, so an unset token cannot
+// authenticate anyone.
+func constantTimeEqual(expected, provided string) bool {
+	if expected == "" {
+		return false
+	}
+	return len(provided) == len(expected) &&
+		subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
+}
+
+// crossOriginProtection rejects state-changing requests that a browser reports as
+// coming from another site (via Sec-Fetch-Site / Origin), which is what stops a
+// page on some other origin from using the admin's saved Basic credentials to
+// press the retry button. Requests with neither header (curl, scripts) pass.
+func crossOriginProtection(next http.Handler) http.Handler {
+	return http.NewCrossOriginProtection().Handler(next)
 }

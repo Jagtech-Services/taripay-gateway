@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
@@ -691,5 +693,134 @@ func TestRequireAuth_EmptyTokenAlwaysRejects(t *testing.T) {
 
 	if rec.Code != http.StatusUnauthorized {
 		t.Errorf("status = %d, want %d (empty configured token must always reject)", rec.Code, http.StatusUnauthorized)
+	}
+}
+
+// ---- browser sign-in (HTTP Basic), cross-site protection, paging ----
+
+func TestRequireAuth_BasicPasswordIsAccepted(t *testing.T) {
+	srv, _, _ := setupServer(t, &fakeSender{}, nil, nil, testDeliveryCallbackURL)
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux, testAdminAuthToken)
+
+	for _, tc := range []struct {
+		name     string
+		username string
+		password string
+		want     int
+	}{
+		{"token as password, any username", "admin", testAdminAuthToken, http.StatusOK},
+		{"token as password, empty username", "", testAdminAuthToken, http.StatusOK},
+		{"wrong password", "admin", "not-the-token", http.StatusUnauthorized},
+		{"token as username only", testAdminAuthToken, "", http.StatusUnauthorized},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/admin/invoices", nil)
+		req.SetBasicAuth(tc.username, tc.password)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("%s: status = %d, want %d", tc.name, rec.Code, tc.want)
+		}
+	}
+}
+
+// The 401 must carry a Basic challenge, or a browser never shows a sign-in prompt.
+func TestRequireAuth_ChallengeOffersBasic(t *testing.T) {
+	srv, _, _ := setupServer(t, &fakeSender{}, nil, nil, testDeliveryCallbackURL)
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux, testAdminAuthToken)
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusUnauthorized)
+	}
+	challenges := rec.Header().Values("WWW-Authenticate")
+	if len(challenges) == 0 || !strings.HasPrefix(challenges[0], "Basic ") {
+		t.Errorf("WWW-Authenticate = %v, want a Basic challenge first", challenges)
+	}
+}
+
+// A browser that holds the admin's Basic credentials attaches them to any request
+// to the gateway, including one triggered by another site. The retry button must
+// refuse those.
+func TestWebhookRetry_CrossSiteRequestIsRefused(t *testing.T) {
+	sender := &fakeSender{statusCode: 200}
+	srv, _, _ := setupServer(t, sender, nil, nil, testDeliveryCallbackURL)
+	mux := http.NewServeMux()
+	srv.RegisterRoutes(mux, testAdminAuthToken)
+
+	post := func(setHeaders func(*http.Request)) int {
+		req := httptest.NewRequest(http.MethodPost, "/admin/webhooks/"+uuid.New().String()+"/retry", nil)
+		req.SetBasicAuth("admin", testAdminAuthToken)
+		setHeaders(req)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	if got := post(func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "cross-site") }); got != http.StatusForbidden {
+		t.Errorf("cross-site (Sec-Fetch-Site): status = %d, want %d", got, http.StatusForbidden)
+	}
+	if got := post(func(r *http.Request) { r.Header.Set("Origin", "https://evil.example") }); got != http.StatusForbidden {
+		t.Errorf("cross-site (Origin): status = %d, want %d", got, http.StatusForbidden)
+	}
+	// Same-origin and non-browser requests reach the handler (404: unknown delivery).
+	if got := post(func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "same-origin") }); got != http.StatusNotFound {
+		t.Errorf("same-origin: status = %d, want %d", got, http.StatusNotFound)
+	}
+	if got := post(func(r *http.Request) {}); got != http.StatusNotFound {
+		t.Errorf("no browser headers: status = %d, want %d", got, http.StatusNotFound)
+	}
+	if sender.calls != 0 {
+		t.Errorf("sender.calls = %d, want 0", sender.calls)
+	}
+}
+
+func TestHandleInvoices_Pages(t *testing.T) {
+	srv, _, _ := setupServer(t, &fakeSender{}, nil, nil, testDeliveryCallbackURL)
+	ctx := context.Background()
+	total := InvoicesPageSize + 3
+	for i := 0; i < total; i++ {
+		if _, err := srv.invoiceStore.Create(ctx, fmt.Sprintf("order-page-%03d", i), 1000, time.Hour); err != nil {
+			t.Fatalf("create invoice %d: %v", i, err)
+		}
+	}
+
+	get := func(target string) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.handleInvoices(rec, authedRequest(http.MethodGet, target, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d, want 200", target, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	first := get("/admin/invoices")
+	if got := strings.Count(first, "order-page-"); got != InvoicesPageSize {
+		t.Errorf("page 1 shows %d invoices, want %d", got, InvoicesPageSize)
+	}
+	if !strings.Contains(first, `href="/admin/invoices?page=2"`) {
+		t.Error("page 1 has no link to page 2")
+	}
+	if strings.Contains(first, "Newer") {
+		t.Error("page 1 has a link to a newer page")
+	}
+
+	second := get("/admin/invoices?page=2")
+	if got := strings.Count(second, "order-page-"); got != 3 {
+		t.Errorf("page 2 shows %d invoices, want 3", got)
+	}
+	if strings.Contains(second, "Older") {
+		t.Error("the last page has a link to an older page")
+	}
+	if !strings.Contains(second, `href="/admin/invoices"`) {
+		t.Error("page 2 has no link back to page 1")
+	}
+
+	// A nonsense page number falls back to the first page.
+	if got := strings.Count(get("/admin/invoices?page=abc"), "order-page-"); got != InvoicesPageSize {
+		t.Errorf("page=abc shows %d invoices, want %d", got, InvoicesPageSize)
 	}
 }

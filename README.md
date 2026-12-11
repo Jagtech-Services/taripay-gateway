@@ -8,8 +8,11 @@ plugins (WooCommerce first) on confirmed payment. No third-party custody.
 See `AGENTS.md` for architecture/contribution conventions.
 
 The admin UI (`/admin`, `/admin/invoices`, `/admin/webhooks/*/retry`) requires the
-`TARIPAY_ADMIN_AUTH_TOKEN` env var to be set (shared bearer token); if unset, those
-routes are not registered at all.
+`TARIPAY_ADMIN_AUTH_TOKEN` env var to be set; if unset, those routes are not registered
+at all. To sign in from a browser, open `/admin` and enter the token as the **password**
+(any username) in the browser's sign-in prompt. Scripts can send it as
+`Authorization: Bearer <token>` instead. The browser sends the token with every request,
+so only reach the admin UI over TLS or a trusted network.
 
 ## Configuration
 

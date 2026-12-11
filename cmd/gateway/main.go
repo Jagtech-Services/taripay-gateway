@@ -218,10 +218,27 @@ func main() {
 		defer cancel()
 		return wallet.GetCompletedTransactionsByPaymentID(callCtx, paymentID)
 	}
+	// identify feeds the admin dashboard. Identify's own PublicAddress is the
+	// wallet's network (peer-to-peer) address, which a wallet that is not
+	// publicly reachable leaves empty (observed on Esmeralda, 2026-12-10). The
+	// dashboard wants the address funds arrive at, so when it is empty the
+	// wallet's one-sided Tari address is used instead. A failure to fetch that
+	// is not fatal: the dashboard then says the address was not reported.
 	identify := func() (*tari_generated.GetIdentityResponse, error) {
 		callCtx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
 		defer cancel()
-		return wallet.Identify(callCtx)
+		resp, err := wallet.Identify(callCtx)
+		if err != nil {
+			return nil, err
+		}
+		if resp.GetPublicAddress() == "" {
+			if addrs, addrErr := wallet.GetAddresses(callCtx); addrErr != nil {
+				log.Printf("gateway: admin: get wallet addresses: %v", addrErr)
+			} else {
+				resp.PublicAddress = addrs.GetOneSidedAddressBase58()
+			}
+		}
+		return resp, nil
 	}
 	getBalances := func() (*tari_generated.GetBalanceResponse, error) {
 		callCtx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
