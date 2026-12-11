@@ -278,9 +278,9 @@ func main() {
 		log.Fatalf("gateway: admin: %v", err)
 	}
 
-	handler := newHandler(invoiceStore, time.Duration(cfg.InvoiceTTLMinutes)*time.Minute, database.Pool, getWalletConnectivity, version, cfg.APIAuthToken)
+	handler := newHandler(invoiceStore, time.Duration(cfg.InvoiceTTLMinutes)*time.Minute, database.Pool, getWalletConnectivity, version, cfg.APIAuthToken, watcher.Cancel)
 	if cfg.APIAuthToken == "" {
-		log.Printf("gateway: WARNING: no API auth token configured (TARIPAY_API_AUTH_TOKEN / api_auth_token) — POST /invoice is DISABLED and will answer 503 until one is set")
+		log.Printf("gateway: WARNING: no API auth token configured (TARIPAY_API_AUTH_TOKEN / api_auth_token) — POST /invoice and POST /invoice/{id}/cancel are DISABLED and will answer 503 until one is set")
 	}
 	registerAdminRoutes(handler, adminServer, cfg.AdminAuthToken)
 
@@ -470,6 +470,9 @@ func runTTLSweepLoop(ctx context.Context, expireDue func(ctx context.Context) (i
 	}
 }
 
+// cancelInvoiceFunc cancels an invoice; eventwatcher.Watcher.Cancel in production.
+type cancelInvoiceFunc func(ctx context.Context, id uuid.UUID) (*invoice.Invoice, error)
+
 // maxOrderRefBytes bounds order_ref. 255 is generous for any cart's order number or
 // reference and keeps a caller from storing arbitrarily large keys.
 const maxOrderRefBytes = 255
@@ -622,7 +625,7 @@ type getWalletConnectivityFunc func() (*tari_generated.CheckConnectivityResponse
 // /health (its DB check then always reports unreachable rather than panicking),
 // and getWalletConnectivity may likewise be nil (its check then always reports
 // unreachable).
-func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Pool, getWalletConnectivity getWalletConnectivityFunc, buildVersion, apiAuthToken string) *http.ServeMux {
+func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Pool, getWalletConnectivity getWalletConnectivityFunc, buildVersion, apiAuthToken string, cancelInvoice cancelInvoiceFunc) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// POST /invoice mints an invoice and a wallet address, so it requires the
@@ -693,12 +696,38 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 		}
 		writeJSON(w, status, toInvoiceResponse(inv))
 	})
+	// POST /invoice/{id}/cancel closes an invoice nobody has paid (the store's
+	// order was abandoned or cancelled). 200 with the invoice when it is now
+	// cancelled (including when it already was); 409 with the invoice's actual
+	// status when it has a payment against it or is otherwise closed.
+	cancel := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id, err := uuid.Parse(r.PathValue("id"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid invoice id: "+err.Error())
+			return
+		}
+		inv, err := cancelInvoice(r.Context(), id)
+		switch {
+		case err == nil:
+			writeJSON(w, http.StatusOK, toInvoiceResponse(inv))
+		case errors.Is(err, invoice.ErrNotFound):
+			writeError(w, http.StatusNotFound, "invoice not found")
+		case errors.Is(err, eventwatcher.ErrNotCancellable):
+			writeError(w, http.StatusConflict, fmt.Sprintf("invoice is %q and cannot be cancelled: only an invoice with no payment seen can be", inv.Status))
+		default:
+			writeGenericError(w, http.StatusInternalServerError, "cancel invoice", err, "failed to cancel invoice")
+		}
+	})
+
 	if apiAuthToken == "" {
-		mux.HandleFunc("POST /invoice", func(w http.ResponseWriter, r *http.Request) {
-			writeError(w, http.StatusServiceUnavailable, "invoice creation is disabled: no API auth token is configured on this gateway")
-		})
+		disabled := func(w http.ResponseWriter, r *http.Request) {
+			writeError(w, http.StatusServiceUnavailable, "the invoice API is disabled: no API auth token is configured on this gateway")
+		}
+		mux.HandleFunc("POST /invoice", disabled)
+		mux.HandleFunc("POST /invoice/{id}/cancel", disabled)
 	} else {
 		mux.Handle("POST /invoice", httpauth.RequireBearer(apiAuthToken, "taripay-api", createInvoice))
+		mux.Handle("POST /invoice/{id}/cancel", httpauth.RequireBearer(apiAuthToken, "taripay-api", cancel))
 	}
 
 	mux.HandleFunc("GET /invoice/{id}", func(w http.ResponseWriter, r *http.Request) {
