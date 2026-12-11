@@ -69,7 +69,7 @@ Go (no cgo, no Tari SDK).
 | `TARIPAY_OOTLE_WALLETD_API_KEY` / `ootle_walletd_api_key` | none | A wallet daemon API key, sent as a bearer token. Without one the gateway requests short-lived read-only tokens, which only works when the daemon runs with authentication `none`. |
 | `TARIPAY_OOTLE_ACCOUNT` / `ootle_account` | the wallet's default account | Name of the account that receives payments. |
 | `TARIPAY_OOTLE_RESOURCE_ADDRESS` / `ootle_resource_address` | native Tari | The one resource Ootle invoices are paid in. `amount_utari` is in that resource's smallest unit (microtari for native Tari). |
-| `TARIPAY_OOTLE_POLL_SECONDS` / `ootle_poll_seconds` | `15` (provisional) | How often received outputs are checked. |
+| `TARIPAY_OOTLE_POLL_SECONDS` / `ootle_poll_seconds` | `15` | How often received outputs are checked. |
 
 Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 ones
 (webhooks carry `"chain"`), with these differences and limits:
@@ -88,9 +88,6 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
 
 ## Invoice lifecycle and webhook events
 
-The timing rules below are defaults that have **not** been signed off by the project
-owner; treat them as provisional.
-
 An invoice is `pending` until the wallet sees a payment, then `seen`, then `confirmed`
 once confirmed payments cover the invoiced amount. Confirmed payments that do not
 cover it leave the invoice `underpaid` until a top-up arrives. Status is derived from
@@ -98,6 +95,13 @@ the invoice's recorded transactions, so it does not move backwards (the one exce
 if the only payment seen is rejected by the wallet, the invoice returns to `pending`
 and can be paid again).
 
+- A layer-1 payment counts as **confirmed** once it has
+  `TARIPAY_CONFIRMATION_DEPTH` / `-confirmation-depth` / `confirmation_depth`
+  confirmations (default 10, minimum 1), the block holding the payment being the
+  first. The gateway counts this itself from the payment's mined height and the
+  wallet's chain height, so the wallet's own confirmation setting does not shorten
+  it. Until then the payment is `seen`. Waiting payments are re-checked every 30
+  seconds.
 - **On time** means the payment was first *seen* at or before the invoice's
   `expires_at`. It does not have to be confirmed by then.
 - An invoice not paid in full is closed as `expired` once `expires_at` passes. If an

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"strconv"
 	"strings"
 	"time"
 
@@ -68,6 +67,12 @@ type Watcher struct {
 	callbackURL  string
 	events       EventSourceFunc
 	settleGrace  time.Duration
+
+	// Confirmation depth gating (WithConfirmationDepth). tipHeight nil means off:
+	// the wallet's own confirmed status is trusted.
+	confirmationDepth uint64
+	tipHeight         TipHeightFunc
+	lookup            GetCompletedByPaymentIDFunc
 
 	// worker sends the webhooks this watcher queues. By default the watcher runs
 	// it inline after each commit; WithAsyncDelivery hands sending to a worker
@@ -132,10 +137,10 @@ func (w *Watcher) WithSettleGrace(grace time.Duration) *Watcher {
 // PLACEHOLDER, NEEDS REVIEW: a best-effort mapping derived from the wallet's
 // TransactionStatus names, not one the project owner has signed off on.
 //
-// This does NOT count confirmations against config.ConfirmationDepth: "Mined
-// Confirmed" / "One-Sided Confirmed" are trusted as-is, on the assumption the
-// wallet's own confirmation threshold decided when to report them.
-// config.ConfirmationDepth remains unused until block-height tracking is built.
+// mapStatus itself does not count confirmations: it reports what the wallet
+// says. When WithConfirmationDepth is set (as it is in the gateway), depthStatus
+// applies the configured depth on top, and the wallet's "Mined Confirmed" /
+// "One-Sided Confirmed" alone is not enough to count a payment as confirmed.
 //
 // Input format: the event stream's Status is a plain string in the wallet's
 // human-readable, spaced form ("Broadcast", "Mined Unconfirmed", "One-Sided
@@ -247,6 +252,10 @@ func (w *Watcher) handleEvent(ctx context.Context, ev *tari_generated.Transactio
 	}
 
 	paymentID := string(txn.UserPaymentId)
+	if w.depthGated() {
+		w.handleGatedEvent(ctx, paymentID, txn.TxId, txn.Status, txn.Amount)
+		return
+	}
 	w.handleTransaction(ctx, paymentID, txn.TxId, txn.Status, txn.Amount, time.Time{})
 }
 
@@ -624,6 +633,13 @@ func (w *Watcher) Reconcile(ctx context.Context, getCompletedByPaymentID GetComp
 		return 0, fmt.Errorf("eventwatcher: reconcile: list non-terminal invoices: %w", err)
 	}
 
+	// With depth gating on, a failure to read the chain height is not fatal: mined
+	// payments are then held as seen and ConfirmDue settles them later.
+	tip, err := w.chainTip(ctx)
+	if err != nil {
+		log.Printf("eventwatcher: reconcile: %v (holding mined payments as seen)", err)
+	}
+
 	examined := 0
 	for _, inv := range invoices {
 		if ctx.Err() != nil {
@@ -635,25 +651,8 @@ func (w *Watcher) Reconcile(ctx context.Context, getCompletedByPaymentID GetComp
 		}
 		examined++
 
-		txns, err := getCompletedByPaymentID(inv.PaymentID)
-		if err != nil {
+		if _, err := w.applyPaymentHistory(ctx, inv.PaymentID, getCompletedByPaymentID, tip); err != nil {
 			log.Printf("eventwatcher: reconcile: get completed transactions for payment_id %q (invoice %s): %v (skipping)", inv.PaymentID, inv.ID, err)
-			continue
-		}
-
-		for _, txn := range txns {
-			if txn == nil {
-				continue
-			}
-			if !transactionInfoIsInbound(txn) {
-				// Outbound (this wallet's own sends) — not relevant to invoice
-				// tracking, same treatment as handleEvent's own direction
-				// filter above.
-				continue
-			}
-			txID := strconv.FormatUint(txn.TxId, 10)
-			status := transactionInfoStatusText(txn.Status)
-			w.handleTransaction(ctx, inv.PaymentID, txID, status, txn.Amount, transactionInfoObservedAt(txn, time.Now()))
 		}
 	}
 	return examined, nil

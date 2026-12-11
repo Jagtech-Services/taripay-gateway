@@ -683,6 +683,38 @@ func (s *Store) ListNonTerminal(ctx context.Context) ([]*Invoice, error) {
 	return out, nil
 }
 
+// ListUnsettledPaymentIDs returns the payment IDs of invoices on chain that have
+// at least one recorded transaction still "seen" (known to the wallet but not yet
+// counted as confirmed), whatever the invoice's own status — including closed
+// invoices, where such a transaction is a late payment or an overpayment waiting to
+// confirm.
+func (s *Store) ListUnsettledPaymentIDs(ctx context.Context, chain string) ([]string, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT DISTINCT i.payment_id
+		FROM invoices i
+		JOIN invoice_transactions t ON t.invoice_id = i.id
+		WHERE i.chain = $1 AND t.status = $2
+		ORDER BY i.payment_id
+	`, chain, StatusSeen)
+	if err != nil {
+		return nil, fmt.Errorf("invoice: list unsettled payment ids: %w", err)
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var paymentID string
+		if err := rows.Scan(&paymentID); err != nil {
+			return nil, fmt.Errorf("invoice: list unsettled payment ids: scan: %w", err)
+		}
+		out = append(out, paymentID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("invoice: list unsettled payment ids: rows: %w", err)
+	}
+	return out, nil
+}
+
 // rowScanner is the subset of pgx.Row's interface scanInvoice needs — satisfied by
 // both pgxpool.Pool.QueryRow's return value, letting this helper serve both GetByID
 // and GetByPaymentID above without duplicating the scan logic.
