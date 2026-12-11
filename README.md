@@ -31,7 +31,7 @@ flag-settable as usual — this fix covers only the two values called out above.
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `POST /invoice` | `Authorization: Bearer <API token>` | Create an invoice: `{"order_ref": "...", "amount_utari": 1000000}`. |
+| `POST /invoice` | `Authorization: Bearer <API token>` | Create an invoice: `{"order_ref": "...", "amount_utari": 1000000}`. Add `"chain": "ootle"` for an Ootle invoice (see below); the default is `"l1"`. |
 | `POST /invoice/{id}/cancel` | `Authorization: Bearer <API token>` | Cancel an invoice no payment has been seen for. `409` if it has a payment or is otherwise closed; safe to retry. |
 | `GET /invoice/{id}` | none (the id is an unguessable UUID) | Read an invoice's status and amounts. |
 | `GET /health` | none | Wallet and database reachability. |
@@ -44,10 +44,47 @@ answer `503`** — invoice creation is never left open.
 
 - the same `order_ref` and `amount_utari` returns that invoice with `200` (a new
   invoice is `201`);
-- the same `order_ref` with a different amount is `409 Conflict`.
+- the same `order_ref` with a different amount, or on a different chain, is `409 Conflict`.
 
 Once an order's invoice is closed (confirmed, expired, cancelled), the same `order_ref`
 creates a new invoice.
+
+## Ootle (layer 2) invoices
+
+The gateway can also take payments on the Tari Ootle network, from the merchant's own
+`tari_ootle_walletd`. It is off unless `TARIPAY_OOTLE_WALLETD_URL` is set. The gateway
+only ever reads from the Ootle wallet (the account's address and the outputs it has
+received); it never asks it to sign or send.
+
+An Ootle invoice's `address` is the merchant account's Ootle address with the invoice's
+payment ID as its **destination tag**, the Ootle counterpart of a layer-1 integrated
+address. A wallet paying that address with a stealth transfer carries the tag in the
+transfer's encrypted memo, and the gateway matches received outputs to invoices by it.
+No on-chain contract and no per-invoice transaction is involved, and the code is plain
+Go (no cgo, no Tari SDK).
+
+| Setting (env / config file) | Default | Meaning |
+|---|---|---|
+| `TARIPAY_OOTLE_WALLETD_URL` / `ootle_walletd_url` (flag `-ootle-walletd-url`) | none: Ootle off | The wallet daemon's JSON-RPC address, e.g. `http://127.0.0.1:5100`. |
+| `TARIPAY_OOTLE_WALLETD_API_KEY` / `ootle_walletd_api_key` | none | A wallet daemon API key, sent as a bearer token. Without one the gateway requests short-lived read-only tokens, which only works when the daemon runs with authentication `none`. |
+| `TARIPAY_OOTLE_ACCOUNT` / `ootle_account` | the wallet's default account | Name of the account that receives payments. |
+| `TARIPAY_OOTLE_RESOURCE_ADDRESS` / `ootle_resource_address` | native Tari | The one resource Ootle invoices are paid in. `amount_utari` is in that resource's smallest unit (microtari for native Tari). |
+| `TARIPAY_OOTLE_POLL_SECONDS` / `ootle_poll_seconds` | `15` (provisional) | How often received outputs are checked. |
+
+Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 ones
+(webhooks carry `"chain"`), with these differences and limits:
+
+- Ootle finalises a transaction when it commits, so an output the wallet reports on
+  chain is `confirmed` at once; there is no confirmation depth.
+- Only stealth transfers that carry the tag are matched. A payment sent to the
+  merchant's address without the tag (or by a wallet that drops it) arrives in the
+  wallet but is not attributed to any invoice.
+- A payment only counts towards an invoice on its own chain.
+- The wallet daemon does not report when an output arrived, so a payment that lands
+  while the gateway is down is dated from when the gateway next sees it, and can be
+  reported as late if the invoice expired in between.
+- Every poll lists all of the account's outputs in the resource; there is no
+  incremental query.
 
 ## Invoice lifecycle and webhook events
 

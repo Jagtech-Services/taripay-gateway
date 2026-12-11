@@ -29,6 +29,7 @@ import (
 	"github.com/Jagtech-Services/taripay-gateway/internal/eventwatcher"
 	"github.com/Jagtech-Services/taripay-gateway/internal/httpauth"
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
+	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 	"github.com/Jagtech-Services/taripay-gateway/internal/webhook"
 )
 
@@ -120,6 +121,7 @@ func parseFlags(fs *flag.FlagSet, args []string) (flags config.Flags, printVersi
 	httpAddr := fs.String("http-addr", "", "HTTP listen address (env: TARIPAY_HTTP_LISTEN_ADDR; default: "+config.DefaultHTTPListenAddr+")")
 	webhookCallbackURL := fs.String("webhook-callback-url", "", "Merchant webhook callback URL (env: TARIPAY_WEBHOOK_CALLBACK_URL; no default, webhook delivery disabled if unset)")
 	adminAuthToken := fs.String("admin-auth-token", "", "Shared bearer token required on all /admin* routes (env: TARIPAY_ADMIN_AUTH_TOKEN; no default, admin routes are NOT registered at all if unset)")
+	ootleWalletdURL := fs.String("ootle-walletd-url", "", "tari_ootle_walletd JSON-RPC address for Ootle (layer 2) invoices (env: TARIPAY_OOTLE_WALLETD_URL; no default, Ootle invoices are disabled if unset)")
 	pv := fs.Bool("version", false, "Print the gateway version and exit")
 
 	if err := fs.Parse(args); err != nil {
@@ -132,6 +134,7 @@ func parseFlags(fs *flag.FlagSet, args []string) (flags config.Flags, printVersi
 		HTTPListenAddr:     *httpAddr,
 		WebhookCallbackURL: *webhookCallbackURL,
 		AdminAuthToken:     *adminAuthToken,
+		OotleWalletdURL:    *ootleWalletdURL,
 		// PostgresDSN/WebhookHMACSecret: intentionally left unset (see this
 		// function's doc comment above) — config.Load still resolves both
 		// from env var/config file.
@@ -254,6 +257,23 @@ func main() {
 	}
 
 	invoiceStore := invoice.NewStore(database.Pool, resolveAddress)
+
+	// Ootle (layer 2) invoices are optional: without a wallet daemon URL they are
+	// simply not offered, and a layer-1-only deployment behaves as before.
+	var ootleWallet *ootleWallet
+	if cfg.OotleWalletdURL == "" {
+		log.Printf("gateway: ootle invoices disabled (%s is not set)", "TARIPAY_OOTLE_WALLETD_URL")
+	} else {
+		ootleWallet = newOotleWallet(ootle.NewClient(cfg.OotleWalletdURL, cfg.OotleWalletdAPIKey), cfg.OotleAccount, cfg.OotleResourceAddress)
+		invoiceStore.WithChainResolver(invoice.ChainOotle, ootleWallet.invoiceAddress)
+		checkCtx, cancelCheck := context.WithTimeout(ctx, ootleCallTimeout)
+		if acct, err := ootleWallet.account(checkCtx); err != nil {
+			log.Printf("gateway: WARNING: ootle wallet daemon not reachable yet, ootle invoices will fail until it is: %v", err)
+		} else {
+			log.Printf("gateway: ootle invoices enabled: account %s, address %s, resource %s", acct.ComponentAddress, acct.Address, cfg.OotleResourceAddress)
+		}
+		cancelCheck()
+	}
 	webhookStore := webhook.NewStore(database.Pool)
 	sender := webhook.NewSender(cfg.WebhookHMACSecret)
 
@@ -271,6 +291,11 @@ func main() {
 	// Expiry sweep: closes invoices past their deadline and fires invoice.expired.
 	// The rules (including the settlement grace period) live in
 	// internal/eventwatcher.Watcher.ExpireDue.
+	if ootleWallet != nil {
+		poller := watcher.NewOotlePoller(ootleWallet.listOutputs)
+		go runOotlePollLoop(ctx, poller.Poll, time.Duration(cfg.OotlePollSeconds)*time.Second)
+	}
+
 	go runTTLSweepLoop(ctx, watcher.ExpireDue, ttlSweepTickerInterval)
 
 	adminServer, err := admin.New(invoiceStore, webhookStore, sender, identify, getBalances, cfg.WebhookCallbackURL)
@@ -470,6 +495,29 @@ func runTTLSweepLoop(ctx context.Context, expireDue func(ctx context.Context) (i
 	}
 }
 
+// runOotlePollLoop looks for payments to Ootle invoices: once at startup, then
+// every interval, until ctx is cancelled.
+func runOotlePollLoop(ctx context.Context, poll func(ctx context.Context) (int, error), interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		pollCtx, cancel := context.WithTimeout(ctx, 2*ootleCallTimeout)
+		if n, err := poll(pollCtx); err != nil {
+			if ctx.Err() == nil {
+				log.Printf("gateway: ootle poll loop: %v", err)
+			}
+		} else if n > 0 {
+			log.Printf("gateway: ootle poll loop: recorded %d payment update(s)", n)
+		}
+		cancel()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 // cancelInvoiceFunc cancels an invoice; eventwatcher.Watcher.Cancel in production.
 type cancelInvoiceFunc func(ctx context.Context, id uuid.UUID) (*invoice.Invoice, error)
 
@@ -490,6 +538,10 @@ const maxOrderRefBytes = 255
 type createInvoiceRequest struct {
 	OrderRef    string `json:"order_ref"`
 	AmountUTari uint64 `json:"amount_utari"`
+	// Chain is the network to be paid on: "l1" (the default when omitted) or
+	// "ootle". For an Ootle invoice amount_utari is in the smallest unit of the
+	// Ootle resource the gateway accepts (microtari for native Tari).
+	Chain string `json:"chain"`
 }
 
 // invoiceResponse is the JSON shape returned for a single invoice, by both POST
@@ -502,6 +554,7 @@ type invoiceResponse struct {
 	// AmountReceivedUTari is the confirmed amount received so far.
 	AmountReceivedUTari uint64  `json:"amount_received_utari"`
 	Address             string  `json:"address"`
+	Chain               string  `json:"chain"`
 	Status              string  `json:"status"`
 	CreatedAt           string  `json:"created_at"`
 	ExpiresAt           string  `json:"expires_at"`
@@ -516,6 +569,7 @@ func toInvoiceResponse(inv *invoice.Invoice) invoiceResponse {
 		AmountUTari:         inv.AmountUTari,
 		AmountReceivedUTari: inv.AmountReceivedUTari,
 		Address:             inv.Address,
+		Chain:               inv.Chain,
 		Status:              inv.Status,
 		CreatedAt:           inv.CreatedAt.UTC().Format(time.RFC3339),
 		ExpiresAt:           inv.ExpiresAt.UTC().Format(time.RFC3339),
@@ -671,10 +725,22 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 			return
 		}
 
-		inv, created, err := store.CreateOrGet(r.Context(), req.OrderRef, req.AmountUTari, defaultTTL)
+		if req.Chain == "" {
+			req.Chain = invoice.ChainL1
+		}
+		if req.Chain != invoice.ChainL1 && req.Chain != invoice.ChainOotle {
+			writeError(w, http.StatusBadRequest, `chain must be "l1" or "ootle"`)
+			return
+		}
+
+		inv, created, err := store.CreateOrGetOn(r.Context(), req.Chain, req.OrderRef, req.AmountUTari, defaultTTL)
 		if err != nil {
 			if errors.Is(err, invoice.ErrOrderRefConflict) {
-				writeError(w, http.StatusConflict, "order_ref already has an open invoice for a different amount")
+				writeError(w, http.StatusConflict, "order_ref already has an open invoice for a different amount or chain")
+				return
+			}
+			if errors.Is(err, invoice.ErrChainUnavailable) {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("chain %q is not enabled on this gateway", req.Chain))
 				return
 			}
 			// Wallet address resolution failure (or any other Create failure) is

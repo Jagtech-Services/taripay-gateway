@@ -1,0 +1,166 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
+	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
+)
+
+// testOotleAddress is the address literal from tari-ootle
+// crates/ootle_address/src/macros.rs.
+const testOotleAddress = "otl_loc_1nsy5c5mfn7jgmg5nm3s3m4vr829tgpeehmymkme6k5wszde6wc7zcfwtyyxwn62tqefqyfyjangalt4zrygzwyf8c6c2jtfqyd8dk0gtwcv5x"
+
+type fakeOotleClient struct {
+	account      ootle.Account
+	accountErr   error
+	accountCalls int
+	outputs      []ootle.Output
+	listResource string
+	listAccount  string
+}
+
+func (f *fakeOotleClient) GetAccount(_ context.Context, _ string) (ootle.Account, error) {
+	f.accountCalls++
+	if f.accountErr != nil {
+		return ootle.Account{}, f.accountErr
+	}
+	return f.account, nil
+}
+
+func (f *fakeOotleClient) ListOutputs(_ context.Context, resourceAddress, accountComponentAddress string) ([]ootle.Output, error) {
+	f.listResource, f.listAccount = resourceAddress, accountComponentAddress
+	return f.outputs, nil
+}
+
+func TestOotleWallet_InvoiceAddressCarriesThePaymentID(t *testing.T) {
+	client := &fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}
+	w := newOotleWallet(client, "merchant", ootle.NativeTariResourceAddress)
+
+	const paymentID = "0d8f7a0e-6f0b-4c53-9d0e-2f1f5f7f1a11"
+	addr, err := w.invoiceAddress(paymentID)
+	if err != nil {
+		t.Fatalf("invoiceAddress() error = %v", err)
+	}
+	parsed, err := ootle.ParseAddress(addr)
+	if err != nil {
+		t.Fatalf("invoice address %q does not parse: %v", addr, err)
+	}
+	if string(parsed.DestinationTag()) != paymentID {
+		t.Errorf("destination tag = %q, want the payment ID", parsed.DestinationTag())
+	}
+	base, _ := ootle.ParseAddress(testOotleAddress)
+	untagged, _ := ootle.ParseAddress(addr)
+	if !strings.HasPrefix(addr, "otl_loc_1") || untagged.Network() != base.Network() {
+		t.Errorf("invoice address %q is not on the account's network", addr)
+	}
+
+	// A second invoice reuses the account looked up for the first.
+	other, err := w.invoiceAddress("another-payment-id")
+	if err != nil || other == addr {
+		t.Errorf("second invoiceAddress() = %q, %v; want a different address", other, err)
+	}
+	if client.accountCalls != 1 {
+		t.Errorf("GetAccount calls = %d, want 1 (cached)", client.accountCalls)
+	}
+
+	if _, err := w.listOutputs(context.Background()); err != nil {
+		t.Fatalf("listOutputs() error = %v", err)
+	}
+	if client.listResource != ootle.NativeTariResourceAddress || client.listAccount != "component_ab" {
+		t.Errorf("listOutputs asked for resource %q account %q", client.listResource, client.listAccount)
+	}
+}
+
+func TestOotleWallet_RetriesTheAccountLookupAfterAFailure(t *testing.T) {
+	client := &fakeOotleClient{accountErr: errors.New("connection refused")}
+	w := newOotleWallet(client, "", ootle.NativeTariResourceAddress)
+	if _, err := w.invoiceAddress("pid"); err == nil {
+		t.Fatal("invoiceAddress() succeeded with the wallet daemon down")
+	}
+	if _, err := w.listOutputs(context.Background()); err == nil {
+		t.Fatal("listOutputs() succeeded with the wallet daemon down")
+	}
+
+	client.accountErr = nil
+	client.account = ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}
+	if _, err := w.invoiceAddress("pid"); err != nil {
+		t.Errorf("invoiceAddress() after the daemon came back: %v", err)
+	}
+
+	// An address the wallet daemon returns that is not a valid Ootle address is
+	// refused rather than handed to a customer.
+	bad := newOotleWallet(&fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: "not-an-address"}}, "", "")
+	if _, err := bad.invoiceAddress("pid"); !errors.Is(err, ootle.ErrInvalidAddress) {
+		t.Errorf("invalid account address: error = %v, want ErrInvalidAddress", err)
+	}
+}
+
+func TestPostInvoice_Ootle(t *testing.T) {
+	wallet := newOotleWallet(&fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}, "", ootle.NativeTariResourceAddress)
+	srv := setupTestServerWithStore(t, nil, func(s *invoice.Store) {
+		s.WithChainResolver(invoice.ChainOotle, wallet.invoiceAddress)
+	})
+
+	post := func(body string) (int, invoiceResponse) {
+		t.Helper()
+		resp, err := postInvoice(srv.URL, []byte(body))
+		if err != nil {
+			t.Fatalf("POST /invoice: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var out invoiceResponse
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	status, inv := post(`{"order_ref":"order-ootle","amount_utari":2500000,"chain":"ootle"}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create ootle invoice: status = %d, want 201", status)
+	}
+	if inv.Chain != invoice.ChainOotle {
+		t.Errorf("chain = %q, want ootle", inv.Chain)
+	}
+	parsed, err := ootle.ParseAddress(inv.Address)
+	if err != nil {
+		t.Fatalf("invoice address %q is not an Ootle address: %v", inv.Address, err)
+	}
+	if string(parsed.DestinationTag()) != inv.PaymentID {
+		t.Errorf("address tag = %q, want payment_id %q", parsed.DestinationTag(), inv.PaymentID)
+	}
+
+	// The same request again returns the same invoice.
+	if status, again := post(`{"order_ref":"order-ootle","amount_utari":2500000,"chain":"ootle"}`); status != http.StatusOK || again.ID != inv.ID {
+		t.Errorf("retry: status = %d, id = %s; want 200 and %s", status, again.ID, inv.ID)
+	}
+	// The same order on the other chain is refused while the invoice is open.
+	if status, _ := post(`{"order_ref":"order-ootle","amount_utari":2500000}`); status != http.StatusConflict {
+		t.Errorf("same order on l1: status = %d, want 409", status)
+	}
+
+	// Omitting chain still means layer 1.
+	status, l1 := post(`{"order_ref":"order-l1","amount_utari":1000}`)
+	if status != http.StatusCreated || l1.Chain != invoice.ChainL1 || !strings.HasPrefix(l1.Address, "fake-address-for-") {
+		t.Errorf("default chain: status = %d, chain = %q, address = %q", status, l1.Chain, l1.Address)
+	}
+	if status, _ := post(`{"order_ref":"order-x","amount_utari":1000,"chain":"bitcoin"}`); status != http.StatusBadRequest {
+		t.Errorf("unknown chain: status = %d, want 400", status)
+	}
+}
+
+func TestPostInvoice_OotleNotEnabled(t *testing.T) {
+	srv := setupTestServer(t, nil)
+	resp, err := postInvoice(srv.URL, []byte(`{"order_ref":"order-ootle","amount_utari":1000,"chain":"ootle"}`))
+	if err != nil {
+		t.Fatalf("POST /invoice: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400 when Ootle is not configured", resp.StatusCode)
+	}
+}

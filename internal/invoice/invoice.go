@@ -65,7 +65,27 @@ type Invoice struct {
 	// internal/eventwatcher compares it against AmountUTari to decide confirmed
 	// vs. underpaid.
 	AmountReceivedUTari uint64
+
+	// Chain is the network the invoice is paid on: ChainL1 or ChainOotle. For an
+	// Ootle invoice AmountUTari and AmountReceivedUTari are in the smallest unit of
+	// the Ootle resource the gateway is configured to accept (microtari for the
+	// native Tari resource), Address is the merchant's Ootle address carrying
+	// PaymentID as its destination tag.
+	Chain string
 }
+
+// Chains an invoice can be paid on (the invoices.chain column, migration 0007).
+const (
+	ChainL1    = "l1"
+	ChainOotle = "ootle"
+)
+
+// invoiceColumns is the column list every query that feeds scanInvoice selects.
+const invoiceColumns = `id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari, chain`
+
+// ErrChainUnavailable is returned by CreateOrGetOn for a chain the gateway has no
+// wallet configured for.
+var ErrChainUnavailable = errors.New("invoice: chain not available")
 
 // Status values for the invoices.status column.
 const (
@@ -134,6 +154,27 @@ type ResolveAddressFunc func(paymentID string) (string, error)
 type Store struct {
 	db             *pgxpool.Pool
 	resolveAddress ResolveAddressFunc
+	// chainResolvers holds the address resolver of every chain other than layer 1
+	// (see WithChainResolver).
+	chainResolvers map[string]ResolveAddressFunc
+}
+
+// WithChainResolver makes invoices on chain available, with resolve producing the
+// address for a new invoice's payment ID. Call it before the Store is used.
+func (s *Store) WithChainResolver(chain string, resolve ResolveAddressFunc) *Store {
+	if s.chainResolvers == nil {
+		s.chainResolvers = map[string]ResolveAddressFunc{}
+	}
+	s.chainResolvers[chain] = resolve
+	return s
+}
+
+// HasChain reports whether invoices can be created on chain.
+func (s *Store) HasChain(chain string) bool {
+	if chain == ChainL1 {
+		return s.resolveAddress != nil
+	}
+	return s.chainResolvers[chain] != nil
 }
 
 // NewStore builds a Store backed by db, resolving wallet addresses via resolveAddress.
@@ -172,7 +213,7 @@ func (s *Store) Create(ctx context.Context, orderRef string, amountUTari uint64,
 // invoice for a DIFFERENT amount. Returning that invoice would hand the caller an
 // address for the wrong amount; creating a second one would leave two open invoices
 // for one order.
-var ErrOrderRefConflict = errors.New("invoice: order_ref has an open invoice for a different amount")
+var ErrOrderRefConflict = errors.New("invoice: order_ref has an open invoice for a different amount or chain")
 
 // CreateOrGet is Create, additionally reporting whether a new invoice was created
 // (true) or an existing open one for the same orderRef and amount was returned
@@ -190,6 +231,22 @@ var ErrOrderRefConflict = errors.New("invoice: order_ref has an open invoice for
 // invoice. The wallet call that resolves the address happens while that lock is
 // held; it only ever blocks another request for the same orderRef.
 func (s *Store) CreateOrGet(ctx context.Context, orderRef string, amountUTari uint64, ttl time.Duration) (*Invoice, bool, error) {
+	return s.CreateOrGetOn(ctx, ChainL1, orderRef, amountUTari, ttl)
+}
+
+// CreateOrGetOn is CreateOrGet for an invoice on the given chain. An open invoice
+// for the same order on a different chain is a conflict, like a different amount:
+// the customer may already be paying it. ErrChainUnavailable (wrapped) means the
+// gateway has no wallet configured for the chain.
+func (s *Store) CreateOrGetOn(ctx context.Context, chain, orderRef string, amountUTari uint64, ttl time.Duration) (*Invoice, bool, error) {
+	resolveAddress := s.resolveAddress
+	if chain != ChainL1 {
+		resolveAddress = s.chainResolvers[chain]
+	}
+	if resolveAddress == nil {
+		return nil, false, fmt.Errorf("%w: %q", ErrChainUnavailable, chain)
+	}
+
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, false, fmt.Errorf("invoice: begin tx: %w", err)
@@ -205,6 +262,9 @@ func (s *Store) CreateOrGet(ctx context.Context, orderRef string, amountUTari ui
 	case err == nil:
 		aboutToExpire := existing.Status == StatusPending && time.Now().After(existing.ExpiresAt)
 		if !aboutToExpire {
+			if existing.Chain != chain {
+				return nil, false, fmt.Errorf("%w: order_ref %s, existing invoice %s is on chain %q, requested %q", ErrOrderRefConflict, orderRef, existing.ID, existing.Chain, chain)
+			}
 			if existing.AmountUTari != amountUTari {
 				return nil, false, fmt.Errorf("%w: order_ref %s, existing invoice %s is for %d utari, requested %d", ErrOrderRefConflict, orderRef, existing.ID, existing.AmountUTari, amountUTari)
 			}
@@ -217,7 +277,7 @@ func (s *Store) CreateOrGet(ctx context.Context, orderRef string, amountUTari ui
 	id := uuid.New()
 	paymentID := id.String()
 
-	address, err := s.resolveAddress(paymentID)
+	address, err := resolveAddress(paymentID)
 	if err != nil {
 		return nil, false, fmt.Errorf("invoice: resolve address for payment_id %s: %w", paymentID, err)
 	}
@@ -232,12 +292,13 @@ func (s *Store) CreateOrGet(ctx context.Context, orderRef string, amountUTari ui
 		Status:      StatusPending,
 		CreatedAt:   now,
 		ExpiresAt:   now.Add(ttl),
+		Chain:       chain,
 	}
 
 	_, err = tx.Exec(ctx, `
-		INSERT INTO invoices (id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-	`, inv.ID, inv.PaymentID, inv.OrderRef, int64(inv.AmountUTari), inv.Address, inv.Status, inv.CreatedAt, inv.ExpiresAt)
+		INSERT INTO invoices (id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, chain)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`, inv.ID, inv.PaymentID, inv.OrderRef, int64(inv.AmountUTari), inv.Address, inv.Status, inv.CreatedAt, inv.ExpiresAt, inv.Chain)
 	if err != nil {
 		return nil, false, fmt.Errorf("invoice: insert: %w", err)
 	}
@@ -252,7 +313,7 @@ func (s *Store) CreateOrGet(ctx context.Context, orderRef string, amountUTari ui
 // invoice exists.
 func (s *Store) GetByID(ctx context.Context, id uuid.UUID) (*Invoice, error) {
 	row := s.db.QueryRow(ctx, `
-		SELECT id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari
+		SELECT `+invoiceColumns+`
 		FROM invoices WHERE id = $1
 	`, id)
 	return scanInvoice(row)
@@ -262,7 +323,7 @@ func (s *Store) GetByID(ctx context.Context, id uuid.UUID) (*Invoice, error) {
 // no such invoice exists.
 func (s *Store) GetByPaymentID(ctx context.Context, paymentID string) (*Invoice, error) {
 	row := s.db.QueryRow(ctx, `
-		SELECT id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari
+		SELECT `+invoiceColumns+`
 		FROM invoices WHERE payment_id = $1
 	`, paymentID)
 	return scanInvoice(row)
@@ -299,7 +360,7 @@ func getActiveByOrderRef(ctx context.Context, db queryRower, orderRef string) (*
 	}
 
 	row := db.QueryRow(ctx, `
-		SELECT id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari
+		SELECT `+invoiceColumns+`
 		FROM invoices
 		WHERE order_ref = $1 AND status != ALL($2)
 		ORDER BY created_at DESC
@@ -361,7 +422,7 @@ var ErrInvalidTransaction = errors.New("invoice: invalid transaction")
 // expiry sweep cannot change the status underneath that decision.
 func (s *Store) GetByPaymentIDForUpdateTx(ctx context.Context, tx pgx.Tx, paymentID string) (*Invoice, error) {
 	row := tx.QueryRow(ctx, `
-		SELECT id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari
+		SELECT `+invoiceColumns+`
 		FROM invoices WHERE payment_id = $1
 		FOR UPDATE
 	`, paymentID)
@@ -488,7 +549,7 @@ func (s *Store) LedgerSummaryTx(ctx context.Context, tx pgx.Tx, invoiceID uuid.U
 // UPDATE), for the expiry sweep.
 func (s *Store) GetByIDForUpdateTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*Invoice, error) {
 	row := tx.QueryRow(ctx, `
-		SELECT id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari
+		SELECT `+invoiceColumns+`
 		FROM invoices WHERE id = $1
 		FOR UPDATE
 	`, id)
@@ -543,7 +604,7 @@ func (s *Store) List(ctx context.Context, status string, limit int) ([]*Invoice,
 // order is made total with id as a tie-break so pages do not overlap or skip rows.
 func (s *Store) ListPage(ctx context.Context, status string, limit, offset int) ([]*Invoice, error) {
 	query := `
-		SELECT id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari
+		SELECT ` + invoiceColumns + `
 		FROM invoices
 	`
 	var args []any
@@ -598,7 +659,7 @@ func (s *Store) ListNonTerminal(ctx context.Context) ([]*Invoice, error) {
 	}
 
 	rows, err := s.db.Query(ctx, `
-		SELECT id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari
+		SELECT `+invoiceColumns+`
 		FROM invoices
 		WHERE status != ALL($1)
 		ORDER BY created_at ASC
@@ -632,7 +693,7 @@ type rowScanner interface {
 func scanInvoice(row rowScanner) (*Invoice, error) {
 	var inv Invoice
 	var amountUTari, amountReceivedUTari int64
-	err := row.Scan(&inv.ID, &inv.PaymentID, &inv.OrderRef, &amountUTari, &inv.Address, &inv.Status, &inv.CreatedAt, &inv.ExpiresAt, &inv.ConfirmedAt, &amountReceivedUTari)
+	err := row.Scan(&inv.ID, &inv.PaymentID, &inv.OrderRef, &amountUTari, &inv.Address, &inv.Status, &inv.CreatedAt, &inv.ExpiresAt, &inv.ConfirmedAt, &amountReceivedUTari, &inv.Chain)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
