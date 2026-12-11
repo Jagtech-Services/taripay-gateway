@@ -240,3 +240,33 @@ func TestLoad_PaymentSettleGraceMinutes(t *testing.T) {
 		t.Error("Load() with a negative grace period: error = nil, want an error")
 	}
 }
+
+func TestLoad_APIAuthToken(t *testing.T) {
+	t.Setenv(envPostgresDSN, "postgres://example/db")
+
+	cfg, err := Load(Flags{})
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.APIAuthToken != "" {
+		t.Errorf("default APIAuthToken = %q, want empty (no default)", cfg.APIAuthToken)
+	}
+
+	path := writeTempConfig(t, "api_auth_token = \"from-file\"\n")
+	cfg, err = Load(Flags{ConfigFile: path})
+	if err != nil {
+		t.Fatalf("Load() with file error = %v", err)
+	}
+	if cfg.APIAuthToken != "from-file" {
+		t.Errorf("file APIAuthToken = %q, want %q", cfg.APIAuthToken, "from-file")
+	}
+
+	t.Setenv(envAPIAuthToken, "from-env")
+	cfg, err = Load(Flags{ConfigFile: path})
+	if err != nil {
+		t.Fatalf("Load() with env error = %v", err)
+	}
+	if cfg.APIAuthToken != "from-env" {
+		t.Errorf("env APIAuthToken = %q, want %q (env beats file)", cfg.APIAuthToken, "from-env")
+	}
+}

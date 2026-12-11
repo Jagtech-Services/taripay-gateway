@@ -24,6 +24,27 @@ real exposure for two genuinely secret values. Every other setting (wallet gRPC
 address, HTTP listen address, webhook callback URL, admin auth token, etc.) remains
 flag-settable as usual — this fix covers only the two values called out above.
 
+## Invoice API
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `POST /invoice` | `Authorization: Bearer <API token>` | Create an invoice: `{"order_ref": "...", "amount_utari": 1000000}`. |
+| `GET /invoice/{id}` | none (the id is an unguessable UUID) | Read an invoice's status and amounts. |
+| `GET /health` | none | Wallet and database reachability. |
+
+The API token is `TARIPAY_API_AUTH_TOKEN` (or `api_auth_token` in the config file); like
+the other secrets it has no CLI flag. **If it is not set, `POST /invoice` is disabled and
+answers `503`** — invoice creation is never left open.
+
+`POST /invoice` is safe to retry. While an order has an open invoice:
+
+- the same `order_ref` and `amount_utari` returns that invoice with `200` (a new
+  invoice is `201`);
+- the same `order_ref` with a different amount is `409 Conflict`.
+
+Once an order's invoice is closed (confirmed, expired, cancelled), the same `order_ref`
+creates a new invoice.
+
 ## Invoice lifecycle and webhook events
 
 The timing rules below are defaults that have **not** been signed off by the project

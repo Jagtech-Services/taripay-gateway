@@ -27,6 +27,7 @@ import (
 	"github.com/Jagtech-Services/taripay-gateway/internal/config"
 	"github.com/Jagtech-Services/taripay-gateway/internal/db"
 	"github.com/Jagtech-Services/taripay-gateway/internal/eventwatcher"
+	"github.com/Jagtech-Services/taripay-gateway/internal/httpauth"
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
 	"github.com/Jagtech-Services/taripay-gateway/internal/webhook"
 )
@@ -267,7 +268,10 @@ func main() {
 		log.Fatalf("gateway: admin: %v", err)
 	}
 
-	handler := newHandler(invoiceStore, time.Duration(cfg.InvoiceTTLMinutes)*time.Minute, database.Pool, getWalletConnectivity, version)
+	handler := newHandler(invoiceStore, time.Duration(cfg.InvoiceTTLMinutes)*time.Minute, database.Pool, getWalletConnectivity, version, cfg.APIAuthToken)
+	if cfg.APIAuthToken == "" {
+		log.Printf("gateway: WARNING: no API auth token configured (TARIPAY_API_AUTH_TOKEN / api_auth_token) — POST /invoice is DISABLED and will answer 503 until one is set")
+	}
 	registerAdminRoutes(handler, adminServer, cfg.AdminAuthToken)
 
 	log.Printf("gateway: version %s, listening on %s (wallet grpc: %s)", version, cfg.HTTPListenAddr, cfg.WalletGRPCAddress)
@@ -491,6 +495,10 @@ func runTTLSweepLoop(ctx context.Context, expireDue func(ctx context.Context) (i
 	}
 }
 
+// maxOrderRefBytes bounds order_ref. 255 is generous for any cart's order number or
+// reference and keeps a caller from storing arbitrarily large keys.
+const maxOrderRefBytes = 255
+
 // createInvoiceRequest is the JSON body accepted by POST /invoice.
 //
 // AmountUTari is decoded as uint64 (matching go-tari-lib's own convention, and this
@@ -509,30 +517,33 @@ type createInvoiceRequest struct {
 // invoiceResponse is the JSON shape returned for a single invoice, by both POST
 // /invoice and GET /invoice/{id}.
 type invoiceResponse struct {
-	ID          string  `json:"id"`
-	PaymentID   string  `json:"payment_id"`
-	OrderRef    string  `json:"order_ref"`
-	AmountUTari uint64  `json:"amount_utari"`
-	Address     string  `json:"address"`
-	Status      string  `json:"status"`
-	CreatedAt   string  `json:"created_at"`
-	ExpiresAt   string  `json:"expires_at"`
-	ConfirmedAt *string `json:"confirmed_at,omitempty"`
+	ID          string `json:"id"`
+	PaymentID   string `json:"payment_id"`
+	OrderRef    string `json:"order_ref"`
+	AmountUTari uint64 `json:"amount_utari"`
+	// AmountReceivedUTari is the confirmed amount received so far.
+	AmountReceivedUTari uint64  `json:"amount_received_utari"`
+	Address             string  `json:"address"`
+	Status              string  `json:"status"`
+	CreatedAt           string  `json:"created_at"`
+	ExpiresAt           string  `json:"expires_at"`
+	ConfirmedAt         *string `json:"confirmed_at,omitempty"`
 }
 
 func toInvoiceResponse(inv *invoice.Invoice) invoiceResponse {
 	resp := invoiceResponse{
-		ID:          inv.ID.String(),
-		PaymentID:   inv.PaymentID,
-		OrderRef:    inv.OrderRef,
-		AmountUTari: inv.AmountUTari,
-		Address:     inv.Address,
-		Status:      inv.Status,
-		CreatedAt:   inv.CreatedAt.Format(time.RFC3339),
-		ExpiresAt:   inv.ExpiresAt.Format(time.RFC3339),
+		ID:                  inv.ID.String(),
+		PaymentID:           inv.PaymentID,
+		OrderRef:            inv.OrderRef,
+		AmountUTari:         inv.AmountUTari,
+		AmountReceivedUTari: inv.AmountReceivedUTari,
+		Address:             inv.Address,
+		Status:              inv.Status,
+		CreatedAt:           inv.CreatedAt.UTC().Format(time.RFC3339),
+		ExpiresAt:           inv.ExpiresAt.UTC().Format(time.RFC3339),
 	}
 	if inv.ConfirmedAt != nil {
-		s := inv.ConfirmedAt.Format(time.RFC3339)
+		s := inv.ConfirmedAt.UTC().Format(time.RFC3339)
 		resp.ConfirmedAt = &s
 	}
 	return resp
@@ -636,13 +647,16 @@ type getWalletConnectivityFunc func() (*tari_generated.CheckConnectivityResponse
 // /health (its DB check then always reports unreachable rather than panicking),
 // and getWalletConnectivity may likewise be nil (its check then always reports
 // unreachable).
-func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Pool, getWalletConnectivity getWalletConnectivityFunc, buildVersion string) *http.ServeMux {
+func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Pool, getWalletConnectivity getWalletConnectivityFunc, buildVersion, apiAuthToken string) *http.ServeMux {
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("POST /invoice", func(w http.ResponseWriter, r *http.Request) {
-		// Body-size cap (task brief part 2, security-boundaries persona I5):
-		// this is an unauthenticated, all-interfaces listener, so an
-		// unbounded request body is a memory-exhaustion vector. A body over
+	// POST /invoice mints an invoice and a wallet address, so it requires the
+	// API bearer token. With no token configured it is disabled outright (503)
+	// rather than left open. GET /invoice/{id} stays unauthenticated: the id is
+	// an unguessable UUID, and a customer-facing checkout page needs to poll it.
+	createInvoice := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Body-size cap: an unbounded request body is a memory-exhaustion
+		// vector. A body over
 		// the limit makes r.Body's next Read return an *http.MaxBytesError,
 		// which json.NewDecoder surfaces as a normal Decode error below —
 		// handled identically to any other malformed-body case, i.e. a
@@ -656,6 +670,10 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 		}
 		if req.OrderRef == "" {
 			writeError(w, http.StatusBadRequest, "order_ref is required")
+			return
+		}
+		if len(req.OrderRef) > maxOrderRefBytes {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("order_ref must not exceed %d bytes", maxOrderRefBytes))
 			return
 		}
 		if req.AmountUTari == 0 {
@@ -675,8 +693,12 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 			return
 		}
 
-		inv, err := store.Create(r.Context(), req.OrderRef, req.AmountUTari, defaultTTL)
+		inv, created, err := store.CreateOrGet(r.Context(), req.OrderRef, req.AmountUTari, defaultTTL)
 		if err != nil {
+			if errors.Is(err, invoice.ErrOrderRefConflict) {
+				writeError(w, http.StatusConflict, "order_ref already has an open invoice for a different amount")
+				return
+			}
 			// Wallet address resolution failure (or any other Create failure) is
 			// reported as a 502: the request was well-formed, but this gateway
 			// could not complete it because an upstream dependency (the wallet)
@@ -688,8 +710,21 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 			return
 		}
 
-		writeJSON(w, http.StatusCreated, toInvoiceResponse(inv))
+		// 201 for a new invoice, 200 when an existing open invoice for the same
+		// order_ref and amount is returned (a retried request).
+		status := http.StatusOK
+		if created {
+			status = http.StatusCreated
+		}
+		writeJSON(w, status, toInvoiceResponse(inv))
 	})
+	if apiAuthToken == "" {
+		mux.HandleFunc("POST /invoice", func(w http.ResponseWriter, r *http.Request) {
+			writeError(w, http.StatusServiceUnavailable, "invoice creation is disabled: no API auth token is configured on this gateway")
+		})
+	} else {
+		mux.Handle("POST /invoice", httpauth.RequireBearer(apiAuthToken, "taripay-api", createInvoice))
+	}
 
 	mux.HandleFunc("GET /invoice/{id}", func(w http.ResponseWriter, r *http.Request) {
 		idStr := r.PathValue("id")

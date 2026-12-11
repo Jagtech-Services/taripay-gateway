@@ -31,6 +31,19 @@ import (
 // returns an httptest.Server wired to a fake wallet-address resolver (per resolveErr:
 // nil for success, non-nil to exercise the "wallet address resolution failed" error
 // path). Skips the calling test if no live Postgres DSN is configured.
+const testAPIToken = "test-api-token"
+
+// postInvoice POSTs body to /invoice with the test API bearer token.
+func postInvoice(baseURL string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/invoice", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+testAPIToken)
+	return http.DefaultClient.Do(req)
+}
+
 func setupTestServer(t *testing.T, resolveErr error) *httptest.Server {
 	t.Helper()
 	dsn := os.Getenv("TARIPAY_TEST_POSTGRES_DSN")
@@ -62,7 +75,7 @@ func setupTestServer(t *testing.T, resolveErr error) *httptest.Server {
 		return "fake-address-for-" + paymentID, nil
 	}
 	store := invoice.NewStore(pool, resolveAddress)
-	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, "test")
+	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, "test", testAPIToken)
 
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
@@ -80,7 +93,7 @@ func TestPostInvoice_Success(t *testing.T) {
 	srv := setupTestServer(t, nil)
 
 	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-abc", AmountUTari: 1000})
-	resp, err := http.Post(srv.URL+"/invoice", "application/json", bytes.NewReader(body))
+	resp, err := postInvoice(srv.URL, body)
 	if err != nil {
 		t.Fatalf("POST /invoice: %v", err)
 	}
@@ -115,7 +128,7 @@ func TestPostInvoice_MissingOrderRef(t *testing.T) {
 	srv := setupTestServer(t, nil)
 
 	body, _ := json.Marshal(createInvoiceRequest{AmountUTari: 1000})
-	resp, err := http.Post(srv.URL+"/invoice", "application/json", bytes.NewReader(body))
+	resp, err := postInvoice(srv.URL, body)
 	if err != nil {
 		t.Fatalf("POST /invoice: %v", err)
 	}
@@ -130,7 +143,7 @@ func TestPostInvoice_ZeroAmount(t *testing.T) {
 	srv := setupTestServer(t, nil)
 
 	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-x", AmountUTari: 0})
-	resp, err := http.Post(srv.URL+"/invoice", "application/json", bytes.NewReader(body))
+	resp, err := postInvoice(srv.URL, body)
 	if err != nil {
 		t.Fatalf("POST /invoice: %v", err)
 	}
@@ -145,7 +158,7 @@ func TestPostInvoice_WalletAddressResolutionFailure(t *testing.T) {
 	srv := setupTestServer(t, errors.New("wallet: connection refused"))
 
 	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-fail", AmountUTari: 1000})
-	resp, err := http.Post(srv.URL+"/invoice", "application/json", bytes.NewReader(body))
+	resp, err := postInvoice(srv.URL, body)
 	if err != nil {
 		t.Fatalf("POST /invoice: %v", err)
 	}
@@ -168,7 +181,7 @@ func TestGetInvoice_Success(t *testing.T) {
 	srv := setupTestServer(t, nil)
 
 	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-get", AmountUTari: 2500})
-	resp, err := http.Post(srv.URL+"/invoice", "application/json", bytes.NewReader(body))
+	resp, err := postInvoice(srv.URL, body)
 	if err != nil {
 		t.Fatalf("POST /invoice: %v", err)
 	}
@@ -284,7 +297,7 @@ func TestPostInvoice_AmountExceedsMaxInt64(t *testing.T) {
 
 	overflowAmount := uint64(math.MaxInt64) + 1
 	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-overflow", AmountUTari: overflowAmount})
-	resp, err := http.Post(srv.URL+"/invoice", "application/json", bytes.NewReader(body))
+	resp, err := postInvoice(srv.URL, body)
 	if err != nil {
 		t.Fatalf("POST /invoice: %v", err)
 	}
@@ -304,7 +317,7 @@ func TestPostInvoice_AmountAtMaxInt64IsAccepted(t *testing.T) {
 	srv := setupTestServer(t, nil)
 
 	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-boundary", AmountUTari: uint64(math.MaxInt64)})
-	resp, err := http.Post(srv.URL+"/invoice", "application/json", bytes.NewReader(body))
+	resp, err := postInvoice(srv.URL, body)
 	if err != nil {
 		t.Fatalf("POST /invoice: %v", err)
 	}
@@ -326,7 +339,7 @@ func TestPostInvoice_OversizedBodyReturns400(t *testing.T) {
 	// actually exercised, not just "the JSON happens to be malformed".
 	oversizedOrderRef := strings.Repeat("a", maxInvoiceBodyBytes+1)
 	body, _ := json.Marshal(createInvoiceRequest{OrderRef: oversizedOrderRef, AmountUTari: 1000})
-	resp, err := http.Post(srv.URL+"/invoice", "application/json", bytes.NewReader(body))
+	resp, err := postInvoice(srv.URL, body)
 	if err != nil {
 		t.Fatalf("POST /invoice: %v", err)
 	}
@@ -351,7 +364,7 @@ func TestPostInvoice_WalletFailureDoesNotLeakDetail(t *testing.T) {
 	logBuf := captureLog(t)
 
 	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-leak-check", AmountUTari: 1000})
-	resp, err := http.Post(srv.URL+"/invoice", "application/json", bytes.NewReader(body))
+	resp, err := postInvoice(srv.URL, body)
 	if err != nil {
 		t.Fatalf("POST /invoice: %v", err)
 	}
@@ -421,7 +434,7 @@ func TestGetInvoice_DBErrorDoesNotLeakDetail(t *testing.T) {
 	store := invoice.NewStore(pool, func(paymentID string) (string, error) {
 		return "fake-address-for-" + paymentID, nil
 	})
-	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, "test")
+	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, "test", testAPIToken)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -547,7 +560,7 @@ func TestHealth_WalletUnreachableReturns503(t *testing.T) {
 	fakeOffline := func() (*tari_generated.CheckConnectivityResponse, error) {
 		return nil, errors.New("wallet: connection refused")
 	}
-	handler := newHandler(store, 30*time.Minute, pool, fakeOffline, "test")
+	handler := newHandler(store, 30*time.Minute, pool, fakeOffline, "test", testAPIToken)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -603,7 +616,7 @@ func TestHealth_DBUnreachableReturns503(t *testing.T) {
 	store := invoice.NewStore(pool, func(paymentID string) (string, error) {
 		return "fake-address-for-" + paymentID, nil
 	})
-	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, "test")
+	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, "test", testAPIToken)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -1037,5 +1050,136 @@ func TestInvoiceAddress_EmptyOneSidedAddressIsAnError(t *testing.T) {
 	}
 	if got, err := invoiceAddress(nil, "pid"); err == nil {
 		t.Errorf("invoiceAddress(nil) = %q, nil; want an error", got)
+	}
+}
+
+// ---- POST /invoice auth and idempotency ----
+
+func TestPostInvoice_RequiresAPIToken(t *testing.T) {
+	srv := setupTestServer(t, nil)
+	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-no-auth", AmountUTari: 1000})
+
+	for _, tc := range []struct {
+		name   string
+		header string
+	}{
+		{"no Authorization header", ""},
+		{"wrong token", "Bearer not-the-token"},
+		{"wrong scheme", "Basic " + testAPIToken},
+	} {
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/invoice", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		if tc.header != "" {
+			req.Header.Set("Authorization", tc.header)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: POST /invoice: %v", tc.name, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s: status = %d, want %d", tc.name, resp.StatusCode, http.StatusUnauthorized)
+		}
+	}
+	verifyNoRowForOrderRef(t, "order-no-auth")
+}
+
+// With no API token configured, invoice creation is disabled, not left open — even
+// for a request that sends some bearer token.
+func TestPostInvoice_DisabledWhenNoAPITokenConfigured(t *testing.T) {
+	handler := newHandler(nil, 30*time.Minute, nil, nil, "test", "")
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-disabled", AmountUTari: 1000})
+	for _, header := range []string{"", "Bearer ", "Bearer anything"} {
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/invoice", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		if header != "" {
+			req.Header.Set("Authorization", header)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /invoice: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Errorf("Authorization %q: status = %d, want %d", header, resp.StatusCode, http.StatusServiceUnavailable)
+		}
+	}
+}
+
+func TestPostInvoice_RetryReturnsSameInvoiceWith200(t *testing.T) {
+	srv := setupTestServer(t, nil)
+	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-retry", AmountUTari: 1000})
+
+	post := func(wantStatus int) invoiceResponse {
+		t.Helper()
+		resp, err := postInvoice(srv.URL, body)
+		if err != nil {
+			t.Fatalf("POST /invoice: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != wantStatus {
+			t.Fatalf("status = %d, want %d", resp.StatusCode, wantStatus)
+		}
+		var got invoiceResponse
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		return got
+	}
+
+	first := post(http.StatusCreated)
+	second := post(http.StatusOK)
+	if second.ID != first.ID || second.Address != first.Address {
+		t.Errorf("retry returned invoice %s / %s, want the original %s / %s", second.ID, second.Address, first.ID, first.Address)
+	}
+	if second.CreatedAt != first.CreatedAt || second.ExpiresAt != first.ExpiresAt {
+		t.Errorf("retry timestamps = %s / %s, want %s / %s (same instant, same UTC rendering)", second.CreatedAt, second.ExpiresAt, first.CreatedAt, first.ExpiresAt)
+	}
+	if !strings.HasSuffix(second.CreatedAt, "Z") || !strings.HasSuffix(second.ExpiresAt, "Z") {
+		t.Errorf("timestamps = %s / %s, want UTC (Z suffix)", second.CreatedAt, second.ExpiresAt)
+	}
+}
+
+func TestPostInvoice_SameOrderRefDifferentAmountIsConflict(t *testing.T) {
+	srv := setupTestServer(t, nil)
+
+	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-conflict", AmountUTari: 1000})
+	resp, err := postInvoice(srv.URL, body)
+	if err != nil {
+		t.Fatalf("POST /invoice: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("first status = %d, want %d", resp.StatusCode, http.StatusCreated)
+	}
+
+	body, _ = json.Marshal(createInvoiceRequest{OrderRef: "order-conflict", AmountUTari: 1})
+	resp, err = postInvoice(srv.URL, body)
+	if err != nil {
+		t.Fatalf("POST /invoice: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("second status = %d, want %d", resp.StatusCode, http.StatusConflict)
+	}
+}
+
+func TestPostInvoice_OrderRefTooLong(t *testing.T) {
+	srv := setupTestServer(t, nil)
+	body, _ := json.Marshal(createInvoiceRequest{OrderRef: strings.Repeat("x", maxOrderRefBytes+1), AmountUTari: 1000})
+	resp, err := postInvoice(srv.URL, body)
+	if err != nil {
+		t.Fatalf("POST /invoice: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
 	}
 }

@@ -156,36 +156,62 @@ func (s *Store) Pool() *pgxpool.Pool {
 	return s.db
 }
 
-// Create is idempotent on orderRef (the I5/AI-16 fix, task brief part 1): it first
-// calls GetActiveByOrderRef, and if a non-terminal invoice already exists for
-// orderRef, returns THAT invoice instead of creating a new one — no error, no new
-// error type for the caller, "create or return existing" is the entire contract. This
-// means a lost-response retry from the cart plugin (a second POST /invoice for the
-// same order while the first invoice is still pending/seen/underpaid) is safe: it
-// returns the same invoice/address rather than minting a second one with a different
-// address for the same order. A genuinely new order that happens to reuse an
-// order_ref after the original invoice went terminal (confirmed/rejected/expired/
-// cancelled) is unaffected and gets a real new invoice — see GetActiveByOrderRef's
-// doc comment for the exact scoping.
+// Create creates an invoice for orderRef, or returns the open one that already
+// exists for the same orderRef and amount. See CreateOrGet for the exact rules
+// (including ErrOrderRefConflict) and for telling the two outcomes apart.
 //
-// If no active invoice exists, proceeds with the original creation logic: generates
-// a UUID (used as both the row's id and, as its string form, the wallet payment_id
-// — see the doc comment on that field below), resolves a payment address for it via
-// the injected resolveAddress func, and inserts the row. If address resolution
-// fails, no row is inserted (no orphan invoices with no valid address) and the
-// error is returned as-is (wrapped) to the caller.
-//
-// payment_id is deliberately just id.String() rather than a separately-generated
-// value: the brief's own suggestion, and it keeps the two trivially correlatable
-// (looking up an invoice by either its DB id or its wallet payment_id always finds the
-// same row) with no risk of them ever drifting apart.
+// A new invoice gets a UUID that is used as both the row's id and, as its string
+// form, the wallet payment_id, so the two can never drift apart. Its address is
+// resolved via the injected resolveAddress func; if that fails no row is inserted.
 func (s *Store) Create(ctx context.Context, orderRef string, amountUTari uint64, ttl time.Duration) (*Invoice, error) {
-	existing, err := s.GetActiveByOrderRef(ctx, orderRef)
-	if err == nil {
-		return existing, nil
+	inv, _, err := s.CreateOrGet(ctx, orderRef, amountUTari, ttl)
+	return inv, err
+}
+
+// ErrOrderRefConflict is returned by CreateOrGet when orderRef already has an open
+// invoice for a DIFFERENT amount. Returning that invoice would hand the caller an
+// address for the wrong amount; creating a second one would leave two open invoices
+// for one order.
+var ErrOrderRefConflict = errors.New("invoice: order_ref has an open invoice for a different amount")
+
+// CreateOrGet is Create, additionally reporting whether a new invoice was created
+// (true) or an existing open one for the same orderRef and amount was returned
+// (false).
+//
+// Rules:
+//   - An open (non-terminal) invoice for orderRef with the same amount is returned
+//     as-is, so a retried request gets the same invoice and address.
+//   - An open invoice for orderRef with a different amount is ErrOrderRefConflict.
+//   - An invoice that is still "pending" but already past its expires_at is about to
+//     be closed by the expiry sweep; it is not reused, and a new invoice is created.
+//
+// The check and the insert run in one database transaction holding an advisory lock
+// on orderRef, so two concurrent requests for the same order cannot both create an
+// invoice. The wallet call that resolves the address happens while that lock is
+// held; it only ever blocks another request for the same orderRef.
+func (s *Store) CreateOrGet(ctx context.Context, orderRef string, amountUTari uint64, ttl time.Duration) (*Invoice, bool, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("invoice: begin tx: %w", err)
 	}
-	if !errors.Is(err, ErrNotFound) {
-		return nil, fmt.Errorf("invoice: check active order_ref %s: %w", orderRef, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, orderRef); err != nil {
+		return nil, false, fmt.Errorf("invoice: lock order_ref %s: %w", orderRef, err)
+	}
+
+	existing, err := getActiveByOrderRef(ctx, tx, orderRef)
+	switch {
+	case err == nil:
+		aboutToExpire := existing.Status == StatusPending && time.Now().After(existing.ExpiresAt)
+		if !aboutToExpire {
+			if existing.AmountUTari != amountUTari {
+				return nil, false, fmt.Errorf("%w: order_ref %s, existing invoice %s is for %d utari, requested %d", ErrOrderRefConflict, orderRef, existing.ID, existing.AmountUTari, amountUTari)
+			}
+			return existing, false, nil
+		}
+	case !errors.Is(err, ErrNotFound):
+		return nil, false, fmt.Errorf("invoice: check active order_ref %s: %w", orderRef, err)
 	}
 
 	id := uuid.New()
@@ -193,7 +219,7 @@ func (s *Store) Create(ctx context.Context, orderRef string, amountUTari uint64,
 
 	address, err := s.resolveAddress(paymentID)
 	if err != nil {
-		return nil, fmt.Errorf("invoice: resolve address for payment_id %s: %w", paymentID, err)
+		return nil, false, fmt.Errorf("invoice: resolve address for payment_id %s: %w", paymentID, err)
 	}
 
 	now := time.Now().UTC()
@@ -208,15 +234,18 @@ func (s *Store) Create(ctx context.Context, orderRef string, amountUTari uint64,
 		ExpiresAt:   now.Add(ttl),
 	}
 
-	_, err = s.db.Exec(ctx, `
+	_, err = tx.Exec(ctx, `
 		INSERT INTO invoices (id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 	`, inv.ID, inv.PaymentID, inv.OrderRef, int64(inv.AmountUTari), inv.Address, inv.Status, inv.CreatedAt, inv.ExpiresAt)
 	if err != nil {
-		return nil, fmt.Errorf("invoice: insert: %w", err)
+		return nil, false, fmt.Errorf("invoice: insert: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, false, fmt.Errorf("invoice: commit: %w", err)
 	}
 
-	return inv, nil
+	return inv, true, nil
 }
 
 // GetByID looks up an invoice by its primary key. Returns ErrNotFound if no such
@@ -256,12 +285,20 @@ func (s *Store) GetByPaymentID(ctx context.Context, paymentID string) (*Invoice,
 // race is accepted rather than closed with a DB-level uniqueness constraint); the
 // normal case is at most one non-terminal row per orderRef.
 func (s *Store) GetActiveByOrderRef(ctx context.Context, orderRef string) (*Invoice, error) {
+	return getActiveByOrderRef(ctx, s.db, orderRef)
+}
+
+type queryRower interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func getActiveByOrderRef(ctx context.Context, db queryRower, orderRef string) (*Invoice, error) {
 	terminal := make([]string, 0, len(TerminalStatuses))
 	for status := range TerminalStatuses {
 		terminal = append(terminal, status)
 	}
 
-	row := s.db.QueryRow(ctx, `
+	row := db.QueryRow(ctx, `
 		SELECT id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari
 		FROM invoices
 		WHERE order_ref = $1 AND status != ALL($2)
