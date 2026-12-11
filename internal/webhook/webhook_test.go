@@ -11,6 +11,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -418,9 +420,8 @@ func TestAttempt_NonSuccessStatusMarksFailed(t *testing.T) {
 
 // seedDelivery inserts a webhook_deliveries row with a fully-controlled
 // status/attempts/created_at, bypassing Store.Create (which always sets attempts=0,
-// created_at=now()) — needed for TestRetryFailedDeliveries below to construct rows
-// that are/aren't eligible for retry along every one of ListRetryable's three axes
-// (status, age, attempts count).
+// created_at=now()) — needed for the delivery-worker tests below to construct rows
+// that are/aren't due along every axis (status, age, attempts count).
 func seedDelivery(t *testing.T, s *Store, invoiceID uuid.UUID, status string, attempts int, createdAt time.Time) uuid.UUID {
 	t.Helper()
 	id := uuid.New()
@@ -434,51 +435,65 @@ func seedDelivery(t *testing.T, s *Store, invoiceID uuid.UUID, status string, at
 	return id
 }
 
-// TestRetryFailedDeliveries seeds a mix of pending/failed/delivered rows — some
-// within maxAge, some older, some at (or past) the attempts cap — and confirms
-// RetryFailedDeliveries only calls sender.Send for the eligible ones, returns a count
-// matching exactly that set, and leaves every ineligible row completely untouched
-// (status/attempts unchanged, no Send call for it).
-func TestRetryFailedDeliveries(t *testing.T) {
+// secondInvoice creates another invoice row for tests that need deliveries for two
+// different invoices.
+func secondInvoice(t *testing.T, s *Store) uuid.UUID {
+	t.Helper()
+	invoiceStore := invoice.NewStore(s.db, func(paymentID string) (string, error) {
+		return "fake-address-for-" + paymentID, nil
+	})
+	inv, err := invoiceStore.Create(context.Background(), "order-webhook-test-2", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create second invoice: %v", err)
+	}
+	return inv.ID
+}
+
+func mustGet(t *testing.T, s *Store, id uuid.UUID) *Delivery {
+	t.Helper()
+	got, err := s.GetByID(context.Background(), id)
+	if err != nil {
+		t.Fatalf("GetByID(%s) error = %v", id, err)
+	}
+	return got
+}
+
+// makeDue clears a delivery's retry backoff / claim lease.
+func makeDue(t *testing.T, s *Store, id uuid.UUID) {
+	t.Helper()
+	if _, err := s.db.Exec(context.Background(), `UPDATE webhook_deliveries SET next_attempt_at = now() - interval '1 second' WHERE id = $1`, id); err != nil {
+		t.Fatalf("makeDue: %v", err)
+	}
+}
+
+// TestWorker_DeliverDue_OnlySendsDueDeliveries seeds a mix of pending/failed/delivered
+// rows — some within the age limit, some older, some out of attempts — and confirms
+// only the due ones are sent and every other row is left completely untouched.
+func TestWorker_DeliverDue_OnlySendsDueDeliveries(t *testing.T) {
 	s, invoiceID := setupStore(t)
 	ctx := context.Background()
-
-	const maxAge = 24 * time.Hour
 	now := time.Now().UTC()
 
-	// Eligible: failed, recent, under the attempts cap.
-	eligibleFailed := seedDelivery(t, s, invoiceID, StatusFailed, 1, now.Add(-time.Hour))
-	// Eligible: pending (never even attempted), recent, under the attempts cap.
-	eligiblePending := seedDelivery(t, s, invoiceID, StatusPending, 0, now.Add(-time.Minute))
-	// Ineligible: failed, but older than maxAge.
-	tooOld := seedDelivery(t, s, invoiceID, StatusFailed, 1, now.Add(-48*time.Hour))
-	// Ineligible: failed, recent, but already at the attempts cap.
-	atCap := seedDelivery(t, s, invoiceID, StatusFailed, DefaultRetryMaxAttempts, now.Add(-time.Hour))
-	// Ineligible: already delivered.
+	dueFailed := seedDelivery(t, s, invoiceID, StatusFailed, 1, now.Add(-time.Hour))
+	duePending := seedDelivery(t, s, invoiceID, StatusPending, 0, now.Add(-time.Minute))
+	tooOld := seedDelivery(t, s, invoiceID, StatusFailed, 1, now.Add(-DefaultRetryMaxAge-time.Hour))
+	outOfAttempts := seedDelivery(t, s, invoiceID, StatusFailed, DefaultRetryMaxAttempts, now.Add(-time.Hour))
 	delivered := seedDelivery(t, s, invoiceID, StatusDelivered, 1, now.Add(-time.Hour))
 
 	spy := &spySender{statusCode: 200}
-	count, err := RetryFailedDeliveries(ctx, s, spy, maxAge)
+	count, err := NewWorker(s, spy).DeliverDue(ctx)
 	if err != nil {
-		t.Fatalf("RetryFailedDeliveries() error = %v", err)
+		t.Fatalf("DeliverDue() error = %v", err)
 	}
-	if count != 2 {
-		t.Errorf("count = %d, want 2 (only eligibleFailed + eligiblePending)", count)
-	}
-	if spy.calls != 2 {
-		t.Errorf("spy.calls = %d, want 2", spy.calls)
+	if count != 2 || spy.calls != 2 {
+		t.Errorf("DeliverDue() = %d, spy.calls = %d; want 2, 2", count, spy.calls)
 	}
 
-	for _, id := range []uuid.UUID{eligibleFailed, eligiblePending} {
-		got, err := s.GetByID(ctx, id)
-		if err != nil {
-			t.Fatalf("GetByID(%s) error = %v", id, err)
-		}
-		if got.Status != StatusDelivered {
-			t.Errorf("delivery %s Status = %q, want %q (must have been retried and succeeded)", id, got.Status, StatusDelivered)
+	for _, id := range []uuid.UUID{dueFailed, duePending} {
+		if got := mustGet(t, s, id); got.Status != StatusDelivered {
+			t.Errorf("delivery %s Status = %q, want %q", id, got.Status, StatusDelivered)
 		}
 	}
-
 	for _, tc := range []struct {
 		name         string
 		id           uuid.UUID
@@ -486,18 +501,296 @@ func TestRetryFailedDeliveries(t *testing.T) {
 		wantAttempts int
 	}{
 		{"tooOld", tooOld, StatusFailed, 1},
-		{"atCap", atCap, StatusFailed, DefaultRetryMaxAttempts},
+		{"outOfAttempts", outOfAttempts, StatusFailed, DefaultRetryMaxAttempts},
 		{"delivered", delivered, StatusDelivered, 1},
 	} {
-		got, err := s.GetByID(ctx, tc.id)
-		if err != nil {
-			t.Fatalf("GetByID(%s) error = %v", tc.name, err)
-		}
-		if got.Status != tc.wantStatus {
-			t.Errorf("%s: Status = %q, want %q (must be untouched)", tc.name, got.Status, tc.wantStatus)
-		}
-		if got.Attempts != tc.wantAttempts {
-			t.Errorf("%s: Attempts = %d, want %d (must be untouched)", tc.name, got.Attempts, tc.wantAttempts)
+		got := mustGet(t, s, tc.id)
+		if got.Status != tc.wantStatus || got.Attempts != tc.wantAttempts {
+			t.Errorf("%s: Status = %q, Attempts = %d; want %q, %d (must be untouched)", tc.name, got.Status, got.Attempts, tc.wantStatus, tc.wantAttempts)
 		}
 	}
+}
+
+// A failed delivery is not retried until its backoff has passed, and the backoff
+// grows with each failure.
+func TestWorker_DeliverDue_FailedDeliveryBacksOff(t *testing.T) {
+	s, invoiceID := setupStore(t)
+	ctx := context.Background()
+
+	d, err := s.Create(ctx, invoiceID, "https://merchant.example/webhook", []byte(`{}`))
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	spy := &spySender{statusCode: 503}
+	worker := NewWorker(s, spy)
+
+	backoff := func() time.Duration {
+		t.Helper()
+		var secs float64
+		if err := s.db.QueryRow(ctx, `SELECT EXTRACT(EPOCH FROM (next_attempt_at - now())) FROM webhook_deliveries WHERE id = $1`, d.ID).Scan(&secs); err != nil {
+			t.Fatalf("read next_attempt_at: %v", err)
+		}
+		return time.Duration(secs * float64(time.Second))
+	}
+	near := func(got, want time.Duration) bool {
+		return got > want-5*time.Second && got <= want
+	}
+
+	if n, err := worker.DeliverDue(ctx); err != nil || n != 1 {
+		t.Fatalf("first DeliverDue() = %d, %v; want 1, nil", n, err)
+	}
+	if got := mustGet(t, s, d.ID); got.Status != StatusFailed || got.Attempts != 1 {
+		t.Fatalf("after first failure: Status = %q, Attempts = %d; want %q, 1", got.Status, got.Attempts, StatusFailed)
+	}
+	if got := backoff(); !near(got, RetryBackoffBase) {
+		t.Errorf("backoff after 1 failure = %v, want about %v", got, RetryBackoffBase)
+	}
+
+	// Still backing off: nothing is sent.
+	if n, err := worker.DeliverDue(ctx); err != nil || n != 0 {
+		t.Errorf("DeliverDue() during backoff = %d, %v; want 0, nil", n, err)
+	}
+	if spy.calls != 1 {
+		t.Errorf("spy.calls = %d, want 1", spy.calls)
+	}
+
+	makeDue(t, s, d.ID)
+	if n, err := worker.DeliverDue(ctx); err != nil || n != 1 {
+		t.Fatalf("DeliverDue() after backoff = %d, %v; want 1, nil", n, err)
+	}
+	if got := backoff(); !near(got, 2*RetryBackoffBase) {
+		t.Errorf("backoff after 2 failures = %v, want about %v", got, 2*RetryBackoffBase)
+	}
+
+	// The backoff is capped.
+	if _, err := s.db.Exec(ctx, `UPDATE webhook_deliveries SET attempts = 30, next_attempt_at = now() - interval '1 second' WHERE id = $1`, d.ID); err != nil {
+		t.Fatalf("set attempts: %v", err)
+	}
+	if n, err := worker.DeliverDue(ctx); err != nil || n != 1 {
+		t.Fatalf("DeliverDue() at high attempt count = %d, %v; want 1, nil", n, err)
+	}
+	if got := backoff(); !near(got, RetryBackoffMax) {
+		t.Errorf("backoff after many failures = %v, want about %v (capped)", got, RetryBackoffMax)
+	}
+
+	// Once the endpoint recovers, the retry delivers.
+	spy.statusCode = 200
+	makeDue(t, s, d.ID)
+	if n, err := worker.DeliverDue(ctx); err != nil || n != 1 {
+		t.Fatalf("DeliverDue() after recovery = %d, %v; want 1, nil", n, err)
+	}
+	if got := mustGet(t, s, d.ID); got.Status != StatusDelivered {
+		t.Errorf("Status after recovery = %q, want %q", got.Status, StatusDelivered)
+	}
+}
+
+// One invoice's webhooks go out in order: a later one waits while an earlier one is
+// still being retried. Another invoice's webhooks are not held up by it.
+func TestWorker_DeliverDue_KeepsPerInvoiceOrder(t *testing.T) {
+	s, invoiceA := setupStore(t)
+	invoiceB := secondInvoice(t, s)
+	ctx := context.Background()
+
+	create := func(invoiceID uuid.UUID, body string) *Delivery {
+		t.Helper()
+		d, err := s.Create(ctx, invoiceID, "https://merchant.example/webhook", []byte(body))
+		if err != nil {
+			t.Fatalf("Create() error = %v", err)
+		}
+		return d
+	}
+	firstA := create(invoiceA, `{"n":1}`)
+	secondA := create(invoiceA, `{"n":2}`)
+	onlyB := create(invoiceB, `{"n":3}`)
+
+	spy := &recordingSender{fail: map[string]bool{`{"n": 1}`: true}}
+	worker := NewWorker(s, spy)
+
+	if n, err := worker.DeliverDue(ctx); err != nil || n != 2 {
+		t.Fatalf("DeliverDue() = %d, %v; want 2, nil (first of A, and B)", n, err)
+	}
+	if got := mustGet(t, s, firstA.ID); got.Status != StatusFailed {
+		t.Errorf("first A Status = %q, want %q", got.Status, StatusFailed)
+	}
+	if got := mustGet(t, s, secondA.ID); got.Status != StatusPending || got.Attempts != 0 {
+		t.Errorf("second A Status = %q, Attempts = %d; want %q, 0 (held back behind the first)", got.Status, got.Attempts, StatusPending)
+	}
+	if got := mustGet(t, s, onlyB.ID); got.Status != StatusDelivered {
+		t.Errorf("B Status = %q, want %q (another invoice is not held up)", got.Status, StatusDelivered)
+	}
+
+	// The first recovers: both of A's go out, first then second.
+	spy.fail = nil
+	makeDue(t, s, firstA.ID)
+	if n, err := worker.DeliverDue(ctx); err != nil || n != 2 {
+		t.Fatalf("DeliverDue() after recovery = %d, %v; want 2, nil", n, err)
+	}
+	want := []string{`{"n": 1}`, `{"n": 3}`, `{"n": 1}`, `{"n": 2}`}
+	if strings.Join(spy.bodies, "|") != strings.Join(want, "|") {
+		t.Errorf("send order = %v, want %v", spy.bodies, want)
+	}
+}
+
+// An earlier delivery that has run out of attempts no longer holds later ones back.
+func TestWorker_DeliverDue_ExhaustedDeliveryDoesNotBlockLaterOnes(t *testing.T) {
+	s, invoiceID := setupStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	exhausted := seedDelivery(t, s, invoiceID, StatusFailed, DefaultRetryMaxAttempts, now.Add(-time.Hour))
+	expired := seedDelivery(t, s, invoiceID, StatusFailed, 3, now.Add(-DefaultRetryMaxAge-time.Hour))
+	later := seedDelivery(t, s, invoiceID, StatusPending, 0, now)
+
+	spy := &spySender{statusCode: 200}
+	if n, err := NewWorker(s, spy).DeliverDue(ctx); err != nil || n != 1 {
+		t.Fatalf("DeliverDue() = %d, %v; want 1, nil", n, err)
+	}
+	if got := mustGet(t, s, later); got.Status != StatusDelivered {
+		t.Errorf("later delivery Status = %q, want %q", got.Status, StatusDelivered)
+	}
+	for _, id := range []uuid.UUID{exhausted, expired} {
+		if got := mustGet(t, s, id); got.Status != StatusFailed {
+			t.Errorf("delivery %s Status = %q, want %q (untouched)", id, got.Status, StatusFailed)
+		}
+	}
+}
+
+// A claimed delivery is hidden until its lease runs out, so it cannot be sent twice
+// at once; if the sender never reports back, it becomes due again.
+func TestStore_ClaimNext_LeasesTheDelivery(t *testing.T) {
+	s, invoiceID := setupStore(t)
+	ctx := context.Background()
+
+	d, err := s.Create(ctx, invoiceID, "https://merchant.example/webhook", []byte(`{}`))
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	claimed, err := s.ClaimNext(ctx, DefaultRetryMaxAge, DefaultRetryMaxAttempts, time.Minute)
+	if err != nil {
+		t.Fatalf("ClaimNext() error = %v", err)
+	}
+	if claimed.ID != d.ID || claimed.Attempts != 1 {
+		t.Errorf("ClaimNext() = %s with Attempts %d, want %s with Attempts 1", claimed.ID, claimed.Attempts, d.ID)
+	}
+	if _, err := s.ClaimNext(ctx, DefaultRetryMaxAge, DefaultRetryMaxAttempts, time.Minute); !errors.Is(err, ErrNotFound) {
+		t.Errorf("second ClaimNext() error = %v, want ErrNotFound (delivery is leased)", err)
+	}
+
+	makeDue(t, s, d.ID)
+	again, err := s.ClaimNext(ctx, DefaultRetryMaxAge, DefaultRetryMaxAttempts, time.Minute)
+	if err != nil {
+		t.Fatalf("ClaimNext() after lease expiry error = %v", err)
+	}
+	if again.ID != d.ID || again.Attempts != 2 {
+		t.Errorf("ClaimNext() after lease expiry = %s with Attempts %d, want %s with Attempts 2", again.ID, again.Attempts, d.ID)
+	}
+}
+
+func TestStore_CreateEventTx_StampsDeliveryIDAndCreatedAt(t *testing.T) {
+	s, invoiceID := setupStore(t)
+	ctx := context.Background()
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin() error = %v", err)
+	}
+	d, err := s.CreateEventTx(ctx, tx, invoiceID, "https://merchant.example/webhook", Payload{
+		InvoiceID: invoiceID.String(),
+		Event:     "payment.confirmed",
+		Status:    "confirmed",
+	})
+	if err != nil {
+		t.Fatalf("CreateEventTx() error = %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit() error = %v", err)
+	}
+
+	var got Payload
+	if err := json.Unmarshal(mustGet(t, s, d.ID).Payload, &got); err != nil {
+		t.Fatalf("unmarshal stored payload: %v", err)
+	}
+	if got.DeliveryID != d.ID.String() {
+		t.Errorf("payload delivery_id = %q, want the delivery's own ID %q", got.DeliveryID, d.ID)
+	}
+	createdAt, err := time.Parse(time.RFC3339, got.CreatedAt)
+	if err != nil {
+		t.Fatalf("payload created_at = %q is not RFC 3339: %v", got.CreatedAt, err)
+	}
+	if age := time.Since(createdAt); age < 0 || age > time.Minute {
+		t.Errorf("payload created_at = %v, want about now", createdAt)
+	}
+	if got.Event != "payment.confirmed" || got.Status != "confirmed" {
+		t.Errorf("payload event/status = %q/%q, want the values passed in", got.Event, got.Status)
+	}
+}
+
+// Run sends what is already queued at start, sends again when nudged, and stops when
+// its context is cancelled.
+func TestWorker_Run(t *testing.T) {
+	s, invoiceID := setupStore(t)
+	ctx := context.Background()
+
+	create := func() *Delivery {
+		t.Helper()
+		d, err := s.Create(ctx, invoiceID, "https://merchant.example/webhook", []byte(`{}`))
+		if err != nil {
+			t.Fatalf("Create() error = %v", err)
+		}
+		return d
+	}
+	waitDelivered := func(id uuid.UUID) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if mustGet(t, s, id).Status == StatusDelivered {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("delivery %s was not delivered within 5s", id)
+	}
+
+	queuedBeforeStart := create()
+
+	worker := NewWorker(s, &recordingSender{})
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		// A long interval: only the start-up pass and nudges can trigger sends.
+		worker.Run(runCtx, time.Hour)
+		close(done)
+	}()
+
+	waitDelivered(queuedBeforeStart.ID)
+
+	queuedLater := create()
+	worker.Nudge()
+	waitDelivered(queuedLater.ID)
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return within 2s of context cancellation")
+	}
+}
+
+// recordingSender records every body it is asked to send, in order, and fails the
+// ones listed in fail. Safe for use from the worker's goroutine.
+type recordingSender struct {
+	mu     sync.Mutex
+	bodies []string
+	fail   map[string]bool
+}
+
+func (r *recordingSender) Send(ctx context.Context, callbackURL string, payload []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bodies = append(r.bodies, string(payload))
+	if r.fail[string(payload)] {
+		return 503, nil
+	}
+	return 200, nil
 }

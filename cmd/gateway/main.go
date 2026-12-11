@@ -50,15 +50,8 @@ const (
 	eventWatcherMaxBackoff     = 30 * time.Second
 )
 
-// webhookRetryTickerInterval is how often runWebhookRetryLoop below calls
-// webhook.RetryFailedDeliveries (task brief part 2, item 2). 60s is a PLACEHOLDER,
-// UNCONFIRMED value — same "reasonable-sounding guess, not project-owner-approved"
-// caveat as eventWatcherInitialBackoff/eventWatcherMaxBackoff above and
-// webhook.DefaultRetryMaxAge/DefaultRetryMaxAttempts.
-const webhookRetryTickerInterval = 60 * time.Second
-
 // ttlSweepTickerInterval is how often runTTLSweepLoop runs the expiry sweep. 60s is
-// a PLACEHOLDER, UNCONFIRMED value, same caveat as webhookRetryTickerInterval above:
+// a PLACEHOLDER, UNCONFIRMED value, not a project-owner-approved one:
 // an invoice past its deadline is closed within roughly one interval. A payment
 // event arriving inside that window is handled by eventwatcher's applyTransaction,
 // which applies the same deadline itself.
@@ -69,7 +62,7 @@ const ttlSweepTickerInterval = 60 * time.Second
 // all-interfaces listener, so an unbounded request body is a trivial memory-
 // exhaustion vector. 64 KiB is a PLACEHOLDER, UNCONFIRMED value — same
 // "reasonable-sounding guess, not project-owner-approved" caveat as
-// eventWatcherMaxBackoff/webhookRetryTickerInterval above: a createInvoiceRequest
+// eventWatcherMaxBackoff above: a createInvoiceRequest
 // body is two small string/int fields and will never legitimately approach this
 // size, so 64 KiB leaves generous headroom while still bounding the worst case.
 const maxInvoiceBodyBytes = 64 * 1024
@@ -247,21 +240,21 @@ func main() {
 	webhookStore := webhook.NewStore(database.Pool)
 	sender := webhook.NewSender(cfg.WebhookHMACSecret)
 
+	// The webhook worker is the only sender of webhooks: the watcher and the
+	// expiry sweep queue delivery rows and nudge it. It also retries failed
+	// deliveries with backoff (see webhook.Worker).
+	webhookWorker := webhook.NewWorker(webhookStore, sender)
+	go webhookWorker.Run(ctx, webhook.DefaultPollInterval)
+
 	watcher := eventwatcher.NewWatcher(invoiceStore, webhookStore, sender, cfg.WebhookCallbackURL, wallet.StreamTransactionEvents).
-		WithSettleGrace(time.Duration(cfg.PaymentSettleGraceMinutes) * time.Minute)
+		WithSettleGrace(time.Duration(cfg.PaymentSettleGraceMinutes) * time.Minute).
+		WithAsyncDelivery(webhookWorker)
 	go runEventWatcherWithBackoff(ctx, watcher, getCompletedByPaymentID)
 
 	// Expiry sweep: closes invoices past their deadline and fires invoice.expired.
 	// The rules (including the settlement grace period) live in
 	// internal/eventwatcher.Watcher.ExpireDue.
 	go runTTLSweepLoop(ctx, watcher.ExpireDue, ttlSweepTickerInterval)
-
-	// Automatic background retry loop for failed/stuck webhook deliveries (task
-	// brief part 2, item 2). Started alongside the event-watcher supervisor loop
-	// above, stopped cleanly on the same shutdown ctx — see runWebhookRetryLoop's
-	// doc comment for how this composes with (and does not replace) the admin
-	// UI's manual retry button.
-	go runWebhookRetryLoop(ctx, webhookStore, sender, webhookRetryTickerInterval)
 
 	adminServer, err := admin.New(invoiceStore, webhookStore, sender, identify, getBalances, cfg.WebhookCallbackURL)
 	if err != nil {
@@ -431,41 +424,6 @@ func runEventWatcherWithBackoff(ctx context.Context, watcher *eventwatcher.Watch
 		backoff *= 2
 		if backoff > eventWatcherMaxBackoff {
 			backoff = eventWatcherMaxBackoff
-		}
-	}
-}
-
-// runWebhookRetryLoop is the periodic automatic retry loop for failed/stuck webhook
-// deliveries (task brief part 2, item 2): every interval, it calls
-// webhook.RetryFailedDeliveries once (using webhook.DefaultRetryMaxAge as the
-// eligibility window — see that constant's doc comment), logs the outcome, and
-// repeats, until ctx is cancelled. Checking ctx.Done() in the select below (rather
-// than only ever waiting on the ticker) means a context that's already cancelled by
-// the time this runs returns promptly without waiting for a full tick interval first.
-//
-// This does NOT replace the admin UI's manual retry button (internal/admin's
-// handleWebhookRetry) — that stays available for an operator who wants to force an
-// immediate retry outside this periodic cycle. Both paths share the exact same
-// underlying webhook.Attempt call (via webhook.RetryFailedDeliveries here,
-// internal/admin's retryAndDescribe there) — neither duplicates the
-// increment/send/mark sequence.
-func runWebhookRetryLoop(ctx context.Context, webhookStore *webhook.Store, sender webhook.SenderInterface, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			count, err := webhook.RetryFailedDeliveries(ctx, webhookStore, sender, webhook.DefaultRetryMaxAge)
-			if err != nil {
-				log.Printf("gateway: webhook retry loop: %v", err)
-				continue
-			}
-			if count > 0 {
-				log.Printf("gateway: webhook retry loop: retried %d delivery(ies)", count)
-			}
 		}
 	}
 }

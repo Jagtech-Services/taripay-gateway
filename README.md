@@ -67,8 +67,26 @@ and can be paid again).
   to `amount_received_utari` and reported, so the merchant can decide what to do.
 
 Every webhook carries the invoice's `status` after the event, `amount_utari`,
-`amount_received_utari` (confirmed funds only) and, where a transaction caused it,
-`tx_id`.
+`amount_received_utari` (confirmed funds only), where a transaction caused it `tx_id`,
+plus `delivery_id` and `created_at` (when the event happened).
+
+### Delivery
+
+Webhooks are `POST`ed as JSON to the configured callback URL, signed with
+`X-TariPay-Signature: sha256=<hex HMAC-SHA256 of the raw body>`. Verify the signature
+before trusting anything in the body.
+
+- **At least once.** Any non-2xx response or connection failure is retried with
+  exponential backoff (30 seconds, doubling, capped at one hour) for up to 24 hours.
+  After that the delivery stays failed and can be retried from the admin UI. These
+  retry values are provisional.
+- **De-duplicate on `delivery_id`.** It is the same for every retry of one webhook and
+  is covered by the signature. A receiver should ignore a `delivery_id` it has already
+  processed.
+- **In order per invoice.** A later webhook for an invoice is not sent while an earlier
+  one for the same invoice is still being retried.
+- Webhooks are queued in the same database transaction as the invoice change they
+  report, so one is never lost between the two; sending happens in the background.
 
 | `event` | Meaning |
 |---|---|

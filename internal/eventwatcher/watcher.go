@@ -5,7 +5,6 @@ package eventwatcher
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -69,6 +68,12 @@ type Watcher struct {
 	callbackURL  string
 	events       EventSourceFunc
 	settleGrace  time.Duration
+
+	// worker sends the webhooks this watcher queues. By default the watcher runs
+	// it inline after each commit; WithAsyncDelivery hands sending to a worker
+	// running on its own goroutine instead.
+	worker *webhook.Worker
+	async  bool
 }
 
 // NewWatcher builds a Watcher. callbackURL is the merchant's configured webhook
@@ -83,7 +88,19 @@ func NewWatcher(invoiceStore *invoice.Store, webhookStore *webhook.Store, sender
 		sender:       sender,
 		callbackURL:  callbackURL,
 		events:       events,
+		worker:       webhook.NewWorker(webhookStore, sender),
 	}
+}
+
+// WithAsyncDelivery makes the watcher only nudge worker after queueing webhooks,
+// instead of sending them itself. The caller must be running worker.Run. This is
+// how the gateway runs, so a slow or unreachable store endpoint never holds up
+// processing of wallet events; without it (tests, simple tools) webhooks are sent
+// inline, through the same queue.
+func (w *Watcher) WithAsyncDelivery(worker *webhook.Worker) *Watcher {
+	w.worker = worker
+	w.async = true
+	return w
 }
 
 // Webhook "event" values. Each names what just happened; the payload's "status" is
@@ -255,11 +272,19 @@ func (w *Watcher) handleTransaction(ctx context.Context, paymentID, txID, status
 	w.attemptAll(ctx, deliveries)
 }
 
+// attemptAll gets queued deliveries sent: by nudging the delivery worker (async
+// mode) or by draining the queue here. Either way the queue decides what goes out
+// and in what order; deliveries only says whether there is anything new.
 func (w *Watcher) attemptAll(ctx context.Context, deliveries []*webhook.Delivery) {
-	for _, delivery := range deliveries {
-		if err := webhook.Attempt(ctx, w.webhookStore, w.sender, delivery); err != nil {
-			log.Printf("eventwatcher: webhook delivery attempt bookkeeping for invoice %s: %v", delivery.InvoiceID, err)
-		}
+	if len(deliveries) == 0 {
+		return
+	}
+	if w.async {
+		w.worker.Nudge()
+		return
+	}
+	if _, err := w.worker.DeliverDue(ctx); err != nil {
+		log.Printf("eventwatcher: deliver queued webhooks: %v", err)
 	}
 }
 
@@ -312,13 +337,9 @@ func (w *Watcher) queueWebhook(ctx context.Context, tx pgx.Tx, inv *invoice.Invo
 		Event:               event,
 	}
 	if confirmedAt != nil {
-		payload.ConfirmedAt = confirmedAt.Format(time.RFC3339)
+		payload.ConfirmedAt = confirmedAt.UTC().Format(time.RFC3339)
 	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("marshal webhook payload: %w", err)
-	}
-	delivery, err := w.webhookStore.CreateTx(ctx, tx, inv.ID, w.callbackURL, body)
+	delivery, err := w.webhookStore.CreateEventTx(ctx, tx, inv.ID, w.callbackURL, payload)
 	if err != nil {
 		return nil, fmt.Errorf("create delivery row: %w", err)
 	}
