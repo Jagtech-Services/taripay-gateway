@@ -64,10 +64,10 @@ About half of the tests, at the time of writing, talk to a real PostgreSQL datab
 find it through the environment variable `TARIPAY_TEST_POSTGRES_DSN`, which holds a
 PostgreSQL connection string.
 
-> **The tests wipe the database they are given.** Each database-backed test starts by
-> dropping the gateway's tables and creating them again. Give the tests a database of
-> their own. Never point `TARIPAY_TEST_POSTGRES_DSN` at a database that holds real
-> invoices.
+> **The tests wipe the database they are given.** Most of the database-backed tests
+> start by dropping the gateway's tables and creating them again, so a test run deletes
+> everything the gateway had stored in that database. Give the tests a database of their
+> own. Never point `TARIPAY_TEST_POSTGRES_DSN` at a database that holds real invoices.
 
 ### Start a throwaway database
 
@@ -133,25 +133,33 @@ skipped tests are not shown at all.
 New behaviour needs tests, and a bug fix needs a test that fails without the fix. "There
 were no tests for this before" is not a reason to leave them out. Follow the pattern the
 existing tests use: a real database, and fakes for the wallets and for the store's webhook
-endpoint. A new database-backed test should use its package's existing setup helper, so
-that it skips when the variable is unset and starts from a clean schema like the others.
+endpoint. A new test that reads or writes the gateway's tables should use its package's
+existing setup helper, so that it skips when the variable is unset and starts from a
+clean schema. A few tests need only a connection, for example to check what `GET /health`
+reports about the database, and open one themselves without touching the tables.
 
 ## Running the gateway on your machine
 
 ```sh
 export TARIPAY_POSTGRES_DSN=postgres://USER:PASSWORD@HOST:5432/DATABASE
+export TARIPAY_NETWORK=esmeralda   # the Tari test network your wallet is on
 go run ./cmd/gateway
 ```
 
-- The database connection string is the only setting that must be set. Without it the
-  gateway exits with an error.
+- The database connection string is the one setting the gateway never starts without.
+  Without it the gateway exits with an error.
+- The network must be set as well when the wallet is on a Tari test network, as it
+  should be on your machine (see the end of this section). `TARIPAY_NETWORK` defaults to
+  `mainnet`. The gateway checks the wallet's network once, at startup: if the wallet
+  answers then and is on another network than the configured one, the gateway refuses
+  to start. A wallet that cannot be reached at that moment only gets a warning. The
+  gateway also checks the address of every new layer-1 invoice, so a wallet on the
+  wrong network that was down at startup is caught then: no invoice is created, and
+  `POST /invoice` answers `502`. The gateway keeps running.
 - Use a different database from the one the tests use, because the tests wipe theirs.
 - On startup the gateway applies any database migrations that have not been applied yet.
 - It listens on `127.0.0.1:8090`, so only your own machine can reach it, and expects a
   `minotari_console_wallet` gRPC service at `127.0.0.1:18143` unless told otherwise.
-- It expects the wallet to be on mainnet unless `TARIPAY_NETWORK` names another network.
-  For a wallet on a test network, set it, for example `TARIPAY_NETWORK=esmeralda`.
-  Otherwise the gateway refuses to start once it reaches the wallet.
 - Without a reachable wallet the gateway still starts, with a warning. `GET /health` then
   answers `503`, and creating a layer-1 invoice fails with `502`.
 - A wallet that refuses the gateway's credentials, or does not allow one of the gRPC
@@ -191,10 +199,11 @@ Notes:
   `go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12`.
 - If you add, remove or upgrade a dependency, run `go mod tidy` and commit `go.mod` and
   `go.sum` together.
-- A second workflow, `.github/workflows/docker-build.yml`, repeats the same checks and
-  then builds the container image on every pull request. If you change the Dockerfile, or
-  add files the build needs, you can try the build yourself with
-  `docker build -f docker/gateway/Dockerfile .`
+- A second workflow, `.github/workflows/docker-build.yml`, runs the five checks in the
+  table again (not actionlint), checks that the Go version in the Dockerfile's
+  `FROM golang` line matches `go.mod`, and then builds the container image, on every
+  pull request. If you change the Dockerfile, or add files the build needs, you can try
+  the build yourself with `docker build -f docker/gateway/Dockerfile .`
 - Update `README.md` when you change the API, a setting, a default or a webhook. Update
   `docs/DEPLOYMENT.md` and the examples in `docker/` too when the change affects how the
   gateway is set up, run or upgraded. Operators read both.
@@ -369,11 +378,13 @@ to the libraries are made in their own repositories.
 Use the one `walletGRPC.Client` the gateway builds with `walletGRPC.New` and the dial
 options from `internal/walletconn` (see `newWalletClient` in
 `cmd/gateway/wallet_access.go`), which carry the wallet's credentials and TLS settings.
-Give every one-shot call a deadline, as the existing calls do with `walletRPCTimeout` in
-`cmd/gateway/main.go`. Never use the library's deprecated package-level functions, such
-as `InitWalletGRPC`: they connect without TLS or credentials and cannot be given a
-deadline. golangci-lint reports a call to them (staticcheck's SA1019); `go build` and
-`go vet` do not.
+Give every one-shot call a deadline: `walletRPCTimeout` in `cmd/gateway/main.go`, except
+for a call made to answer `GET /health`, which uses the shorter `healthCheckTimeout`
+(also in `main.go`) so that the answer reaches the container's health check within its
+5-second limit. Never use the library's deprecated package-level functions, such as
+`InitWalletGRPC`: they connect without TLS or credentials and cannot be given a deadline.
+golangci-lint reports a call to them (staticcheck's SA1019); `go build` and `go vet` do
+not.
 
 Operators allow the gateway only the wallet methods listed in
 `walletconn.RequiredMethods`, none of which can spend. A call to another method needs
