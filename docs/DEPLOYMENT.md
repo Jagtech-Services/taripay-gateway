@@ -1025,6 +1025,11 @@ refuse everything else. An nginx example (adapt it and test it; it is not part o
 was tested):
 
 ```nginx
+# Requests per second per caller address, for the gateway's two locations. This
+# line belongs in nginx's http context: a file in /etc/nginx/conf.d/ is read there.
+# The rate is an example, not a tested figure (see below).
+limit_req_zone $binary_remote_addr zone=taripay:10m rate=5r/s;
+
 server {
     listen 443 ssl;
     server_name pay.example.com;
@@ -1032,8 +1037,12 @@ server {
     ssl_certificate     /etc/letsencrypt/live/pay.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/pay.example.com/privkey.pem;
 
+    # Over the limit: 429 Too Many Requests, not nginx's default 503.
+    limit_req_status 429;
+
     # POST /invoice
     location = /invoice {
+        limit_req zone=taripay burst=20 nodelay;
         proxy_pass http://127.0.0.1:8090;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $remote_addr;
@@ -1041,6 +1050,7 @@ server {
 
     # GET /invoice/{id} and POST /invoice/{id}/cancel
     location /invoice/ {
+        limit_req zone=taripay burst=20 nodelay;
         proxy_pass http://127.0.0.1:8090;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $remote_addr;
@@ -1065,7 +1075,15 @@ send the API token in clear before it is redirected.
 
 More to consider at the proxy:
 
-- **Rate limiting.** The gateway has none. Add a limit at the proxy.
+- **Rate limiting.** The gateway has none; the example limits each caller address
+  to 5 requests a second, with bursts of up to 20 more. Without a limit, anyone who
+  can reach the proxy can try API tokens as fast as the gateway answers (a short
+  token can then be guessed: use one of at least 32 random characters), and
+  create invoices, each of which asks the wallet for an address. The figures are
+  examples: every request from the store's server comes from one address, so size
+  the limit above the store's own peak (orders placed, plus status checks if its
+  checkout page polls through its server), and watch the proxy's log for `429`
+  answers after a change.
 - **The store's address.** If the store's server has a fixed IP address, also restrict
   the two `POST` endpoints to it.
 - **Access logs.** The gateway does not log requests, only refused ones. Use the
