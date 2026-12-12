@@ -941,8 +941,9 @@ type walletCheckedFunc func() error
 // PLACEHOLDER, UNCONFIRMED value, same caveat as this file's other tunables: short
 // enough that the JSON answer reaches a probe with a 5-second timeout (the image's
 // HEALTHCHECK, cmd/healthcheck), generous for a same-host or same-network wallet
-// and Postgres.
-const healthCheckTimeout = 3 * time.Second
+// and Postgres. A variable only so tests can shorten it; nothing changes it at run
+// time.
+var healthCheckTimeout = 3 * time.Second
 
 // getWalletConnectivityFunc matches walletGRPC.GetWalletConnectivity's exact
 // signature (task brief part 4: "CONFIRMED available in the exact pinned
