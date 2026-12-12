@@ -245,7 +245,7 @@ description, say:
 - every new or changed setting and default, and where each default value comes from;
 - whether it contains a database migration;
 - whether it is a breaking change, and what an operator has to do;
-- whether an AI tool wrote a substantial part of it (see
+- whether an AI tool wrote any of its commits, which parts, and which model (see
   [AI-assisted contributions](#ai-assisted-contributions)).
 
 ## Adding a database migration
@@ -284,8 +284,19 @@ simply by starting a newer gateway.
    migration does and why, and what happens to rows that already exist.
 3. Write the exact reverse in the `.down.sql` file. The gateway never runs it, but the
    test suite does: `internal/db/migrations_test.go` applies every migration, reverts
-   every migration, and applies them all again. A missing or incomplete `.down.sql`
-   fails that test.
+   every migration, and applies them all again. That test fails if your `.down.sql` is
+   missing or if its SQL fails, but it does not prove that the reverse is complete. For
+   the usual kind of migration, one that adds a column, an index or a constraint to an
+   existing table, a `.down.sql` that leaves part of the change behind still passes,
+   because reverting the earlier migrations drops the whole table afterwards.
+
+   So check the reverse by hand. One way: take a scratch database that has every
+   migration before yours applied (running a gateway built without your migration
+   against it once does that), and save the output of `pg_dump --schema-only` for it.
+   Apply your `.up.sql` and then your `.down.sql` with `psql`, save the output of
+   `pg_dump --schema-only` again, and compare the two. They should be identical, apart
+   from the `\restrict` and `\unrestrict` lines, which recent versions of `pg_dump` fill
+   with a random key.
 4. Do not register the files anywhere. They are picked up by name.
 5. If the migration creates a new table, add that table to the reset statement in the
    test helpers. Each helper starts with
@@ -396,24 +407,26 @@ Please do not send pull requests for these. Open an issue if you want to discuss
 
 You may use AI coding tools to contribute. Much of the code already in this repository
 was written by AI coding agents working under the project owner's direction and review.
-Newer commits record this in a `Co-Authored-By` trailer; older commits do not carry one.
+The recent commits record this with a `Co-Authored-By` trailer; older commits do not
+carry one.
 
-If an AI tool wrote a substantial part of your change, meaning more than autocomplete,
-formatting or a mechanical rename:
+These rules apply to every commit that an AI tool wrote, in whole or in part. Help that
+amounts to autocomplete, formatting or a mechanical rename does not count.
 
-1. **Say so in the pull request description**, and say roughly which parts.
-2. **Name the tool**, and the model if you know it.
-3. **A human reviews the change and takes responsibility for it before it is merged.**
-   Whoever opens the pull request must have read and understood every line and must have
-   run the checks in this file, and answers for the change as if they had typed it.
-   "The AI wrote it" is not an answer to a review comment.
-4. **Commits written by an AI tool carry a `Co-Authored-By` trailer** that names the tool
-   or model, as the last line of the commit message. Commits already in this repository
-   use, for example:
+1. **The commit carries a `Co-Authored-By` trailer that names the model**, at the end of
+   the commit message, as this repository's recent commits do. For example:
 
    ```
    Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
    ```
+
+2. **The pull request description says so.** If any commit in the pull request carries
+   such a trailer, the description names the model and says roughly which parts of the
+   change it wrote.
+3. **A human reviews the change and takes responsibility for it before it is merged.**
+   Whoever opens the pull request must have read and understood every line and must have
+   run the checks in this file, and answers for the change as if they had typed it.
+   "The AI wrote it" is not an answer to a review comment.
 
 The same checks, tests and project rules apply whoever, or whatever, wrote the code. If
 you direct an AI agent to work in this repository, have it read `AGENTS.md` first.

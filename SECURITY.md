@@ -23,6 +23,8 @@ Please do not describe a security problem in a public issue or pull request.
 Report it privately through GitHub:
 
 1. Open the repository's **Security** tab. GitHub may label it **Security and quality**.
+   If you do not see the tab, look for it in the menu with three dots at the end of the
+   row of tabs.
 2. Click **Report a vulnerability**.
 3. Fill in the form and click **Submit report**.
 
@@ -37,15 +39,21 @@ any public announcement are handled there. You need a GitHub account.
 
 The form is a GitHub feature called *private vulnerability reporting*. It exists only
 after an owner or administrator of the repository has enabled it in the repository's
-settings. If you cannot see the button, it has not been enabled.
+settings. If you cannot see the button, or the direct link above does not open a report
+form, it has most likely not been enabled.
 
-In that case, open an ordinary
+In either case, open an ordinary
 [issue](https://github.com/Jagtech-Services/taripay-gateway/issues) that says only that
 you have a security problem to report and asks for a private way to send it. Do not put
 any detail of the problem in that issue.
 
 Maintainers: the switch is in the repository's **Settings**, on the **Advanced Security**
-page, next to **Private vulnerability reporting**.
+page, next to **Private vulnerability reporting**. Turning it on is not enough by
+itself. GitHub tells administrators about a new report only if they watch the
+repository, either with **All Activity** or with **Custom** and **Security alerts**
+selected, and have notifications turned on for it. Make sure that at least one
+administrator watches the repository in one of those ways, or reports will arrive
+without anyone being told.
 
 ### What happens next
 
@@ -62,8 +70,11 @@ A report is easiest to act on when it says:
   administrator.
 - **Which part is affected**: the endpoint, the setting, or the file and function.
 - **Which version you tested.** Give the output of `gateway -version` or the `version`
-  field of `GET /health`. A build without a version stamp reports `dev`; in that case
-  give the commit you built from.
+  field of `GET /health`. A build without a version stamp reports `dev`. If you built
+  the gateway yourself, also give the commit you built from. If you run a container
+  image that you pulled rather than built, also give the image's tag and digest, because
+  the image may report `dev` and you have no commit to name.
+  `docker image inspect --format '{{index .RepoDigests 0}}' IMAGE` prints the digest.
 - **Which network is involved**: Tari layer 1, Ootle (layer 2) or both, and whether it
   was a test network.
 - **How to reproduce it**, step by step: the requests you sent, the responses you got,
@@ -146,12 +157,22 @@ short:
   network that only the gateway can reach, and never expose them to the internet.
 - **Keep the admin UI private, and use TLS.** The admin UI shows the wallet's address and
   balances and every invoice, and it can send webhooks again. It is served on the same
-  port as the invoice API, and by default the gateway listens on every network interface
-  (`:8090`, changed with `TARIPAY_HTTP_LISTEN_ADDR`). A browser sends the admin token
-  with every request. Put a reverse proxy that provides TLS in front of the gateway and
-  block the `/admin` paths there for everyone who should not reach them, or keep all
-  traffic on a network you trust. Leaving `TARIPAY_ADMIN_AUTH_TOKEN` unset switches the
-  admin UI off altogether.
+  port as the invoice API. A browser sends the admin token with every admin request,
+  and the store sends the API token with every request that creates or cancels an
+  invoice. Put a reverse proxy that provides TLS in front of the gateway and block the
+  `/admin` paths there for everyone who should not reach them, or keep all traffic on a
+  network you trust. Leaving `TARIPAY_ADMIN_AUTH_TOKEN` unset switches the admin UI off
+  altogether.
+- **Keep the gateway's own port closed to everyone else.** A proxy protects nothing if
+  the gateway can be reached without going through it. By default the gateway listens
+  on every network interface (`:8090`) and serves plain HTTP. Make sure that only the
+  proxy, or only machines on a network you trust, can reach that port: set
+  `TARIPAY_HTTP_LISTEN_ADDR` to a loopback or private address, such as `127.0.0.1:8090`,
+  or block the port with a firewall. If the gateway runs in a container, leave the
+  address inside the container as it is. Instead, publish the port on the host's
+  loopback address only, for example `-p 127.0.0.1:8090:8090`, or do not publish it at
+  all if the proxy runs in a container on the same Docker network. Ports that Docker
+  publishes on every interface can bypass host firewalls such as `ufw`.
 - **Protect the tokens and secrets.** Give each one its own long random value. Keep them
   in environment variables or in a config file that only the gateway's user can read,
   and never commit them. Avoid the `-admin-auth-token` command-line flag on a shared
