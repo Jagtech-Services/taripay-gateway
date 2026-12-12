@@ -287,9 +287,10 @@ func TestOotlePoll_IgnoresWhatIsNotAnInvoicePayment(t *testing.T) {
 		out("utxo-urn", 1000, "urn:uuid:"+inv.PaymentID, ootle.OutputStatusUnspent, true),
 	}}
 	p := w.NewOotlePoller(wallet.list)
-	// Only the well-formed but unknown payment ID reaches the ledger lookup (and
-	// finds nothing). Every pass completes: nothing is retried.
-	mustPoll(t, p, 1)
+	// Only the well-formed but unknown payment ID reaches the database, in the
+	// poll's batched lookup, and finds nothing: nothing is fed through the
+	// ledger. Every pass completes: nothing is retried.
+	mustPoll(t, p, 0)
 	mustPoll(t, p, 0)
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending || got.AmountReceivedUTari != 0 {
 		t.Errorf("Status = %q, received = %d; want pending, 0", got.Status, got.AmountReceivedUTari)
@@ -523,11 +524,12 @@ func TestOotlePoll_OutputTheMerchantCannotSpendDoesNotPay(t *testing.T) {
 	wantWebhooks(EventPaymentConfirmed, EventPaymentConfirmed)
 }
 
-// The poller asks the list function to keep only the outputs a pass has something to
-// do with: ones that carry an invoice payment ID and a value and are new or changed
+// The poller takes from the list only the outputs a pass has something to do
+// with: ones that carry an invoice payment ID and a value and are new or changed
 // since it last fed them through the ledger. Anyone can add outputs to the wallet's
-// list, so a poll must not hold all of them (ootle.Client.ListOutputs drops the
-// rest as it reads them).
+// list, so a poll must not hold all of them; and the list function is asked to hold
+// none (keep returns false), as the poller collects what it needs itself
+// (outputSieve).
 func TestOotlePoll_ListKeepsOnlyWhatThePollNeeds(t *testing.T) {
 	store, w, _ := ootleStores(t)
 	inv := ootleInvoice(t, store, "order-ootle-keep", 1000)
@@ -537,37 +539,30 @@ func TestOotlePoll_ListKeepsOnlyWhatThePollNeeds(t *testing.T) {
 		out("utxo-zero", 0, inv.PaymentID, ootle.OutputStatusUnspent, true),
 		out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, false),
 	}
-	var kept []string
 	list := func(_ context.Context, keep func(ootle.Output) bool) ([]ootle.Output, error) {
 		if keep == nil {
 			t.Fatal("the poller passed no keep function")
 		}
-		kept = nil
-		var out []ootle.Output
 		for _, o := range listed {
 			if keep(o) {
-				kept = append(kept, o.ID)
-				out = append(out, o)
+				t.Errorf("the list function was asked to hold %s", o.ID)
 			}
 		}
-		return out, nil
+		return nil, nil
 	}
 	p := w.NewOotlePoller(list)
 
 	mustPoll(t, p, 1)
-	if strings.Join(kept, ",") != "utxo-1" {
-		t.Errorf("first poll kept %v, want only the invoice's output", kept)
+	if len(p.applied) != 1 || p.applied["utxo-1"] == "" {
+		t.Errorf("first poll took %v, want only the invoice's output", p.applied)
 	}
-	mustPoll(t, p, 0)
-	if len(kept) != 0 {
-		t.Errorf("second poll kept %v, want nothing: the output has not changed", kept)
-	}
+	mustPoll(t, p, 0) // the output has not changed
 	listed[3] = out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)
 	mustPoll(t, p, 1)
-	if strings.Join(kept, ",") != "utxo-1" {
-		t.Errorf("after the output changed, the poll kept %v, want it", kept)
-	}
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {
 		t.Errorf("Status = %q, want confirmed", got.Status)
+	}
+	if len(p.applied) != 1 {
+		t.Errorf("the poller took %v, want only the invoice's output", p.applied)
 	}
 }

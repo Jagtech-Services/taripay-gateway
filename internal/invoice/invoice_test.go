@@ -277,6 +277,37 @@ func TestGetByPaymentID_RoundTrip(t *testing.T) {
 	}
 }
 
+// KnownPaymentIDs answers, in one query, which of a batch of payment IDs belong to
+// an invoice: on either chain and in any status.
+func TestKnownPaymentIDs(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+
+	open, err := s.Create(ctx, "order-known-1", 42, time.Hour)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	closed, err := s.Create(ctx, "order-known-2", 42, time.Hour)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if err := s.UpdateStatus(ctx, closed.ID, StatusExpired, nil); err != nil {
+		t.Fatalf("UpdateStatus() error = %v", err)
+	}
+	unknown := uuid.NewString()
+
+	known, err := s.KnownPaymentIDs(ctx, []string{open.PaymentID, unknown, closed.PaymentID, open.PaymentID})
+	if err != nil {
+		t.Fatalf("KnownPaymentIDs() error = %v", err)
+	}
+	if !known[open.PaymentID] || !known[closed.PaymentID] || known[unknown] || len(known) != 2 {
+		t.Errorf("KnownPaymentIDs() = %v, want the two invoices' payment IDs only", known)
+	}
+	if known, err := s.KnownPaymentIDs(ctx, nil); err != nil || len(known) != 0 {
+		t.Errorf("KnownPaymentIDs(nil) = %v, %v; want empty, nil", known, err)
+	}
+}
+
 func TestUpdateStatus(t *testing.T) {
 	s := setupStore(t, nil)
 	ctx := context.Background()
