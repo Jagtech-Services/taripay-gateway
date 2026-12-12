@@ -620,8 +620,10 @@ and can be paid again).
   first reason. Payments whose payment ID has the form the gateway issues for
   invoices but matches no invoice in its database (after a database restore, for
   example) are logged once per payment ID per run of the gateway, each named, up to
-  20 on a line (see [What to watch](docs/DEPLOYMENT.md#what-to-watch) in the
-  deployment guide).
+  20 on a line: on Ootle by the poll that meets them, on layer 1 only by a live
+  wallet event received while the gateway and its database are up, since the
+  periodic wallet checks only look up invoices the database has (see
+  [What to watch](docs/DEPLOYMENT.md#what-to-watch) in the deployment guide).
 - **On time** means the payment was *made* at or before the invoice's `expires_at`,
   as the gateway dates it, however late the gateway learns of it: on layer 1 by the
   block that holds it (so it must be mined by then), on Ootle from the last poll that

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
+	"github.com/google/uuid"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
 )
@@ -466,5 +467,31 @@ func TestDepthStatus_RecordedText(t *testing.T) {
 	w := (&Watcher{}).WithConfirmationDepth(10, func(context.Context) (uint64, error) { return 0, nil }, nil)
 	if _, text := w.depthStatus("One-Sided Confirmed", 100, 103); !strings.Contains(text, "4 of 10 confirmations") {
 		t.Errorf("recorded text = %q, want it to mention 4 of 10 confirmations", text)
+	}
+}
+
+// A live event the gateway cannot record because the database is down is logged
+// once, and the line does not promise a retry no check makes: the periodic wallet
+// checks take their payment IDs from the database, so they find the transaction
+// again only if its invoice is open or recently closed.
+func TestGatedEvent_UnrecordedEventDoesNotPromiseARetry(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	paymentID := uuid.NewString()
+	chain := &fakeChain{tip: 500, txns: map[string][]*tari_generated.TransactionInfo{
+		paymentID: {minedTxn(oneSidedUnconfirmed, 3, 1000, 495)},
+	}}
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil).
+		WithConfirmationDepth(10, chain.tipHeight, chain.lookup)
+	invoiceStore.Pool().Close() // the database is down
+	logged := captureLog(t)
+
+	w.handleEvent(ctx, inboundEventWithAmount(paymentID, "Mined Unconfirmed", "3", 1000))
+	const want = "(not recorded: a later wallet check finds it if its payment ID is an open or recently closed invoice's; a payment ID that matches no invoice is not looked at again)"
+	if n := strings.Count(logged.String(), "eventwatcher: apply transaction (payment_id="); n != 1 || !strings.Contains(logged.String(), want) {
+		t.Errorf("logged %d apply-transaction line(s), want 1 ending %q:\n%s", n, want, logged)
+	}
+	if strings.Contains(logged.String(), "will retry") {
+		t.Errorf("the line promises a retry:\n%s", logged)
 	}
 }
