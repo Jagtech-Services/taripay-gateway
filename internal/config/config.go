@@ -96,6 +96,11 @@ const (
 	envAdminAuthToken     = "TARIPAY_ADMIN_AUTH_TOKEN"
 	envAPIAuthToken       = "TARIPAY_API_AUTH_TOKEN"
 
+	envWalletGRPCUsername      = "TARIPAY_WALLET_GRPC_USERNAME"
+	envWalletGRPCPassword      = "TARIPAY_WALLET_GRPC_PASSWORD"
+	envWalletGRPCTLSCAFile     = "TARIPAY_WALLET_GRPC_TLS_CA_FILE"
+	envWalletGRPCTLSServerName = "TARIPAY_WALLET_GRPC_TLS_SERVER_NAME"
+
 	envOotleWalletdURL      = "TARIPAY_OOTLE_WALLETD_URL"
 	envOotleWalletdAPIKey   = "TARIPAY_OOTLE_WALLETD_API_KEY"
 	envOotleAccount         = "TARIPAY_OOTLE_ACCOUNT"
@@ -127,6 +132,36 @@ type Config struct {
 	// invoice is checked against it.
 	Network           string
 	WalletGRPCAddress string
+
+	// How the gateway connects to the layer-1 wallet's gRPC server. By default it
+	// sends no credentials and does not use TLS, which matches the wallet's own
+	// defaults: WalletConfig::default() sets grpc_authentication to
+	// GrpcAuthentication::None and grpc_tls_enabled to false (tari-project/tari
+	// base_layer/wallet/src/config.rs, checked at v6.3.0 and on the development
+	// branch). That is safe only while the wallet's port is reachable from the
+	// gateway's own host alone; Warnings says when it is not. See the README,
+	// "Securing the wallet connection".
+	//
+	// WalletGRPCUsername and WalletGRPCPassword are the username and password of
+	// the wallet's grpc_authentication setting. When they are set the gateway sends
+	// them on every call, as HTTP Basic credentials in the authorization metadata.
+	// Both or neither must be set (see checkWalletGRPCCredentials). The password is
+	// a secret: env var or config file only, never a CLI flag.
+	WalletGRPCUsername string
+	WalletGRPCPassword string
+	// WalletGRPCTLSCAFile is a PEM file of CA certificates. When it is set the
+	// gateway connects with TLS and accepts only a wallet certificate issued by one
+	// of them (the system's CA store is not used); when it is empty the connection
+	// is plaintext. For a wallet set up with its create-tls-certs command this is
+	// the wallet_ca.pem that command writes.
+	WalletGRPCTLSCAFile string
+	// WalletGRPCTLSServerName is the name the wallet's certificate must carry. With
+	// TLS on it defaults to the host in WalletGRPCAddress, the name gRPC itself
+	// would check; it is empty with TLS off. A wallet certificate from
+	// create-tls-certs names only localhost, 127.0.0.1 and 0.0.0.0, so a wallet
+	// reached by any other name needs this set to localhost.
+	WalletGRPCTLSServerName string
+
 	PostgresDSN       string
 	HTTPListenAddr    string
 	ConfirmationDepth int
@@ -175,9 +210,12 @@ type Config struct {
 // that were actually given on the command line.
 //
 // Not every field has a real CLI flag. cmd/gateway registers -config, -network,
-// -wallet-grpc-addr, -http-addr, -confirmation-depth, -invoice-ttl-minutes,
-// -webhook-callback-url, -admin-auth-token and -ootle-walletd-url.
-// PaymentSettleGraceMinutes has no flag. PostgresDSN and WebhookHMACSecret
+// -wallet-grpc-addr, -wallet-grpc-username, -wallet-grpc-tls-ca-file,
+// -wallet-grpc-tls-server-name, -http-addr, -confirmation-depth,
+// -invoice-ttl-minutes, -webhook-callback-url, -admin-auth-token and
+// -ootle-walletd-url. The wallet gRPC password, like the API token and the Ootle
+// API key, has no field here at all, so it cannot be given as a flag even by
+// mistake. PaymentSettleGraceMinutes has no flag. PostgresDSN and WebhookHMACSecret
 // deliberately have none either: a CLI flag's value is visible in
 // /proc/<pid>/cmdline, `ps`, and shell history, which is a real exposure for two
 // genuinely secret values, when the env var and config-file paths already cover the
@@ -189,6 +227,9 @@ type Flags struct {
 	ConfigFile                string
 	Network                   string
 	WalletGRPCAddress         string
+	WalletGRPCUsername        string
+	WalletGRPCTLSCAFile       string
+	WalletGRPCTLSServerName   string
 	PostgresDSN               string
 	HTTPListenAddr            string
 	ConfirmationDepth         *int
@@ -207,6 +248,10 @@ type Flags struct {
 type fileConfig struct {
 	Network                   string `toml:"network"`
 	WalletGRPCAddress         string `toml:"wallet_grpc_address"`
+	WalletGRPCUsername        string `toml:"wallet_grpc_username"`
+	WalletGRPCPassword        string `toml:"wallet_grpc_password"`
+	WalletGRPCTLSCAFile       string `toml:"wallet_grpc_tls_ca_file"`
+	WalletGRPCTLSServerName   string `toml:"wallet_grpc_tls_server_name"`
 	PostgresDSN               string `toml:"postgres_dsn"`
 	HTTPListenAddr            string `toml:"http_listen_addr"`
 	ConfirmationDepth         *int   `toml:"confirmation_depth"`
@@ -251,6 +296,10 @@ func Load(flags Flags) (*Config, error) {
 	}
 
 	walletAddr := firstNonEmpty(flags.WalletGRPCAddress, os.Getenv(envWalletGRPCAddress), file.WalletGRPCAddress, DefaultWalletGRPCAddress)
+	wallet, err := resolveWalletGRPC(flags, file, walletAddr)
+	if err != nil {
+		return nil, err
+	}
 	httpAddr := firstNonEmpty(flags.HTTPListenAddr, os.Getenv(envHTTPListenAddr), file.HTTPListenAddr, DefaultHTTPListenAddr)
 
 	postgresDSN := firstNonEmpty(flags.PostgresDSN, os.Getenv(envPostgresDSN), file.PostgresDSN)
@@ -320,6 +369,10 @@ func Load(flags Flags) (*Config, error) {
 		ConfigFile:                configPath,
 		Network:                   network,
 		WalletGRPCAddress:         walletAddr,
+		WalletGRPCUsername:        wallet.username,
+		WalletGRPCPassword:        wallet.password,
+		WalletGRPCTLSCAFile:       wallet.caFile,
+		WalletGRPCTLSServerName:   wallet.serverName,
 		PostgresDSN:               postgresDSN,
 		HTTPListenAddr:            httpAddr,
 		ConfirmationDepth:         confirmationDepth,

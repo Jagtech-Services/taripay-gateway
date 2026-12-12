@@ -50,12 +50,13 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/healthcheck ./cmd/healthcheck
 
 # Runtime stage: distroless static, nonroot. cmd/gateway makes outbound HTTPS
-# webhook-delivery calls (internal/webhook.Sender) and outbound wallet gRPC calls
-# (github.com/Snipa22/go-tari-lib's walletGRPC package) — both need the system CA
+# webhook-delivery calls (internal/webhook.Sender), which need the system CA
 # bundle to verify TLS certificates, which is why distroless's "static" variant
 # (not "static" stripped of ca-certificates, and not "scratch") is used: it ships
 # /etc/ssl/certs's CA bundle out of the box, same justification as go-crypto-pool's
-# backend Dockerfile.
+# backend Dockerfile. Wallet gRPC over TLS does not use that bundle: it trusts only
+# the CA file named by TARIPAY_WALLET_GRPC_TLS_CA_FILE (internal/walletconn), which
+# must be mounted into the container.
 FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=builder /out/gateway /usr/local/bin/gateway

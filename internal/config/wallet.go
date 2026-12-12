@@ -1,0 +1,141 @@
+package config
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"strings"
+	"unicode/utf8"
+)
+
+// maxWalletGRPCUsernameBytes is the longest gRPC username the wallet accepts:
+// MAX_USERNAME_LEN in tari-project/tari
+// applications/minotari_app_grpc/src/authentication/basic_auth.rs (256 bytes, at
+// v6.3.0 and on the development branch). A wallet configured with a longer one
+// refuses to start its gRPC server, so a longer gateway username can never match.
+const maxWalletGRPCUsernameBytes = 256
+
+// walletGRPCSettings are the resolved wallet gRPC connection settings.
+type walletGRPCSettings struct {
+	username, password, caFile, serverName string
+}
+
+// resolveWalletGRPC resolves the wallet gRPC credentials and TLS settings (the
+// password from env var or config file only) and checks them. Every error names
+// the settings involved and never repeats the password or the username.
+func resolveWalletGRPC(flags Flags, file fileConfig, walletAddr string) (walletGRPCSettings, error) {
+	s := walletGRPCSettings{
+		username:   firstNonEmpty(flags.WalletGRPCUsername, os.Getenv(envWalletGRPCUsername), file.WalletGRPCUsername),
+		password:   firstNonEmpty(os.Getenv(envWalletGRPCPassword), file.WalletGRPCPassword),
+		caFile:     firstNonEmpty(flags.WalletGRPCTLSCAFile, os.Getenv(envWalletGRPCTLSCAFile), file.WalletGRPCTLSCAFile),
+		serverName: firstNonEmpty(flags.WalletGRPCTLSServerName, os.Getenv(envWalletGRPCTLSServerName), file.WalletGRPCTLSServerName),
+	}
+	if err := checkWalletGRPCCredentials(s.username, s.password); err != nil {
+		return walletGRPCSettings{}, err
+	}
+
+	if s.caFile == "" {
+		if s.serverName != "" {
+			return walletGRPCSettings{}, fmt.Errorf("config: %s (wallet_grpc_tls_server_name) is set but %s (wallet_grpc_tls_ca_file) is not: the server name is only used with TLS, which the CA file turns on. Set the CA file to the wallet's CA certificate (wallet_ca.pem), or unset the server name",
+				envWalletGRPCTLSServerName, envWalletGRPCTLSCAFile)
+		}
+		return s, nil
+	}
+	if s.serverName == "" {
+		host, ok := walletGRPCHost(walletAddr)
+		if !ok {
+			return walletGRPCSettings{}, fmt.Errorf("config: %s (wallet_grpc_tls_ca_file) is set but the wallet gRPC address %q has no host name to check the wallet's certificate against: set %s (wallet_grpc_tls_server_name) to the name in the certificate, localhost for one made by the wallet's create-tls-certs command",
+				envWalletGRPCTLSCAFile, walletAddr, envWalletGRPCTLSServerName)
+		}
+		s.serverName = host
+	}
+	return s, nil
+}
+
+// checkWalletGRPCCredentials refuses credentials the wallet could never accept. The
+// wallet's own rules (tari-project/tari applications/minotari_app_grpc/src/
+// authentication/basic_auth.rs, BasicAuthCredentials::new and parse_header): the
+// username is at most maxWalletGRPCUsernameBytes and has no ':' (HTTP Basic
+// credentials are split at the first colon, so everything after one would be read
+// as the password), and both are UTF-8. The gateway also needs both or neither: a
+// username alone would send an empty password, and a password alone cannot be sent.
+// (The wallet itself accepts an empty username; the gateway cannot tell one from an
+// unset setting, so it needs a non-empty one.)
+func checkWalletGRPCCredentials(username, password string) error {
+	switch {
+	case username == "" && password == "":
+		return nil
+	case password == "":
+		return fmt.Errorf("config: %s (wallet_grpc_username) is set but %s (wallet_grpc_password) is not: set both, to the username and password of the wallet's grpc_authentication setting, or neither",
+			envWalletGRPCUsername, envWalletGRPCPassword)
+	case username == "":
+		return fmt.Errorf("config: %s (wallet_grpc_password) is set but %s (wallet_grpc_username) is not: set both, to the username and password of the wallet's grpc_authentication setting, or neither",
+			envWalletGRPCPassword, envWalletGRPCUsername)
+	}
+	if strings.Contains(username, ":") {
+		return fmt.Errorf("config: %s (wallet_grpc_username) must not contain ':': credentials are sent as username:password, so the wallet would read everything after the colon as part of the password (a wallet configured with such a username refuses every gRPC call). Put only the username there, and the password in %s (wallet_grpc_password)",
+			envWalletGRPCUsername, envWalletGRPCPassword)
+	}
+	if len(username) > maxWalletGRPCUsernameBytes {
+		return fmt.Errorf("config: %s (wallet_grpc_username) is %d bytes long; the wallet accepts at most %d",
+			envWalletGRPCUsername, len(username), maxWalletGRPCUsernameBytes)
+	}
+	if !utf8.ValidString(username) {
+		return fmt.Errorf("config: %s (wallet_grpc_username) is not valid UTF-8 text, which the wallet requires", envWalletGRPCUsername)
+	}
+	if !utf8.ValidString(password) {
+		return fmt.Errorf("config: %s (wallet_grpc_password) is not valid UTF-8 text, which the wallet requires", envWalletGRPCPassword)
+	}
+	return nil
+}
+
+// walletGRPCHost returns the host in a gRPC dial target: "wallet" for
+// "wallet:18143" or "dns:///wallet:18143", "::1" for "[::1]:18143". An empty host
+// (":18143") is "localhost", because gRPC dials the local machine for it as
+// net.Dial does. It reports false for a target with no host, such as a unix socket,
+// or a resolver scheme it does not know.
+func walletGRPCHost(target string) (string, bool) {
+	endpoint := target
+	if scheme, rest, ok := strings.Cut(target, "://"); ok {
+		switch scheme {
+		case "dns", "passthrough":
+			// scheme://[authority]/endpoint
+			_, ep, found := strings.Cut(rest, "/")
+			if !found {
+				return "", false
+			}
+			endpoint = ep
+		default:
+			return "", false
+		}
+	} else if strings.HasPrefix(target, "unix:") || strings.HasPrefix(target, "unix-abstract:") {
+		return "", false
+	}
+	host, _, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		// No port: the endpoint is the host.
+		host = strings.TrimSuffix(strings.TrimPrefix(endpoint, "["), "]")
+	}
+	if host == "" {
+		host = "localhost"
+	}
+	return host, true
+}
+
+// walletGRPCIsLocal reports whether a wallet at target is reached without crossing
+// a network: on a loopback address, by the name localhost, or over a unix socket.
+// Anything else, including a target whose host cannot be read, counts as remote.
+func walletGRPCIsLocal(target string) bool {
+	if strings.HasPrefix(target, "unix:") || strings.HasPrefix(target, "unix-abstract:") {
+		return true
+	}
+	host, ok := walletGRPCHost(target)
+	if !ok {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
