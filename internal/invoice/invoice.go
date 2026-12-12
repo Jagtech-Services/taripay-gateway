@@ -876,6 +876,22 @@ func (s *Store) ListUnsettledPaymentIDs(ctx context.Context, chain string) ([]st
 	return out, nil
 }
 
+// TransactionStatus returns the status the ledger holds for transaction txID of
+// invoiceID, or ErrNotFound if it has none. A confirmed transaction keeps that
+// status whatever is recorded for it later (RecordTransactionTx), so this says
+// whether a transaction now recorded as rejected was counted before.
+func (s *Store) TransactionStatus(ctx context.Context, invoiceID uuid.UUID, txID string) (string, error) {
+	var status string
+	err := s.db.QueryRow(ctx, `SELECT status FROM invoice_transactions WHERE invoice_id = $1 AND tx_id = $2`, invoiceID, txID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("invoice: transaction status: %w", err)
+	}
+	return status, nil
+}
+
 // KnownPaymentIDs reports which of paymentIDs are the payment ID of an invoice in
 // this database, on either chain, in one query: the Ootle poller asks it for a
 // batch of listed outputs at a time, so that an output whose payment ID matches no

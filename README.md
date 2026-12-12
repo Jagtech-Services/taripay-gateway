@@ -498,7 +498,10 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
   never pays an invoice. It is recorded on the invoice as `rejected` and logged once
   with `PAYMENT NOT COUNTED ... NEEDS MANUAL REVIEW`; settle with the customer outside
   the gateway. A frozen output is checked again on every poll and counts once it is
-  unfrozen.
+  unfrozen. An output that a release before these checks had already counted as
+  confirmed stays counted (the ledger never takes a confirmed payment back) and is
+  logged instead with `PAYMENT COUNTED BEFORE THIS CHECK ... NEEDS MANUAL REVIEW`:
+  its invoice may have been paid, and the order shipped, with it.
 - An output the gateway can never record is logged with `NEEDS MANUAL REVIEW` and
   skipped: it does not count towards its invoice, and it does not stop polls
   completing. In practice that is an output whose value, alone or added to what the
