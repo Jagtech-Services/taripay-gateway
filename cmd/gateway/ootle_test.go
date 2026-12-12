@@ -431,3 +431,61 @@ func TestOotleWallet_RefusesAResourceOpenInvoicesWereNotIssuedFor(t *testing.T) 
 		}
 	}
 }
+
+// Ootle invoices nothing can check (Ootle switched off, the daemon serving another
+// account, the resource changed) are held, and the gateway tells the operator what
+// to do. Nothing can see their payments meanwhile, so a cancel always succeeds,
+// even for a customer who has already paid, and the store would then bill the order
+// again. The messages must name restoring the setting as the remedy, never offer
+// cancelling as a routine alternative, and say what cancelling costs and what to
+// check first.
+func TestOotleHeldInvoiceMessages_RestoreTheSettingRatherThanCancel(t *testing.T) {
+	ctx := context.Background()
+	account := ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}
+	issued, err := newOotleWallet(&fakeOotleClient{account: account}, testOotleNetwork, "", testOldOotleResource).invoiceAddress("0d8f7a0e-6f0b-4c53-9d0e-2f1f5f7f1a11")
+	if err != nil {
+		t.Fatalf("invoiceAddress() error = %v", err)
+	}
+	inv := &invoice.Invoice{ID: uuid.New(), Chain: invoice.ChainOotle, Address: issued, OotleResource: testOldOotleResource}
+	listOpen := func(context.Context) ([]*invoice.Invoice, error) { return []*invoice.Invoice{inv}, nil }
+
+	_, resourceErr := newOotleWallet(&fakeOotleClient{account: account}, testOotleNetwork, "", ootle.NativeTariResourceAddress).withOpenInvoices(listOpen).account(ctx)
+	if !errors.Is(resourceErr, errOotleResourceChanged) {
+		t.Fatalf("resource changed: account() error = %v, want errOotleResourceChanged", resourceErr)
+	}
+	other := ootle.Account{ComponentAddress: "component_yy", Address: testOtherOotleAddress}
+	_, accountErr := newOotleWallet(&fakeOotleClient{account: other}, testOotleNetwork, "", testOldOotleResource).withOpenInvoices(listOpen).account(ctx)
+	if !errors.Is(accountErr, errOotleAccountChanged) {
+		t.Fatalf("account changed: account() error = %v, want errOotleAccountChanged", accountErr)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		msg     string
+		restore []string // the remedy: restoring what changed
+	}{
+		{"Ootle off", ootleOffError([]*invoice.Invoice{inv}).Error(), []string{"until TARIPAY_OOTLE_WALLETD_URL is set again"}},
+		{"account changed", accountErr.Error(), []string{"until the daemon serves that account again", "TARIPAY_OOTLE_ACCOUNT"}},
+		{"resource changed", resourceErr.Error(), []string{"until TARIPAY_OOTLE_RESOURCE_ADDRESS is set back to " + testOldOotleResource, "never close by themselves"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, offered := range []string{"or they are cancelled", "or those invoices are cancelled", "possible while no payment has been seen", "or cancel the invoices"} {
+				if strings.Contains(tc.msg, offered) {
+					t.Errorf("message offers cancelling as a way out (%q):\n%s", offered, tc.msg)
+				}
+			}
+			for _, want := range append(tc.restore,
+				inv.ID.String(),
+				"held open, not expired",
+				"Do not cancel them to clear this",
+				"bill the order again",
+				"payment.late",
+				"carrying the invoice's payment ID",
+			) {
+				if !strings.Contains(tc.msg, want) {
+					t.Errorf("message does not say %q:\n%s", want, tc.msg)
+				}
+			}
+		})
+	}
+}

@@ -1591,6 +1591,11 @@ func TestReconcileClosed_StopsWhenTheChainHeightCannotBeRead(t *testing.T) {
 // enough past the deadline.
 func TestWaitingFor_Ootle(t *testing.T) {
 	w := (&Watcher{}).WithExpiryGate(nil, time.Minute, 0, 0).WithOotleListLag(2 * time.Minute)
+	// With Ootle off, the remedy is configuring it again; cancelling is not
+	// offered as an equal alternative (it gives up on payments already made).
+	if got := w.waitingFor(invoice.ChainOotle); !strings.Contains(got, "set it again") || strings.Contains(got, "or cancel") || !strings.Contains(got, "gives up on any payment") {
+		t.Errorf("with Ootle off: %q", got)
+	}
 	w.ootleView.polled = true
 	if got := w.waitingFor(invoice.ChainOotle); got != "no complete poll of the Ootle wallet daemon yet" {
 		t.Errorf("before any poll: %q", got)

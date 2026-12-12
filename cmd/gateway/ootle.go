@@ -80,7 +80,8 @@ var errOotleResourceChanged = errors.New("ootle: open Ootle invoices were issued
 // account this gateway would not be polling, so polls must not count: the invoices
 // are held open rather than expired as unpaid, no Ootle invoice is issued, every
 // poll logs this error and GET /health reports Ootle down, until the daemon serves
-// that account again or those invoices are closed. The same holds when open Ootle
+// that account again or those invoices are closed (the error asks for the former,
+// and warns against cancelling them: ootleHeldCancelCaveat). The same holds when open Ootle
 // invoices were issued in another resource than the configured one (an error
 // wrapping errOotleResourceChanged: TARIPAY_OOTLE_RESOURCE_ADDRESS changed while
 // the gateway was down), since polls list the configured resource only. check
@@ -151,14 +152,27 @@ func (o *ootleWallet) checkOpenInvoices(ctx context.Context, acct ootle.Account,
 		}
 	}
 	if len(otherResource) > 0 && len(stray) == 0 {
-		return fmt.Errorf("%w: Ootle invoices are paid in resource %s (TARIPAY_OOTLE_RESOURCE_ADDRESS), but %d open Ootle invoice(s) were issued in another resource (%s; invoice %s is paid in %s); polls only list the configured resource, so payments to them would never be seen: they are held open, not expired, and no Ootle invoices are issued until TARIPAY_OOTLE_RESOURCE_ADDRESS is set back or those invoices are cancelled",
-			errOotleResourceChanged, o.resourceAddress, len(otherResource), invoiceIDs(otherResource), otherResource[0].ID, otherResource[0].OotleResource)
+		return fmt.Errorf("%w: Ootle invoices are paid in resource %s (TARIPAY_OOTLE_RESOURCE_ADDRESS), but %d open Ootle invoice(s) were issued in another resource (%s; invoice %s is paid in %s); polls only list the configured resource, so payments to them would never be seen: they are held open, not expired, and no Ootle invoices are issued until TARIPAY_OOTLE_RESOURCE_ADDRESS is set back to %s, when their payments are found and the invoices decided as usual. They never close by themselves while it is not. %s",
+			errOotleResourceChanged, o.resourceAddress, len(otherResource), invoiceIDs(otherResource), otherResource[0].ID, otherResource[0].OotleResource, otherResource[0].OotleResource,
+			ootleHeldCancelCaveat("in resource "+otherResource[0].OotleResource))
 	}
 	if len(stray) == 0 {
 		return nil
 	}
-	return fmt.Errorf("%w: it serves account %s (address %s), but %d open Ootle invoice(s) were issued for another account (%s; invoice %s pays to %s); payments to them would go to an account this gateway does not watch, so they are held open, not expired, and no Ootle invoices are issued until the daemon serves that account again (check TARIPAY_OOTLE_ACCOUNT and the daemon's default account) or those invoices are cancelled",
-		errOotleAccountChanged, acct.ComponentAddress, acct.Address, len(stray), invoiceIDs(stray), stray[0].ID, stray[0].Address)
+	return fmt.Errorf("%w: it serves account %s (address %s), but %d open Ootle invoice(s) were issued for another account (%s; invoice %s pays to %s); payments to them would go to an account this gateway does not watch, so they are held open, not expired, and no Ootle invoices are issued until the daemon serves that account again (check TARIPAY_OOTLE_ACCOUNT and the daemon's default account), when their payments are found and the invoices decided as usual. %s",
+		errOotleAccountChanged, acct.ComponentAddress, acct.Address, len(stray), invoiceIDs(stray), stray[0].ID, stray[0].Address,
+		ootleHeldCancelCaveat("of the account the invoice pays to (its address)"))
+}
+
+// ootleHeldCancelCaveat ends each message about Ootle invoices nothing can check
+// (ootleOffError, and the account and resource refusals above). Cancelling them
+// clears the error too, but nothing can see their payments meanwhile, so the cancel
+// always succeeds, even for a customer who has already paid; the store, reading a
+// cancelled invoice with nothing received, may then bill the order again. So
+// restoring the setting is the remedy, and the operator is told what cancelling
+// costs and what to check first. where says which outputs to look through.
+func ootleHeldCancelCaveat(where string) string {
+	return "Do not cancel them to clear this: until they can be checked again a cancel succeeds even if the customer has already paid, the store then sees a cancelled invoice with nothing received and may bill the order again, and the payment is only reported, as payment.late, once the invoices can be checked again. Cancel one (POST /invoice/{id}/cancel) only if the setting cannot be restored, and only after checking the Ootle wallet's outputs " + where + " for one carrying the invoice's payment ID"
 }
 
 // invoiceIDs lists the first few invoices' IDs for a log line, and how many more
@@ -188,8 +202,9 @@ var errOotleNotInUse = errors.New("ootle: not configured, and no Ootle invoice i
 // their deadline rather than expiring them unchecked (a customer who paid on time
 // would otherwise be reported late once Ootle is back; eventwatcher's
 // heldForWallet). The operator is told: a startup WARNING naming them, and GET
-// /health fails (ootle_connected false) until Ootle is configured again or they are
-// closed (cancelled, or confirmed by payments found once Ootle is back). listOpen
+// /health fails (ootle_connected false) until they are closed, which normally means
+// Ootle is configured again and their payments are found. The message asks for
+// that, and warns against cancelling them instead (ootleHeldCancelCaveat). listOpen
 // lists the open invoices (invoice.Store's ListNonTerminal). It returns that health
 // check, or nil when no Ootle invoice is open: none can be opened while Ootle is off.
 func ootleOff(ctx context.Context, listOpen func(ctx context.Context) ([]*invoice.Invoice, error)) ootleHealthFunc {
@@ -241,7 +256,8 @@ func openOotleInvoices(ctx context.Context, listOpen func(ctx context.Context) (
 }
 
 func ootleOffError(open []*invoice.Invoice) error {
-	return fmt.Errorf("ootle: %d Ootle invoice(s) are open (%s), but Ootle is not configured (TARIPAY_OOTLE_WALLETD_URL is not set), so nothing checks their payments: they are held open, not expired, until Ootle is configured again or they are cancelled (POST /invoice/{id}/cancel, possible while no payment has been seen)", len(open), invoiceIDs(open))
+	return fmt.Errorf("ootle: %d Ootle invoice(s) are open (%s), but Ootle is not configured (TARIPAY_OOTLE_WALLETD_URL is not set), so nothing checks their payments: they are held open, not expired, until TARIPAY_OOTLE_WALLETD_URL is set again, when their payments are found and dated and the invoices decided as usual. %s",
+		len(open), invoiceIDs(open), ootleHeldCancelCaveat("of the account the invoice pays to (its address)"))
 }
 
 // check runs before every poll (pollOutputs): the wallet daemon must answer, and
