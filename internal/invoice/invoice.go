@@ -88,8 +88,8 @@ const (
 // invoiceColumns is the column list every query that feeds scanInvoice selects.
 const invoiceColumns = `id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari, chain, COALESCE(ootle_resource_address, '')`
 
-// ErrChainUnavailable is returned by CreateOrGetOn for a chain the gateway has no
-// wallet configured for.
+// ErrChainUnavailable is returned by CreateOrGetOn when a new invoice is needed on
+// a chain the gateway has no wallet configured for.
 var ErrChainUnavailable = errors.New("invoice: chain not available")
 
 // Status values for the invoices.status column.
@@ -309,8 +309,10 @@ func (s *Store) CreateOrGet(ctx context.Context, orderRef string, amountUTari ui
 
 // CreateOrGetOn is CreateOrGet for an invoice on the given chain. An open invoice
 // for the same order on a different chain is a conflict, like a different amount:
-// the customer may already be paying it. ErrChainUnavailable (wrapped) means the
-// gateway has no wallet configured for the chain.
+// the customer may already be paying it. ErrChainUnavailable (wrapped) means a new
+// invoice would be needed but the gateway has no wallet configured for the chain;
+// an order whose open invoice answers the request (or conflicts with it) is
+// answered from the database whether or not the chain is configured.
 func (s *Store) CreateOrGetOn(ctx context.Context, chain, orderRef string, amountUTari uint64, ttl time.Duration) (*Invoice, bool, error) {
 	snap, created, err := s.CreateOrGetSnapshot(ctx, chain, orderRef, amountUTari, ttl)
 	if snap == nil {
@@ -338,16 +340,19 @@ func (s *Store) CreateOrGetOn(ctx context.Context, chain, orderRef string, amoun
 //     is derived from a payment ID that no invoice row, and so no payment, will
 //     ever refer to.
 func (s *Store) CreateOrGetSnapshot(ctx context.Context, chain, orderRef string, amountUTari uint64, ttl time.Duration) (*Snapshot, bool, error) {
+	if existing, err := openInvoiceFor(ctx, s.db, chain, orderRef, amountUTari); existing != nil || err != nil {
+		return existing, false, err
+	}
+
+	// Only now, with a new invoice to create, does the chain need a wallet: an
+	// order whose open invoice is on a chain switched off since (Ootle, while
+	// its invoices are held) is still answered above.
 	resolveAddress := s.resolveAddress
 	if chain != ChainL1 {
 		resolveAddress = s.chainResolvers[chain]
 	}
 	if resolveAddress == nil {
 		return nil, false, fmt.Errorf("%w: %q", ErrChainUnavailable, chain)
-	}
-
-	if existing, err := openInvoiceFor(ctx, s.db, chain, orderRef, amountUTari); existing != nil || err != nil {
-		return existing, false, err
 	}
 
 	id := uuid.New()
