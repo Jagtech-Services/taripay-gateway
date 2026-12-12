@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"sort"
 	"strings"
@@ -1817,5 +1818,97 @@ func TestCancel_InvoiceWithAPaymentCannotBeCancelled(t *testing.T) {
 
 	if _, err := w.Cancel(ctx, uuid.New()); !errors.Is(err, invoice.ErrNotFound) {
 		t.Errorf("Cancel() of an unknown invoice: error = %v, want invoice.ErrNotFound", err)
+	}
+}
+
+// Any shopper holds an invoice address and can send it any number of dust payments
+// after the invoice has closed. The single webhook worker sends deliveries in order
+// across all invoices, so one payment.late each would queue ahead of every other
+// customer's payment.confirmed. Merged, the dust invoice has at most one delivery
+// waiting behind one in flight, and another customer's payment.confirmed is claimed
+// within a few claims however much dust arrives.
+func TestWebhooks_DustOnAClosedInvoiceDoesNotDelayOtherCustomers(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	spy := &spySender{}
+	// The worker is never run: everything stays queued, as behind a slow store.
+	w := NewWatcher(invoiceStore, webhookStore, spy, testCallbackURL, nil).WithAsyncDelivery(webhook.NewWorker(webhookStore, spy).WithCallbackURL(testCallbackURL))
+
+	attacker, err := invoiceStore.Create(ctx, "order-dust", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	if _, err := w.Cancel(ctx, attacker.ID); err != nil {
+		t.Fatalf("Cancel() error = %v", err)
+	}
+	const dust = 300
+	unsent := func() (n int) {
+		t.Helper()
+		if err := invoiceStore.Pool().QueryRow(ctx, `SELECT count(*) FROM webhook_deliveries WHERE invoice_id = $1 AND attempts = 0`, attacker.ID).Scan(&n); err != nil {
+			t.Fatalf("count: %v", err)
+		}
+		return n
+	}
+	var inFlight *webhook.Delivery
+	for i := 1; i <= dust; i++ {
+		w.handleEvent(ctx, inboundEventWithAmount(attacker.PaymentID, "Mined Confirmed", fmt.Sprintf("dust-%d", i), 1))
+		if i == dust/2 {
+			// The worker sends invoice.cancelled, then claims the payment.late
+			// queued so far (in flight, not answered yet): later dust queues
+			// one new delivery, no more.
+			for _, answer := range []bool{true, false} {
+				d, err := webhookStore.ClaimNext(ctx, webhook.DefaultRetryMaxAge, webhook.DefaultRetryMaxAttempts, time.Minute)
+				if err != nil {
+					t.Fatalf("ClaimNext() error = %v", err)
+				}
+				if answer {
+					if err := webhookStore.MarkDelivered(ctx, d.ID, 200); err != nil {
+						t.Fatalf("MarkDelivered() error = %v", err)
+					}
+				} else {
+					inFlight = d
+				}
+			}
+		}
+	}
+	// The store answers the one in flight at once, as a store that answers every
+	// event 2xx does (README): nothing of the attacker's holds anything back any
+	// more, so whatever it still has queued goes out before later deliveries.
+	if err := webhookStore.MarkDelivered(ctx, inFlight.ID, 200); err != nil {
+		t.Fatalf("MarkDelivered() error = %v", err)
+	}
+	if got := mustInvoice(t, invoiceStore, attacker.ID); got.AmountReceivedUTari != dust || got.Status != invoice.StatusCancelled {
+		t.Fatalf("attacker invoice: status %q, received %d; want cancelled, %d (every payment still recorded)", got.Status, got.AmountReceivedUTari, dust)
+	}
+	if n := unsent(); n != 1 {
+		t.Errorf("%d unsent deliveries for %d dust payments, want 1", n, dust)
+	}
+	var last webhook.Payload
+	if err := invoiceStore.Pool().QueryRow(ctx, `SELECT payload FROM webhook_deliveries WHERE invoice_id = $1 ORDER BY seq DESC LIMIT 1`, attacker.ID).Scan(&last); err != nil {
+		t.Fatalf("read last payload: %v", err)
+	}
+	if last.Event != EventPaymentLate || last.TxID != fmt.Sprintf("dust-%d", dust) || last.AmountReceivedUTari != dust {
+		t.Errorf("waiting delivery = %+v, want payment.late for the latest dust and the running total", last)
+	}
+
+	victim, err := invoiceStore.Create(ctx, "order-victim", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	w.handleEvent(ctx, inboundEventWithAmount(victim.PaymentID, "Mined Confirmed", "victim-tx", 1000))
+	for claims := 1; ; claims++ {
+		d, err := webhookStore.ClaimNext(ctx, webhook.DefaultRetryMaxAge, webhook.DefaultRetryMaxAttempts, time.Minute)
+		if err != nil {
+			t.Fatalf("ClaimNext() #%d error = %v; the victim's webhook was never claimed", claims, err)
+		}
+		if d.InvoiceID == victim.ID {
+			if d.Event() != EventPaymentConfirmed {
+				t.Errorf("victim's delivery is %s, want payment.confirmed", d.Event())
+			}
+			if claims > 2 {
+				t.Errorf("the victim's payment.confirmed was claimed on claim %d, want within 2", claims)
+			}
+			break
+		}
 	}
 }
