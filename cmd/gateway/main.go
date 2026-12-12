@@ -288,8 +288,8 @@ func main() {
 	}
 	// walletStatus reads the wallet's sync state: the height it has scanned the
 	// chain up to and whether it has a working base-node connection. The expiry
-	// sweep only trusts a wallet check made while the wallet is online and its
-	// height is moving (eventwatcher.WithExpiryGate).
+	// sweep only trusts wallet checks made while the wallet is online and its
+	// height moves at the chain's pace (eventwatcher.WithExpiryGate).
 	walletStatus := func(ctx context.Context) (eventwatcher.WalletStatus, error) {
 		callCtx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
 		defer cancel()
@@ -427,7 +427,8 @@ func main() {
 		log.Fatalf("gateway: admin: %v", err)
 	}
 
-	handler := newHandler(invoiceStore, time.Duration(cfg.InvoiceTTLMinutes)*time.Minute, database.Pool, getWalletConnectivity, ootleHealth, version, cfg.APIAuthToken, watcher.Cancel)
+	walletChecked := func() error { return watcher.L1CheckOverdue(time.Now()) }
+	handler := newHandler(invoiceStore, time.Duration(cfg.InvoiceTTLMinutes)*time.Minute, database.Pool, getWalletConnectivity, ootleHealth, walletChecked, version, cfg.APIAuthToken, watcher.Cancel)
 	if cfg.APIAuthToken == "" {
 		log.Printf("gateway: WARNING: no API auth token configured (TARIPAY_API_AUTH_TOKEN / api_auth_token) — POST /invoice and POST /invoice/{id}/cancel are DISABLED and will answer 503 until one is set")
 	}
@@ -929,13 +930,26 @@ type healthResponse struct {
 	// the gateway has recently completed a poll of the Ootle wallet daemon (which
 	// includes checking that it still serves the account the gateway started
 	// with). It is read from the poller's state, not from a call to the daemon.
-	OotleConnected *bool  `json:"ootle_connected,omitempty"`
-	Version        string `json:"version"`
+	OotleConnected *bool `json:"ootle_connected,omitempty"`
+	// WalletChecked is present when layer-1 expiry waits for the wallet (it
+	// always does in the gateway): false once no layer-1 wallet check has
+	// counted for expiry for 40 minutes, because the wallet's scanned height is
+	// not moving, it is catching up or rescanning, or its checks keep failing.
+	// Layer-1 invoices past their deadline are then held open, and new layer-1
+	// payments may be going unseen. Read from the watcher's state, not from a
+	// call to the wallet.
+	WalletChecked *bool  `json:"wallet_checked,omitempty"`
+	Version       string `json:"version"`
 }
 
 // ootleHealthFunc checks the Ootle wallet daemon for GET /health. Nil means Ootle
 // invoices are not enabled.
 type ootleHealthFunc func(ctx context.Context) error
+
+// walletCheckedFunc reports, for GET /health, why layer-1 wallet checks have
+// stopped counting for expiry, or nil (eventwatcher.Watcher.L1CheckOverdue in
+// production). Nil means expiry does not wait for the wallet.
+type walletCheckedFunc func() error
 
 // healthCheckTimeout bounds how long GET /health's handler will wait on the
 // wallet-connectivity/DB-ping checks below before giving up — task brief part 4
@@ -972,7 +986,10 @@ type getWalletConnectivityFunc func() (*tari_generated.CheckConnectivityResponse
 //
 // ootleHealth, when not nil, adds the Ootle wallet daemon to GET /health: Ootle
 // payments are not detected while it is unreachable, so the gateway is not healthy.
-func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Pool, getWalletConnectivity getWalletConnectivityFunc, ootleHealth ootleHealthFunc, buildVersion, apiAuthToken string, cancelInvoice cancelInvoiceFunc) *http.ServeMux {
+// walletChecked, when not nil, adds whether layer-1 wallet checks still count for
+// expiry: a wallet that answers but is stuck or will not catch up holds layer-1
+// invoices open indefinitely, which the operator must hear about.
+func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Pool, getWalletConnectivity getWalletConnectivityFunc, ootleHealth ootleHealthFunc, walletChecked walletCheckedFunc, buildVersion, apiAuthToken string, cancelInvoice cancelInvoiceFunc) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// POST /invoice mints an invoice and a wallet address, so it requires the
@@ -1162,6 +1179,7 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 	walletHealthLog := newFailureLog("gateway: health: wallet connectivity check")
 	dbHealthLog := newFailureLog("gateway: health: db ping")
 	ootleHealthLog := newFailureLog("gateway: health: ootle")
+	walletCheckedLog := newFailureLog("gateway: health: layer-1 wallet checks")
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		// No auth required (task brief part 4, I13/I27): this is an
@@ -1217,11 +1235,23 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 			}
 			ootleConnected = &ok
 		}
+		var l1Checked *bool
+		if walletChecked != nil {
+			ok := true
+			if err := walletChecked(); err != nil {
+				// Like Ootle's, the text carries an age that changes on every probe.
+				walletCheckedLog.fail("overdue", err.Error())
+				ok = false
+			} else {
+				walletCheckedLog.ok()
+			}
+			l1Checked = &ok
+		}
 		wg.Wait()
 
 		status := http.StatusOK
 		overall := "ok"
-		if !walletConnected || !dbConnected || (ootleConnected != nil && !*ootleConnected) {
+		if !walletConnected || !dbConnected || (ootleConnected != nil && !*ootleConnected) || (l1Checked != nil && !*l1Checked) {
 			// 503, not 200 (task brief part 4's explicit requirement): an
 			// orchestrator's health/readiness probe must actually reflect
 			// readiness, not just "the HTTP listener answered".
@@ -1234,6 +1264,7 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 			WalletConnected: walletConnected,
 			DBConnected:     dbConnected,
 			OotleConnected:  ootleConnected,
+			WalletChecked:   l1Checked,
 			Version:         buildVersion,
 		})
 	})
