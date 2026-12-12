@@ -1,0 +1,36 @@
+{{define "content"}}
+<h2>Webhook Deliveries</h2>
+{{if not .DeliveryOn}}
+<p class="error-note">Webhook delivery is off: no callback URL is configured (TARIPAY_WEBHOOK_CALLBACK_URL). Queued deliveries are kept but not sent, and Retry sends nothing.</p>
+{{end}}
+<div class="status-filters">
+    Filter:
+    <a href="/admin/webhooks">all</a>
+    <a href="/admin/webhooks?status=pending">pending</a>
+    <a href="/admin/webhooks?status=failed">failed</a>
+    <a href="/admin/webhooks?status=abandoned">abandoned</a>
+    <a href="/admin/webhooks?status=delivered">delivered</a>
+</div>
+<p class="empty-note">A failed delivery is retried automatically for up to {{.RetryWindow}} after it was queued.
+    "Abandoned" lists the deliveries the gateway has stopped retrying, which the store has not received.
+    Retry sends a delivery once more, now, to the callback URL configured now.</p>
+{{template "webhook-list" .}}
+{{end}}
+
+{{define "webhook-list"}}
+<div id="webhook-list">
+    {{if .Flash}}
+    <div class="flash-message {{if .FlashIsError}}error{{else}}success{{end}}">{{.Flash}}</div>
+    {{end}}
+    {{if not .Deliveries}}
+    <p class="empty-note">No webhook deliveries{{if .StatusFilter}} with status "{{.StatusFilter}}"{{end}}.</p>
+    {{else}}
+    {{template "delivery-table" .Deliveries}}
+    {{end}}
+    <p class="pager">
+        {{if .PrevURL}}<a href="{{.PrevURL}}">&laquo; Newer</a>{{end}}
+        Page {{.Page}}
+        {{if .NextURL}}<a href="{{.NextURL}}">Older &raquo;</a>{{end}}
+    </p>
+</div>
+{{end}}

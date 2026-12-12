@@ -23,6 +23,10 @@ import (
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
 )
 
+// testCallbackURL is the callback URL the tests configure, and store on the rows
+// they create.
+const testCallbackURL = "https://merchant.example/webhook"
+
 // setupStore connects to TARIPAY_TEST_POSTGRES_DSN, migrates a clean schema, creates
 // one invoice row (webhook_deliveries.invoice_id has a NOT NULL FK to invoices), and
 // returns a webhook Store plus that invoice's ID for tests to reference. Skips the
@@ -327,10 +331,12 @@ type spySender struct {
 	statusCode int
 	err        error
 	calls      int
+	urls       []string // the callbackURL of every call, in order
 }
 
 func (s *spySender) Send(ctx context.Context, callbackURL string, payload []byte) (int, error) {
 	s.calls++
+	s.urls = append(s.urls, callbackURL)
 	return s.statusCode, s.err
 }
 
@@ -344,7 +350,7 @@ func TestAttempt_SuccessMarksDelivered(t *testing.T) {
 	}
 
 	spy := &spySender{statusCode: 200}
-	if err := Attempt(ctx, s, spy, d); err != nil {
+	if err := Attempt(ctx, s, spy, d, testCallbackURL); err != nil {
 		t.Fatalf("Attempt() error = %v", err)
 	}
 	if spy.calls != 1 {
@@ -373,7 +379,7 @@ func TestAttempt_TransportFailureMarksFailed(t *testing.T) {
 	}
 
 	spy := &spySender{err: errors.New("connection refused")}
-	if err := Attempt(ctx, s, spy, d); err != nil {
+	if err := Attempt(ctx, s, spy, d, testCallbackURL); err != nil {
 		t.Fatalf("Attempt() error = %v, want nil (a failed delivery is a handled outcome)", err)
 	}
 
@@ -402,7 +408,7 @@ func TestAttempt_NonSuccessStatusMarksFailed(t *testing.T) {
 	}
 
 	spy := &spySender{statusCode: 503}
-	if err := Attempt(ctx, s, spy, d); err != nil {
+	if err := Attempt(ctx, s, spy, d, testCallbackURL); err != nil {
 		t.Fatalf("Attempt() error = %v", err)
 	}
 
@@ -424,11 +430,17 @@ func TestAttempt_NonSuccessStatusMarksFailed(t *testing.T) {
 // that are/aren't due along every axis (status, age, attempts count).
 func seedDelivery(t *testing.T, s *Store, invoiceID uuid.UUID, status string, attempts int, createdAt time.Time) uuid.UUID {
 	t.Helper()
+	return seedDeliveryWith(t, s, invoiceID, status, attempts, createdAt, testCallbackURL, `{}`)
+}
+
+// seedDeliveryWith is seedDelivery with a chosen stored callback URL and payload.
+func seedDeliveryWith(t *testing.T, s *Store, invoiceID uuid.UUID, status string, attempts int, createdAt time.Time, callbackURL, payload string) uuid.UUID {
+	t.Helper()
 	id := uuid.New()
 	_, err := s.db.Exec(context.Background(), `
 		INSERT INTO webhook_deliveries (id, invoice_id, callback_url, payload, status, attempts, created_at)
 		VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7)
-	`, id, invoiceID, "https://merchant.example/webhook", `{}`, status, attempts, createdAt)
+	`, id, invoiceID, callbackURL, payload, status, attempts, createdAt)
 	if err != nil {
 		t.Fatalf("seedDelivery: %v", err)
 	}
@@ -481,7 +493,7 @@ func TestWorker_DeliverDue_OnlySendsDueDeliveries(t *testing.T) {
 	delivered := seedDelivery(t, s, invoiceID, StatusDelivered, 1, now.Add(-time.Hour))
 
 	spy := &spySender{statusCode: 200}
-	count, err := NewWorker(s, spy).DeliverDue(ctx)
+	count, err := NewWorker(s, spy).WithCallbackURL(testCallbackURL).DeliverDue(ctx)
 	if err != nil {
 		t.Fatalf("DeliverDue() error = %v", err)
 	}
@@ -522,7 +534,7 @@ func TestWorker_DeliverDue_FailedDeliveryBacksOff(t *testing.T) {
 		t.Fatalf("Create() error = %v", err)
 	}
 	spy := &spySender{statusCode: 503}
-	worker := NewWorker(s, spy)
+	worker := NewWorker(s, spy).WithCallbackURL(testCallbackURL)
 
 	backoff := func() time.Duration {
 		t.Helper()
@@ -604,7 +616,7 @@ func TestWorker_DeliverDue_KeepsPerInvoiceOrder(t *testing.T) {
 	onlyB := create(invoiceB, `{"n":3}`)
 
 	spy := &recordingSender{fail: map[string]bool{`{"n": 1}`: true}}
-	worker := NewWorker(s, spy)
+	worker := NewWorker(s, spy).WithCallbackURL(testCallbackURL)
 
 	if n, err := worker.DeliverDue(ctx); err != nil || n != 2 {
 		t.Fatalf("DeliverDue() = %d, %v; want 2, nil (first of A, and B)", n, err)
@@ -642,7 +654,7 @@ func TestWorker_DeliverDue_ExhaustedDeliveryDoesNotBlockLaterOnes(t *testing.T) 
 	later := seedDelivery(t, s, invoiceID, StatusPending, 0, now)
 
 	spy := &spySender{statusCode: 200}
-	if n, err := NewWorker(s, spy).DeliverDue(ctx); err != nil || n != 1 {
+	if n, err := NewWorker(s, spy).WithCallbackURL(testCallbackURL).DeliverDue(ctx); err != nil || n != 1 {
 		t.Fatalf("DeliverDue() = %d, %v; want 1, nil", n, err)
 	}
 	if got := mustGet(t, s, later); got.Status != StatusDelivered {
@@ -754,7 +766,7 @@ func TestWorker_Run(t *testing.T) {
 
 	queuedBeforeStart := create()
 
-	worker := NewWorker(s, &recordingSender{})
+	worker := NewWorker(s, &recordingSender{}).WithCallbackURL(testCallbackURL)
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {

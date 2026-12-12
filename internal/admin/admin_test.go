@@ -521,6 +521,7 @@ func adminRouteTestCases() []struct {
 	}{
 		{"dashboard", http.MethodGet, "/admin"},
 		{"invoices list", http.MethodGet, "/admin/invoices"},
+		{"webhooks list", http.MethodGet, "/admin/webhooks"},
 		{"webhook retry", http.MethodPost, "/admin/webhooks/00000000-0000-0000-0000-000000000000/retry"},
 	}
 }
@@ -608,6 +609,7 @@ func TestRequireAuth_CorrectTokenReachesHandler(t *testing.T) {
 	}{
 		{"dashboard", http.MethodGet, "/admin", http.StatusOK},
 		{"invoices list", http.MethodGet, "/admin/invoices", http.StatusOK},
+		{"webhooks list", http.MethodGet, "/admin/webhooks", http.StatusOK},
 		{"webhook retry", http.MethodPost, "/admin/webhooks/" + delivery.ID.String() + "/retry", http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
