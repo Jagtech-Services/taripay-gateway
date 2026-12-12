@@ -1360,108 +1360,12 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 		writeJSON(w, http.StatusOK, toInvoiceResponse(snap))
 	})
 
-	// A probe calls GET /health every few seconds, so its failures go through
-	// failureLogs: while a dependency stays down, a line when it starts failing,
-	// when the failure changes and every failureLogEvery, not one per probe.
-	// Every Ootle failure counts as the same one: its text carries the time since
-	// the last poll, which changes on every probe.
-	walletHealthLog := newFailureLog("gateway: health: wallet connectivity check")
-	dbHealthLog := newFailureLog("gateway: health: db ping")
-	ootleHealthLog := newFailureLog("gateway: health: ootle")
-	walletCheckedLog := newFailureLog("gateway: health: layer-1 wallet checks")
-
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		// No auth required (task brief part 4, I13/I27): this is an
-		// infra-level liveness/readiness probe (e.g. a Docker HEALTHCHECK
-		// or an orchestrator's readiness probe), not an admin route — see
-		// docker/gateway/Dockerfile's HEALTHCHECK, which hits this route via
-		// cmd/healthcheck's tiny standalone binary (distroless has no shell/
-		// curl to do so directly).
-		// The checks run side by side, each with its own budget, so a slow
-		// wallet cannot make the database look down (or the other way round),
-		// and the JSON body arrives before the probe's own deadline.
-		var (
-			wg              sync.WaitGroup
-			walletConnected bool
-			dbConnected     bool
-		)
-		if getWalletConnectivity != nil {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				// getWalletConnectivity bounds its own call by healthCheckTimeout.
-				if resp, err := getWalletConnectivity(); err != nil {
-					walletHealthLog.fail(err.Error(), err.Error())
-				} else {
-					walletHealthLog.ok()
-					walletConnected = resp.GetStatus() == tari_generated.CheckConnectivityResponse_Online
-				}
-			}()
-		}
-		if pool != nil {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				ctx, cancel := context.WithTimeout(r.Context(), healthCheckTimeout)
-				defer cancel()
-				if err := pool.Ping(ctx); err != nil {
-					dbHealthLog.fail(err.Error(), err.Error())
-				} else {
-					dbHealthLog.ok()
-					dbConnected = true
-				}
-			}()
-		}
-
-		var ootleConnected *bool
-		if ootleHealth != nil {
-			ok := true
-			err := ootleHealth(r.Context())
-			switch {
-			case errors.Is(err, errOotleNotInUse):
-				// Ootle is off and no Ootle invoice is open: nothing to report.
-				ootleHealthLog.ok()
-			case err != nil:
-				ootleHealthLog.fail(healthFailureKind(err), err.Error())
-				ok = false
-				ootleConnected = &ok
-			default:
-				ootleHealthLog.ok()
-				ootleConnected = &ok
-			}
-		}
-		var l1Checked *bool
-		if walletChecked != nil {
-			ok := true
-			if err := walletChecked(); err != nil {
-				walletCheckedLog.fail(healthFailureKind(err), err.Error())
-				ok = false
-			} else {
-				walletCheckedLog.ok()
-			}
-			l1Checked = &ok
-		}
-		wg.Wait()
-
-		status := http.StatusOK
-		overall := "ok"
-		if !walletConnected || !dbConnected || (ootleConnected != nil && !*ootleConnected) || (l1Checked != nil && !*l1Checked) {
-			// 503, not 200 (task brief part 4's explicit requirement): an
-			// orchestrator's health/readiness probe must actually reflect
-			// readiness, not just "the HTTP listener answered".
-			status = http.StatusServiceUnavailable
-			overall = "unavailable"
-		}
-
-		writeJSON(w, status, healthResponse{
-			Status:          overall,
-			WalletConnected: walletConnected,
-			DBConnected:     dbConnected,
-			OotleConnected:  ootleConnected,
-			WalletChecked:   l1Checked,
-			Version:         buildVersion,
-		})
-	})
+	// No auth required (task brief part 4, I13/I27): this is an infra-level
+	// liveness/readiness probe (e.g. a Docker HEALTHCHECK or an orchestrator's
+	// readiness probe), not an admin route — see docker/gateway/Dockerfile's
+	// HEALTHCHECK, which hits this route via cmd/healthcheck's tiny standalone
+	// binary (distroless has no shell/curl to do so directly).
+	mux.Handle("GET /health", newHealthEndpoint(pool, getWalletConnectivity, ootleHealth, walletChecked, buildVersion))
 
 	return mux
 }
