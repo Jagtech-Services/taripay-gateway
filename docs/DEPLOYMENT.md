@@ -1866,7 +1866,8 @@ Operations:
   limit; Ootle's two-minute allowance for the daemon's scan; the 3-second health
   checks; the 10-minute repeat of failing checks in the log; the one-minute open
   connection after which a failing event stream counts as recovered; the 10,000
-  payment IDs without an invoice remembered as already logged; the one-second limit
+  payment IDs without an invoice remembered as already logged, and the 20 of them
+  named on one log line; the one-second limit
   on refused-request lines; and the 32-character secret minimum. The code marks all of
   them, and the `mainnet` default network, as provisional values that the project
   owner has not yet approved.
