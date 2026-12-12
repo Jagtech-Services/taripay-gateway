@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -20,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
+	"github.com/Jagtech-Services/go-tari-lib/v3/address"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/admin"
 	"github.com/Jagtech-Services/taripay-gateway/internal/config"
@@ -55,6 +57,20 @@ func setupTestServer(t *testing.T, resolveErr error) *httptest.Server {
 // store (for example to enable Ootle invoices) before the server starts.
 func setupTestServerWithStore(t *testing.T, resolveErr error, configure func(*invoice.Store)) *httptest.Server {
 	t.Helper()
+	resolveAddress := func(paymentID string) (string, error) {
+		if resolveErr != nil {
+			return "", resolveErr
+		}
+		return "fake-address-for-" + paymentID, nil
+	}
+	return setupTestServerWithResolver(t, resolveAddress, configure)
+}
+
+// setupTestServerWithResolver is setupTestServerWithStore with the layer-1 address
+// resolver supplied by the caller, for example the real one from
+// newL1AddressResolver in front of a fake wallet.
+func setupTestServerWithResolver(t *testing.T, resolveAddress invoice.ResolveAddressFunc, configure func(*invoice.Store)) *httptest.Server {
+	t.Helper()
 	dsn := os.Getenv("TARIPAY_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("SKIP: TARIPAY_TEST_POSTGRES_DSN not set, no live Postgres to test against")
@@ -77,12 +93,6 @@ func setupTestServerWithStore(t *testing.T, resolveErr error, configure func(*in
 		t.Fatalf("Migrate() error = %v", err)
 	}
 
-	resolveAddress := func(paymentID string) (string, error) {
-		if resolveErr != nil {
-			return "", resolveErr
-		}
-		return "fake-address-for-" + paymentID, nil
-	}
 	store := invoice.NewStore(pool, resolveAddress)
 	if configure != nil {
 		configure(store)
@@ -1181,12 +1191,172 @@ func TestAPIAuth_AuthorisedRequestsAreNotLoggedAsFailures(t *testing.T) {
 	}
 }
 
-// TestPostInvoice_L1WalletOnWrongNetworkIs502: when the layer-1 address resolver
-// refuses the wallet's address for being on another network (as main's
-// resolveAddress does through config.CheckL1Address), no invoice is created, the
-// store sees 502 without detail, and the log names both networks.
+// Public keys for test layer-1 addresses: the Ristretto255 generator and its
+// double, from RFC 9496 appendix A.1. They are valid points, not anyone's wallet.
+const (
+	testL1ViewKeyHex  = "e2f2ae0a6abc4e71a884a961c500515f58e30b6aa582dd8db6a65945e08d2d76"
+	testL1SpendKeyHex = "6a493210f7499cd17fecb510ae0cea23a110e8d5b901f8acadd3095c73a3b919"
+)
+
+// testL1Address builds a one-sided base58 layer-1 address on network carrying
+// paymentID (none if empty), the shape the wallet's GetPaymentIdAddress and
+// GetAddresses return.
+func testL1Address(t *testing.T, network address.Network, paymentID string) string {
+	t.Helper()
+	key := func(h string) address.CompressedPublicKey {
+		raw, err := hex.DecodeString(h)
+		if err != nil {
+			t.Fatalf("decode test key: %v", err)
+		}
+		k, err := address.PublicKeyFromCanonicalBytes(raw)
+		if err != nil {
+			t.Fatalf("test key: %v", err)
+		}
+		return k
+	}
+	addr, err := address.NewDual(key(testL1ViewKeyHex), key(testL1SpendKeyHex), network, address.FeaturesOneSidedOnly(), []byte(paymentID))
+	if err != nil {
+		t.Fatalf("build test address: %v", err)
+	}
+	return addr.Base58()
+}
+
+// fakeL1WalletOn stands in for walletGRPC.Client.GetPaymentIdAddress on a wallet
+// on network. It fails the test if the call has no deadline: every wallet call the
+// resolver makes must be bounded by walletRPCTimeout.
+func fakeL1WalletOn(t *testing.T, network address.Network) paymentIDAddressFunc {
+	return func(ctx context.Context, paymentID string) (*tari_generated.GetCompleteAddressResponse, error) {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("GetPaymentIdAddress called without a deadline")
+		}
+		return &tari_generated.GetCompleteAddressResponse{
+			InteractiveAddressBase58: "interactive-address-not-used",
+			OneSidedAddressBase58:    testL1Address(t, network, paymentID),
+		}, nil
+	}
+}
+
+// TestNewL1AddressResolver_RefusesAnAddressOnAnotherNetwork exercises the resolver
+// main wires into invoice.Store: an address from a wallet on another network than
+// the configured one is refused with ErrWrongNetwork, naming both networks, and an
+// address on the configured network is handed out unchanged.
+func TestNewL1AddressResolver_RefusesAnAddressOnAnotherNetwork(t *testing.T) {
+	const paymentID = "0d8f7a0e-6f0b-4c53-9d0e-2f1f5f7f1a11"
+	ctx := context.Background()
+
+	got, err := newL1AddressResolver(ctx, fakeL1WalletOn(t, address.Esmeralda), "mainnet")(paymentID)
+	if !errors.Is(err, config.ErrWrongNetwork) {
+		t.Fatalf("esmeralda wallet, mainnet gateway: address %q, error = %v; want ErrWrongNetwork", got, err)
+	}
+	if got != "" {
+		t.Errorf("esmeralda wallet, mainnet gateway: address = %q, want none", got)
+	}
+	for _, want := range []string{"esmeralda", "mainnet"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+
+	got, err = newL1AddressResolver(ctx, fakeL1WalletOn(t, address.MainNet), "esmeralda")(paymentID)
+	if !errors.Is(err, config.ErrWrongNetwork) {
+		t.Errorf("mainnet wallet, esmeralda gateway: address %q, error = %v; want ErrWrongNetwork", got, err)
+	}
+
+	for _, network := range []address.Network{address.Esmeralda, address.MainNet} {
+		got, err = newL1AddressResolver(ctx, fakeL1WalletOn(t, network), network.String())(paymentID)
+		if err != nil {
+			t.Errorf("%s wallet, %s gateway: error = %v", network, network, err)
+		}
+		if want := testL1Address(t, network, paymentID); got != want {
+			t.Errorf("%s wallet, %s gateway: address = %q, want the wallet's one-sided address %q", network, network, got, want)
+		}
+	}
+}
+
+// TestNewL1AddressResolver_RefusesUncheckableAddresses: an address whose network
+// cannot be read is refused (but is not reported as a network mismatch), and so are
+// a missing address and a wallet error.
+func TestNewL1AddressResolver_RefusesUncheckableAddresses(t *testing.T) {
+	ctx := context.Background()
+	answer := func(resp *tari_generated.GetCompleteAddressResponse, err error) paymentIDAddressFunc {
+		return func(context.Context, string) (*tari_generated.GetCompleteAddressResponse, error) { return resp, err }
+	}
+
+	got, err := newL1AddressResolver(ctx, answer(&tari_generated.GetCompleteAddressResponse{OneSidedAddressBase58: "not-a-tari-address"}, nil), "mainnet")("pid")
+	if err == nil || errors.Is(err, config.ErrWrongNetwork) {
+		t.Errorf("undecodable address: address %q, error = %v; want a non-network error", got, err)
+	}
+
+	if got, err := newL1AddressResolver(ctx, answer(&tari_generated.GetCompleteAddressResponse{}, nil), "mainnet")("pid"); err == nil {
+		t.Errorf("no one-sided address: address %q, error = nil; want an error", got)
+	}
+
+	walletDown := errors.New("connection refused")
+	if got, err := newL1AddressResolver(ctx, answer(nil, walletDown), "mainnet")("pid"); !errors.Is(err, walletDown) {
+		t.Errorf("wallet error: address %q, error = %v; want it to wrap the wallet's error", got, err)
+	}
+}
+
+// TestCheckL1WalletNetwork covers the startup check: a wallet on another network
+// stops the gateway with an error naming both networks; a wallet on the configured
+// network is logged; a wallet that is down, or whose address cannot be decoded, is
+// only warned about, since every invoice address is checked again later.
+func TestCheckL1WalletNetwork(t *testing.T) {
+	ctx := context.Background()
+	walletOn := func(base58 string, err error) walletAddressesFunc {
+		return func(ctx context.Context) (*tari_generated.GetCompleteAddressResponse, error) {
+			if _, ok := ctx.Deadline(); !ok {
+				t.Error("GetAddresses called without a deadline")
+			}
+			if err != nil {
+				return nil, err
+			}
+			return &tari_generated.GetCompleteAddressResponse{OneSidedAddressBase58: base58}, nil
+		}
+	}
+	esmeraldaWallet := walletOn(testL1Address(t, address.Esmeralda, ""), nil)
+
+	logBuf := captureLog(t)
+	err := checkL1WalletNetwork(ctx, esmeraldaWallet, "mainnet")
+	if !errors.Is(err, config.ErrWrongNetwork) {
+		t.Fatalf("esmeralda wallet, mainnet gateway: error = %v, want ErrWrongNetwork", err)
+	}
+	for _, want := range []string{"esmeralda", "mainnet"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+
+	logBuf.Reset()
+	if err := checkL1WalletNetwork(ctx, esmeraldaWallet, "esmeralda"); err != nil {
+		t.Errorf("esmeralda wallet, esmeralda gateway: error = %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "layer-1 wallet is on esmeralda") {
+		t.Errorf("log %q does not report the wallet's network", logBuf.String())
+	}
+
+	for name, wallet := range map[string]walletAddressesFunc{
+		"not reachable":      walletOn("", errors.New("connection refused")),
+		"could not tell":     walletOn("not-a-tari-address", nil),
+		"could not tell (2)": walletOn("", nil),
+	} {
+		logBuf.Reset()
+		if err := checkL1WalletNetwork(ctx, wallet, "mainnet"); err != nil {
+			t.Errorf("%s: error = %v, want only a warning", name, err)
+		}
+		want := strings.TrimSuffix(name, " (2)")
+		if logged := logBuf.String(); !strings.Contains(logged, "WARNING") || !strings.Contains(logged, want) || !strings.Contains(logged, "mainnet") {
+			t.Errorf("%s: log %q, want a WARNING saying %q and naming the configured network", name, logged, want)
+		}
+	}
+}
+
+// TestPostInvoice_L1WalletOnWrongNetworkIs502 runs POST /invoice through the real
+// layer-1 resolver (newL1AddressResolver) in front of a wallet on esmeralda while the
+// gateway is configured for mainnet: no invoice is created, the store sees 502
+// without detail, and the log names both networks.
 func TestPostInvoice_L1WalletOnWrongNetworkIs502(t *testing.T) {
-	srv := setupTestServer(t, config.CheckNetwork("layer-1 wallet", "esmeralda", "mainnet"))
+	srv := setupTestServerWithResolver(t, newL1AddressResolver(context.Background(), fakeL1WalletOn(t, address.Esmeralda), "mainnet"), nil)
 	logBuf := captureLog(t)
 
 	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-l1-wrong-network", AmountUTari: 1000})
@@ -1208,6 +1378,30 @@ func TestPostInvoice_L1WalletOnWrongNetworkIs502(t *testing.T) {
 		}
 	}
 	verifyNoRowForOrderRef(t, "order-l1-wrong-network")
+}
+
+// TestPostInvoice_L1WalletOnConfiguredNetworkIsAccepted is the other half: through
+// the same real resolver, a wallet on the configured network gets its invoice, with
+// the wallet's one-sided address for the invoice's payment ID.
+func TestPostInvoice_L1WalletOnConfiguredNetworkIsAccepted(t *testing.T) {
+	srv := setupTestServerWithResolver(t, newL1AddressResolver(context.Background(), fakeL1WalletOn(t, address.Esmeralda), "esmeralda"), nil)
+
+	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-l1-right-network", AmountUTari: 1000})
+	resp, err := postInvoice(srv.URL, body)
+	if err != nil {
+		t.Fatalf("POST /invoice: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", resp.StatusCode)
+	}
+	var got invoiceResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if want := testL1Address(t, address.Esmeralda, got.PaymentID); got.Address != want {
+		t.Errorf("Address = %q, want the wallet's esmeralda address for payment ID %s, %q", got.Address, got.PaymentID, want)
+	}
 }
 
 func TestPostInvoice_RetryReturnsSameInvoiceWith200(t *testing.T) {
