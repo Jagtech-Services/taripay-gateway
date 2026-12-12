@@ -333,24 +333,35 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
   The gateway still starts, and layer-1 invoices carry on, but every Ootle poll fails
   with an error that names the account served, the invoices issued for another one
   and what to do: those invoices are held open rather than expired as unpaid, and no
-  Ootle invoices are issued, until the daemon serves their account again or they are
-  closed (cancelled with `POST /invoice/{id}/cancel`, which only works while no
-  payment has been seen for an invoice; one that has received a payment is only
-  released by serving its account again). Once none is open the gateway moves to the
-  new account without a restart. To move to another account, wait until no Ootle
-  invoice is open.
+  Ootle invoices are issued, until the daemon serves their account again. Their
+  payments are then found and the invoices decided as usual, and once none is open
+  the gateway moves to the new account without a restart. To move to another
+  account, wait until no Ootle invoice is open before changing it.
 - Changing `TARIPAY_OOTLE_RESOURCE_ADDRESS` while Ootle invoices are open is treated
   the same way, because polls list outputs in the configured resource only and would
   never see payments to invoices issued in the old one. Each Ootle invoice records the
   resource it is paid in (invoices issued before this was recorded are taken to be in
-  the configured one). Set it back, or wait until no Ootle invoice is open.
+  the configured one). Set it back; the error names the old resource. Waiting does not
+  help: while polls are refused, invoices in the old resource never close by
+  themselves. To move to another resource, wait until no Ootle invoice is open before
+  changing it.
 - Switching Ootle off (unsetting `TARIPAY_OOTLE_WALLETD_URL`) while Ootle invoices are
   open does not expire them unchecked: nothing can show whether they were paid, so
   they are held open past their deadline. The gateway logs a `WARNING` at startup
   naming them, and `GET /health` answers `503` with `ootle_connected: false` until
-  Ootle is configured again (their payments are then found and dated as above) or they
-  are cancelled. Once none is open, `ootle_connected` is left out again. To switch
-  Ootle off, wait until no Ootle invoice is open.
+  Ootle is configured again (their payments are then found and dated as above, and
+  the invoices decided as usual). Once none is open, `ootle_connected` is left out
+  again. To switch Ootle off, wait until no Ootle invoice is open.
+- **In those three cases, restore the setting; do not cancel the invoices to clear
+  the error.** Cancelling them (`POST /invoice/{id}/cancel`) would clear it too, but
+  while nothing can see their payments a cancel always succeeds, even for a customer
+  who has already paid. The store then reads a `cancelled` invoice with nothing
+  received and may bill the order again, and the payment is only reported, as
+  `payment.late` on the cancelled invoice, once the invoices can be checked again
+  (never, if they cannot). Cancel one only if the old setting really cannot be
+  restored (the old daemon or account is lost), and only after checking the Ootle
+  wallet that invoice pays to (its `address`), in the resource it was issued in, for
+  an output carrying its payment ID.
 - Every poll lists all of the account's outputs in the resource; there is no
   incremental query. A response larger than 64 MiB is refused with an error that says
   so.

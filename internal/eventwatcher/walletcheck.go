@@ -304,8 +304,9 @@ func (w *Watcher) WalletCheckedAt(chain string) time.Time {
 //
 // That includes an Ootle invoice when nothing polls the Ootle wallet (Ootle was
 // switched off while the invoice was open): nothing can show it unpaid, so it is
-// held until Ootle is configured again or it is cancelled. The gateway reports
-// such invoices at startup and in GET /health (cmd/gateway's ootleOff).
+// held until Ootle is configured again (or it is closed another way, such as a
+// cancel, which gives up on any payment already made). The gateway reports such
+// invoices at startup and in GET /health (cmd/gateway's ootleOff).
 func (w *Watcher) heldForWallet(chain string, deadline time.Time) bool {
 	if !w.gate.enabled {
 		return false
@@ -632,7 +633,7 @@ func (w *Watcher) waitingFor(chain string) string {
 func (w *Watcher) ootleWaiting(v *walletView) string {
 	switch {
 	case !v.polled:
-		return "Ootle is not configured on this gateway (TARIPAY_OOTLE_WALLETD_URL is not set), so nothing checks the Ootle wallet: configure it again, or cancel the invoices"
+		return "Ootle is not configured on this gateway (TARIPAY_OOTLE_WALLETD_URL is not set), so nothing checks the Ootle wallet: set it again (cancelling the invoices instead gives up on any payment their customers have already made; see the startup WARNING)"
 	case !v.uncountedSince.IsZero():
 		return fmt.Sprintf("Ootle polls complete but have not counted since %s: the wallet daemon has only just answered again, and its polls count once it has answered for %s", v.uncountedSince.UTC().Format(time.RFC3339), v.listLag)
 	case v.completedAt.IsZero():
