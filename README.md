@@ -360,7 +360,8 @@ order that already has one, the store must read the invoice it stored with
   address again, while it is open; `POST /invoice` for the order answers `409` until it
   closes. It may close as `confirmed` (`payment.confirmed`) rather than `expired`
   (`invoice.expired`): read it again once it has closed and apply the rules above. A
-  payment first seen after `expires_at` does not pay
+  payment made after `expires_at` (see *On time* under
+  [Invoice lifecycle](#invoice-lifecycle-and-webhook-events)) does not pay
   the order: the gateway closes the invoice as `expired` and records the payment in the
   same step, so the expired invoice already shows it in `amount_seen_utari` (or
   `amount_received_utari`), and reports it with `payment.late` once it confirms.
@@ -399,7 +400,7 @@ invoice in this form, and a `409` from either `POST` endpoint carries one under
 | `chain` | `l1` or `ootle`. |
 | `status` | `pending`, `seen`, `underpaid`, `confirmed`, `expired` or `cancelled` (see [Invoice lifecycle](#invoice-lifecycle-and-webhook-events)). Invoices created by older versions of the gateway can also be `rejected`, which is closed. Only `confirmed` means paid in full. |
 | `created_at` | When the invoice was created, in RFC 3339 format, in UTC, to the second. |
-| `expires_at` | The deadline for a payment to be first seen, in the same format. It is `TARIPAY_INVOICE_TTL_MINUTES` / `invoice_ttl_minutes` (default 30) minutes after `created_at`. |
+| `expires_at` | The deadline by which a payment must have been made, in the same format: on layer 1 it must be mined by then, and the gateway dates it by its block, however late it learns of it (see *On time* under [Invoice lifecycle](#invoice-lifecycle-and-webhook-events)). It is `TARIPAY_INVOICE_TTL_MINUTES` / `invoice_ttl_minutes` (default 30) minutes after `created_at`. |
 | `confirmed_at` | When the invoice was confirmed, in the same format. The field is left out until then. |
 
 Amounts are JSON integers and can be as large as 9223372036854775807, so read them as
@@ -493,11 +494,12 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
   outputs with a scan it runs once a minute, so it can list an output a while after it
   was sent. The gateway allows two minutes for that:
   - An output first seen by a poll is dated two minutes before the start of the last
-    poll that completed without it, the earliest it can have been sent, so a payment
-    made on time still counts as on time if the daemon had not scanned it yet or
-    polls were failing.
+    poll that counted without it (a poll counts when it completes and started after
+    the daemon had been answering for two minutes; see below), the earliest it can
+    have been sent, so a payment made on time still counts as on time if the daemon
+    had not scanned it yet or polls were failing.
   - An unpaid Ootle invoice is only expired once a poll that started at least two
-    minutes after its deadline has completed.
+    minutes after its deadline has completed and counted.
   - After a poll in which the daemon did not answer (it may have been restarted, and
     a restarted daemon answers before it has finished scanning for what it missed),
     polls count again only once it has answered for two minutes. Until then invoices
@@ -612,8 +614,12 @@ and can be paid again).
   `ootle_connected`, whose messages say how long the failure has lasted, "changes"
   means the reason changes (for example from a stuck wallet to one catching up, or
   from polls failing to polls not counting), not just the time in the message.
-- **On time** means the payment was first *seen* at or before the invoice's
-  `expires_at`. It does not have to be confirmed by then.
+- **On time** means the payment was *made* at or before the invoice's `expires_at`,
+  as the gateway dates it, however late the gateway learns of it: on layer 1 by the
+  block that holds it (so it must be mined by then), on Ootle from the last poll that
+  counted without it (see [Ootle (layer 2) invoices](#ootle-layer-2-invoices)). It
+  does not have to be confirmed by then. The database keeps that date in the
+  `first_seen_at` column of `invoice_transactions`, despite the name.
 - An invoice not paid in full is closed as `expired` once `expires_at` passes. If an
   on-time payment is still waiting to confirm, it stays open for a further grace
   period (`TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES` / `payment_settle_grace_minutes`,
@@ -665,17 +671,18 @@ and can be paid again).
   the payment's live event arrives after the invoice's `expires_at`, it waits for its
   next look at the wallet (within two minutes while the invoice is open) rather than
   dating the payment from the event, whether the invoice is held or kept open by the
-  settle grace period. A payment first seen after the deadline
+  settle grace period. A payment made after the deadline
   does not close a held invoice either: it is recorded, and reported as late or as an
   overpayment, only once the invoice has been decided. If the invoice is then expired
   (or cancelled), the payment is recorded in the same step, so `invoice.expired`
   carries any confirmed amount and the closed invoice shows the payment in
   `amount_seen_utari` or `amount_received_utari` from the moment it closes. The one-minute margin, the two-minute
   settle time, the 20-minute stuck limit, the 10-block catch-up allowance and the
-  40-minute health limit are provisional. An invoice that is held is still `pending`
-  with an `expires_at` in the past, and a payment made on time may still confirm it: the
-  store must not bill the order again until it is `expired` (`POST /invoice` for the
-  order answers `409` until then; see
+  40-minute health limit are provisional. An invoice that is held keeps its status
+  (usually `pending`; it can also be `seen` or `underpaid`) with an `expires_at` in the
+  past, and a payment made on time may still confirm it: the store must not bill the
+  order again until it has closed (for a `pending` one, `POST /invoice` for the order
+  answers `409` until then; see
   [Retries and billing an order again](#retries-and-billing-an-order-again)).
 - Money that arrives on a closed invoice never changes its status. It is still added
   to `amount_received_utari` and reported, so the merchant can decide what to do.
