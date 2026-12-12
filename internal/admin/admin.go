@@ -1,6 +1,6 @@
 // Package admin implements Phase 1b's HTMX admin UI: a wallet-health + recent-
-// activity dashboard, a filterable invoice list, and a webhook-delivery log with a
-// manual retry action.
+// activity dashboard, a filterable invoice list, and a filterable, paged
+// webhook-delivery log with a manual retry action.
 //
 // Same net/http + html/template + HTMX-via-CDN-script conventions as
 // go-tari-ootle-explorer's internal/server (see that package's server.go/
@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -71,12 +72,15 @@ type Server struct {
 	// row's own CallbackURL column at the time it was first created. If an operator
 	// rotates TARIPAY_WEBHOOK_CALLBACK_URL (domain decommissioned, staging URL
 	// misconfigured, etc.), a retry on an old row must follow the rotation, not
-	// silently re-deliver signed payment data to a stale destination.
+	// silently re-deliver signed payment data to a stale destination. The webhook
+	// worker does the same (webhook.Worker.WithCallbackURL). Empty means webhook
+	// delivery is off, and a retry sends nothing.
 	callbackURL string
 
 	dashboardTmpl  *template.Template
 	invoicesTmpl   *template.Template
 	deliveriesTmpl *template.Template
+	webhooksTmpl   *template.Template
 }
 
 // New parses the embedded templates and constructs a Server. Returns an error if the
@@ -87,7 +91,7 @@ type Server struct {
 // — see Server.callbackURL's doc comment for why the retry route needs it threaded in
 // here rather than reading it off the delivery row being retried.
 func New(invoiceStore *invoice.Store, webhookStore *webhook.Store, sender webhook.SenderInterface, identify IdentifyFunc, getBalances GetBalancesFunc, callbackURL string) (*Server, error) {
-	dashboardTmpl, err := template.New("layout.html").ParseFS(templateFS, "templates/layout.html", "templates/dashboard.html", "templates/deliveries_panel.html")
+	dashboardTmpl, err := template.New("layout.html").ParseFS(templateFS, "templates/layout.html", "templates/dashboard.html", "templates/deliveries_panel.html", "templates/delivery_table.html")
 	if err != nil {
 		return nil, fmt.Errorf("admin: parse dashboard templates: %w", err)
 	}
@@ -95,9 +99,13 @@ func New(invoiceStore *invoice.Store, webhookStore *webhook.Store, sender webhoo
 	if err != nil {
 		return nil, fmt.Errorf("admin: parse invoices templates: %w", err)
 	}
-	deliveriesTmpl, err := template.New("deliveries-only").ParseFS(templateFS, "templates/deliveries_panel.html")
+	deliveriesTmpl, err := template.New("deliveries-only").ParseFS(templateFS, "templates/deliveries_panel.html", "templates/delivery_table.html")
 	if err != nil {
 		return nil, fmt.Errorf("admin: parse deliveries panel template: %w", err)
+	}
+	webhooksTmpl, err := template.New("layout.html").ParseFS(templateFS, "templates/layout.html", "templates/webhooks_list.html", "templates/delivery_table.html")
+	if err != nil {
+		return nil, fmt.Errorf("admin: parse webhooks templates: %w", err)
 	}
 
 	return &Server{
@@ -110,11 +118,13 @@ func New(invoiceStore *invoice.Store, webhookStore *webhook.Store, sender webhoo
 		dashboardTmpl:  dashboardTmpl,
 		invoicesTmpl:   invoicesTmpl,
 		deliveriesTmpl: deliveriesTmpl,
+		webhooksTmpl:   webhooksTmpl,
 	}, nil
 }
 
-// RegisterRoutes registers every admin route (GET /admin, GET /admin/invoices, POST
-// /admin/webhooks/{id}/retry) onto mux, each wrapped in requireAuth(authToken, ...) —
+// RegisterRoutes registers every admin route (GET /admin, GET /admin/invoices, GET
+// /admin/webhooks, POST /admin/webhooks/{id}/retry) onto mux, each wrapped in
+// requireAuth(authToken, ...) —
 // the S1/I19 admin-auth fix (task brief "fix C2 and add auth", part 2). Every admin
 // route goes through this same wrapping, with no exceptions (including the retry
 // POST route, which is the one most likely to get missed in a quick fix).
@@ -133,6 +143,7 @@ func New(invoiceStore *invoice.Store, webhookStore *webhook.Store, sender webhoo
 func (s *Server) RegisterRoutes(mux *http.ServeMux, authToken string) {
 	mux.Handle("GET /admin", requireAuth(authToken, http.HandlerFunc(s.handleDashboard)))
 	mux.Handle("GET /admin/invoices", requireAuth(authToken, http.HandlerFunc(s.handleInvoices)))
+	mux.Handle("GET /admin/webhooks", requireAuth(authToken, http.HandlerFunc(s.handleWebhooks)))
 	mux.Handle("POST /admin/webhooks/{id}/retry", crossOriginProtection(requireAuth(authToken, http.HandlerFunc(s.handleWebhookRetry))))
 
 	// GET /admin/static/htmx.min.js is deliberately NOT wrapped in
@@ -211,10 +222,47 @@ func toInvoiceViews(invoices []*invoice.Invoice) []invoiceView {
 
 type deliveryView struct {
 	*webhook.Delivery
+	now time.Time
+
+	// RetryURL is where the row's Retry button posts, and RetryTarget the element
+	// the response replaces: the dashboard panel, or the webhook list page's list.
+	RetryURL    string
+	RetryTarget string
 }
 
 func (d deliveryView) CreatedAtDisplay() string {
 	return d.CreatedAt.UTC().Format("2006-01-02 15:04:05 UTC")
+}
+
+// EventDisplay is the payload's event, e.g. "payment.confirmed".
+func (d deliveryView) EventDisplay() string {
+	if event := d.Event(); event != "" {
+		return event
+	}
+	return "-"
+}
+
+// StatusDisplay is the status, marked when the worker has given up on the delivery.
+func (d deliveryView) StatusDisplay() string {
+	if d.RetriesExhausted(d.now) {
+		return d.Status + " (abandoned)"
+	}
+	return d.Status
+}
+
+// NextAttemptDisplay says when the worker will next try the delivery, if it will.
+// "due" means as soon as no earlier delivery for the same invoice is waiting.
+func (d deliveryView) NextAttemptDisplay() string {
+	switch {
+	case d.Status != webhook.StatusPending && d.Status != webhook.StatusFailed:
+		return "-"
+	case d.RetriesExhausted(d.now):
+		return "none (retry by hand)"
+	case !d.NextAttemptAt.After(d.now):
+		return "due"
+	default:
+		return d.NextAttemptAt.UTC().Format("2006-01-02 15:04:05 UTC")
+	}
 }
 
 func (d deliveryView) ResponseCodeDisplay() string {
@@ -231,19 +279,42 @@ func (d deliveryView) LastErrorDisplay() string {
 	return *d.LastError
 }
 
-// IsFailed controls whether the retry button is shown for this row — only failed
-// deliveries are retryable via the admin UI; pending/delivered rows have no action.
-func (d deliveryView) IsFailed() bool {
-	return d.Status == webhook.StatusFailed
+// CanRetry controls whether the retry button is shown for this row: every failed
+// delivery, and a pending one the worker will not get to by itself in time — past
+// its retry window (for example one held back behind an earlier delivery for the
+// same invoice) or abandoned. A delivered row, or a pending one the worker is about
+// to send, has no action.
+func (d deliveryView) CanRetry() bool {
+	switch d.Status {
+	case webhook.StatusFailed:
+		return true
+	case webhook.StatusPending:
+		return d.PastRetryWindow(d.now) || d.RetriesExhausted(d.now)
+	default:
+		return false
+	}
 }
 
-func toDeliveryViews(deliveries []*webhook.Delivery) []deliveryView {
+// toDeliveryViews adapts deliveries for display. retryQuery is added to each Retry
+// button's URL, and retryTarget is the element its response replaces.
+func toDeliveryViews(deliveries []*webhook.Delivery, now time.Time, retryTarget, retryQuery string) []deliveryView {
 	out := make([]deliveryView, len(deliveries))
 	for i, d := range deliveries {
-		out[i] = deliveryView{d}
+		retryURL := "/admin/webhooks/" + d.ID.String() + "/retry"
+		if retryQuery != "" {
+			retryURL += "?" + retryQuery
+		}
+		out[i] = deliveryView{Delivery: d, now: now, RetryURL: retryURL, RetryTarget: retryTarget}
 	}
 	return out
 }
+
+// Retry targets: the dashboard's deliveries panel and the webhook list page's list.
+// Each is the id of the element the matching template renders.
+const (
+	panelRetryTarget = "#webhook-deliveries"
+	listRetryTarget  = "#webhook-list"
+)
 
 // identityView/balanceView adapt the raw wallet gRPC response types for template
 // display (hex-encoding the raw public-key/node-id byte slices).
@@ -265,13 +336,14 @@ type balanceView struct {
 // doc comment) so the shared "deliveries" template block renders identically whether
 // invoked as part of the full dashboard or standalone from the retry route.
 type dashboardData struct {
-	WalletError  string
-	Identity     identityView
-	Balance      balanceView
-	Invoices     []invoiceView
-	Deliveries   []deliveryView
-	Flash        string
-	FlashIsError bool
+	WalletError    string
+	Identity       identityView
+	Balance        balanceView
+	Invoices       []invoiceView
+	Deliveries     []deliveryView
+	AbandonedCount int
+	Flash          string
+	FlashIsError   bool
 }
 
 // logAndCorrelate logs the full detail of a server-side failure (context describes
@@ -333,16 +405,33 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		data.Invoices = toInvoiceViews(invoices)
 	}
 
-	deliveries, err := s.webhookStore.ListRecent(r.Context(), DashboardDeliveryLimit)
+	panel, err := s.loadDeliveriesPanel(r.Context())
 	if err != nil {
 		log.Printf("admin: dashboard: list deliveries: %v", err)
-	} else {
-		data.Deliveries = toDeliveryViews(deliveries)
 	}
+	data.Deliveries, data.AbandonedCount = panel.Deliveries, panel.AbandonedCount
 
 	if err := s.dashboardTmpl.Execute(w, data); err != nil {
 		log.Printf("admin: render dashboard: %v", err)
 	}
+}
+
+// loadDeliveriesPanel loads the dashboard's deliveries panel: the newest
+// DashboardDeliveryLimit deliveries, and how many deliveries have been abandoned. A
+// failure to count is logged and shows as none; a failure to list is returned.
+func (s *Server) loadDeliveriesPanel(ctx context.Context) (deliveriesPanelData, error) {
+	var data deliveriesPanelData
+	if n, err := s.webhookStore.CountAbandoned(ctx); err != nil {
+		log.Printf("admin: count abandoned deliveries: %v", err)
+	} else {
+		data.AbandonedCount = n
+	}
+	deliveries, err := s.webhookStore.ListRecent(ctx, DashboardDeliveryLimit)
+	if err != nil {
+		return data, err
+	}
+	data.Deliveries = toDeliveryViews(deliveries, time.Now(), panelRetryTarget, "")
+	return data, nil
 }
 
 // invoicesData is the template context for GET /admin/invoices.
@@ -358,6 +447,21 @@ type invoicesData struct {
 const InvoicesPageSize = 50
 
 func invoicesPageURL(status string, page int) string {
+	return pageURL("/admin/invoices", status, page)
+}
+
+// pageURL is the URL of one page of a list at path, filtered by status.
+func pageURL(path, status string, page int) string {
+	q := pageQuery(status, page)
+	if len(q) == 0 {
+		return path
+	}
+	return path + "?" + q.Encode()
+}
+
+// pageQuery is the query string naming one page of a list filtered by status. The
+// first page and "no filter" are left out.
+func pageQuery(status string, page int) url.Values {
 	q := url.Values{}
 	if status != "" {
 		q.Set("status", status)
@@ -365,10 +469,16 @@ func invoicesPageURL(status string, page int) string {
 	if page > 1 {
 		q.Set("page", strconv.Itoa(page))
 	}
-	if len(q) == 0 {
-		return "/admin/invoices"
+	return q
+}
+
+// parsePage reads a ?page= value; anything that is not a page number is page 1.
+func parsePage(raw string) int {
+	page, err := strconv.Atoi(raw)
+	if err != nil || page < 1 {
+		return 1
 	}
-	return "/admin/invoices?" + q.Encode()
+	return page
 }
 
 // handleInvoices serves GET /admin/invoices: the full invoice list, optionally
@@ -378,11 +488,7 @@ func invoicesPageURL(status string, page int) string {
 // (but still 200) list is friendlier for this internal ops tool.
 func (s *Server) handleInvoices(w http.ResponseWriter, r *http.Request) {
 	status := r.URL.Query().Get("status")
-
-	page, err := strconv.Atoi(r.URL.Query().Get("page"))
-	if err != nil || page < 1 {
-		page = 1
-	}
+	page := parsePage(r.URL.Query().Get("page"))
 
 	// One row more than a page, to learn whether there is a next page.
 	invoices, err := s.invoiceStore.ListPage(r.Context(), status, InvoicesPageSize+1, (page-1)*InvoicesPageSize)
@@ -406,20 +512,87 @@ func (s *Server) handleInvoices(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// deliveriesPanelData is the template context for the standalone "deliveries" block,
-// both as this route's direct HTMX-swap response and as embedded ({{template
-// "deliveries" .}}) content inside dashboardData above.
-type deliveriesPanelData struct {
+// WebhooksPageSize is how many deliveries one page of GET /admin/webhooks shows: the
+// same as InvoicesPageSize, a display choice rather than a policy.
+const WebhooksPageSize = 50
+
+// webhooksData is the template context for GET /admin/webhooks, and for its
+// "webhook-list" block on its own (the retry route's response on that page).
+type webhooksData struct {
 	Deliveries   []deliveryView
+	StatusFilter string
+	Page         int
+	PrevURL      string // empty on the first page
+	NextURL      string // empty on the last page
+	DeliveryOn   bool   // a callback URL is configured
+	RetryWindow  string // e.g. "24 hours"
 	Flash        string
 	FlashIsError bool
 }
 
+// handleWebhooks serves GET /admin/webhooks: every webhook delivery, newest first, a
+// page at a time, optionally filtered by ?status= (pending, failed, delivered, or
+// abandoned: the ones the worker has given up on). Like GET /admin/invoices, an
+// unrecognised status matches nothing rather than being rejected. Every failed row,
+// and every pending row past its retry window, has a Retry button.
+func (s *Server) handleWebhooks(w http.ResponseWriter, r *http.Request) {
+	data, err := s.loadWebhookList(r.Context(), r.URL.Query().Get("status"), parsePage(r.URL.Query().Get("page")))
+	if err != nil {
+		http.Error(w, "failed to load webhook deliveries", http.StatusInternalServerError)
+		log.Printf("admin: list webhook deliveries: %v", err)
+		return
+	}
+	if err := s.webhooksTmpl.Execute(w, data); err != nil {
+		log.Printf("admin: render webhook deliveries: %v", err)
+	}
+}
+
+// loadWebhookList loads one page of the webhook list.
+func (s *Server) loadWebhookList(ctx context.Context, status string, page int) (webhooksData, error) {
+	// One row more than a page, to learn whether there is a next page.
+	deliveries, err := s.webhookStore.ListPage(ctx, status, WebhooksPageSize+1, (page-1)*WebhooksPageSize)
+	if err != nil {
+		return webhooksData{}, fmt.Errorf("status %q, page %d: %w", status, page, err)
+	}
+
+	data := webhooksData{
+		StatusFilter: status,
+		Page:         page,
+		DeliveryOn:   s.callbackURL != "",
+		RetryWindow:  fmt.Sprintf("%g hours", webhook.DefaultRetryMaxAge.Hours()),
+	}
+	if len(deliveries) > WebhooksPageSize {
+		deliveries = deliveries[:WebhooksPageSize]
+		data.NextURL = pageURL("/admin/webhooks", status, page+1)
+	}
+	if page > 1 {
+		data.PrevURL = pageURL("/admin/webhooks", status, page-1)
+	}
+	// A Retry button on this page re-renders this page's list, so its URL says
+	// which page that is.
+	q := pageQuery(status, page)
+	q.Set("view", "list")
+	data.Deliveries = toDeliveryViews(deliveries, time.Now(), listRetryTarget, q.Encode())
+	return data, nil
+}
+
+// deliveriesPanelData is the template context for the standalone "deliveries" block,
+// both as this route's direct HTMX-swap response and as embedded ({{template
+// "deliveries" .}}) content inside dashboardData above.
+type deliveriesPanelData struct {
+	Deliveries     []deliveryView
+	AbandonedCount int
+	Flash          string
+	FlashIsError   bool
+}
+
 // handleWebhookRetry serves POST /admin/webhooks/{id}/retry: re-sends a specific
 // webhook delivery (fetch it, re-Send via webhook.Attempt, which updates its record),
-// then re-renders the deliveries panel (with a flash message describing the retry's
-// outcome) as an HTMX-swappable fragment — this is the mechanism the admin UI's retry
-// button calls (hx-post + hx-target="#webhook-deliveries" + hx-swap="outerHTML").
+// then re-renders, with a flash message describing the retry's outcome, the part of
+// the page the button was on, as an HTMX-swappable fragment: the dashboard's
+// deliveries panel (hx-target="#webhook-deliveries"), or, when the request carries
+// ?view=list (with the list's status and page), that page of the webhook list
+// (hx-target="#webhook-list").
 func (s *Server) handleWebhookRetry(w http.ResponseWriter, r *http.Request) {
 	idStr := r.PathValue("id")
 	id, err := uuid.Parse(idStr)
@@ -454,14 +627,28 @@ func (s *Server) handleWebhookRetry(w http.ResponseWriter, r *http.Request) {
 
 	flash, flashIsError := s.retryAndDescribe(r.Context(), delivery)
 
-	deliveries, err := s.webhookStore.ListRecent(r.Context(), DashboardDeliveryLimit)
+	q := r.URL.Query()
+	if q.Get("view") == "list" {
+		data, err := s.loadWebhookList(r.Context(), q.Get("status"), parsePage(q.Get("page")))
+		if err != nil {
+			http.Error(w, "failed to reload webhook deliveries", http.StatusInternalServerError)
+			log.Printf("admin: retry: reload webhook list: %v", err)
+			return
+		}
+		data.Flash, data.FlashIsError = flash, flashIsError
+		if err := s.webhooksTmpl.ExecuteTemplate(w, "webhook-list", data); err != nil {
+			log.Printf("admin: render webhook list: %v", err)
+		}
+		return
+	}
+
+	data, err := s.loadDeliveriesPanel(r.Context())
 	if err != nil {
 		http.Error(w, "failed to reload webhook deliveries", http.StatusInternalServerError)
 		log.Printf("admin: retry: reload deliveries: %v", err)
 		return
 	}
-
-	data := deliveriesPanelData{Deliveries: toDeliveryViews(deliveries), Flash: flash, FlashIsError: flashIsError}
+	data.Flash, data.FlashIsError = flash, flashIsError
 	if err := s.deliveriesTmpl.ExecuteTemplate(w, "deliveries", data); err != nil {
 		log.Printf("admin: render deliveries panel: %v", err)
 	}
@@ -471,20 +658,18 @@ func (s *Server) handleWebhookRetry(w http.ResponseWriter, r *http.Request) {
 // human-readable flash message describing the outcome (and whether it should render
 // as an error banner).
 //
-// I2 security-boundaries fix (task brief part 2): the delivery passed to
-// webhook.Attempt is a shallow copy of delivery with CallbackURL overridden to
-// s.callbackURL (the CURRENTLY configured webhook callback URL — see Server.callbackURL's
-// doc comment), not the URL frozen in the row at creation time. webhook.Attempt never
-// persists CallbackURL back to the store (see that function's own Store.MarkDelivered/
-// MarkFailed calls, neither of which touches that column), so this override only
-// affects where THIS attempt's HTTP POST goes, not the delivery row's stored history.
+// I2 security-boundaries fix (task brief part 2): the attempt goes to s.callbackURL
+// (the CURRENTLY configured webhook callback URL — see Server.callbackURL's doc
+// comment), not the URL frozen in the row at creation time, which is left as it was.
+// With no callback URL configured nothing is sent.
 func (s *Server) retryAndDescribe(ctx context.Context, delivery *webhook.Delivery) (flash string, flashIsError bool) {
-	retryTarget := *delivery
-	retryTarget.CallbackURL = s.callbackURL
-
-	if err := webhook.Attempt(ctx, s.webhookStore, s.sender, &retryTarget); err != nil {
-		log.Printf("admin: retry: attempt bookkeeping for delivery %s: %v", delivery.ID, err)
-		return fmt.Sprintf("Retry attempted for delivery %s, but recording the result failed: %v", delivery.ID, err), true
+	err := webhook.Attempt(ctx, s.webhookStore, s.sender, delivery, s.callbackURL)
+	if errors.Is(err, webhook.ErrNoCallbackURL) {
+		return fmt.Sprintf("Nothing was sent for delivery %s: webhook delivery is off because no callback URL is configured (TARIPAY_WEBHOOK_CALLBACK_URL).", delivery.ID), true
+	}
+	if err != nil {
+		cid := logAndCorrelate(fmt.Sprintf("retry: attempt bookkeeping for delivery %s", delivery.ID), err)
+		return fmt.Sprintf("Retry attempted for delivery %s, but recording the result failed — see server logs (correlation_id: %s)", delivery.ID, cid), true
 	}
 
 	updated, err := s.webhookStore.GetByID(ctx, delivery.ID)

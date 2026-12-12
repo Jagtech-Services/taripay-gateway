@@ -18,7 +18,7 @@ const bearerPrefix = "Bearer "
 // admin-auth fix (task brief "fix C2 and add auth", part 2). This is the
 // simplest-correct fix for a self-hosted-per-merchant single-tenant service (per the
 // brief's design decision): one shared secret gates every admin route
-// (/admin, /admin/invoices, /admin/webhooks/{id}/retry), NOT the merchant-facing
+// (/admin, /admin/invoices, /admin/webhooks, /admin/webhooks/{id}/retry), NOT the merchant-facing
 // /invoice API, which the cart plugin must keep calling without a shared secret
 // (out of scope here, see the brief).
 //

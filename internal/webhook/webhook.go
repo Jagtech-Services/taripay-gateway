@@ -4,9 +4,9 @@
 // callback URL).
 //
 // Store and Sender are deliberately separate: Store is pure persistence (no network
-// calls), Sender is pure network (no persistence) — internal/eventwatcher and
-// cmd/gateway's admin retry route both compose the two via the Attempt helper below
-// rather than either type reaching into the other.
+// calls), Sender is pure network (no persistence) — the Worker and the admin UI's
+// retry route (through the Attempt helper) compose the two rather than either type
+// reaching into the other.
 package webhook
 
 import (
@@ -21,6 +21,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,6 +33,10 @@ import (
 // ErrNotFound is returned by GetByID when no matching delivery row exists.
 var ErrNotFound = errors.New("webhook: not found")
 
+// ErrNoCallbackURL is returned by Attempt when no callback URL is configured:
+// webhook delivery is switched off, so nothing is sent and nothing is recorded.
+var ErrNoCallbackURL = errors.New("webhook: no callback URL is configured")
+
 // Status values for the webhook_deliveries.status column.
 const (
 	StatusPending   = "pending"
@@ -40,10 +45,15 @@ const (
 )
 
 // Delivery mirrors the `webhook_deliveries` table (see
-// internal/db/migrations/0002_webhook_deliveries.up.sql).
+// internal/db/migrations/0002_webhook_deliveries.up.sql and
+// 0006_webhook_delivery_queue.up.sql).
 type Delivery struct {
-	ID           uuid.UUID
-	InvoiceID    uuid.UUID
+	ID        uuid.UUID
+	InvoiceID uuid.UUID
+	// CallbackURL is the callback URL that was configured when the webhook was
+	// queued. It is kept as history only: every attempt goes to the callback URL
+	// configured at the time of the attempt (see Worker.WithCallbackURL and
+	// Attempt).
 	CallbackURL  string
 	Payload      []byte
 	Status       string
@@ -52,44 +62,104 @@ type Delivery struct {
 	ResponseCode *int
 	CreatedAt    time.Time
 	DeliveredAt  *time.Time
+	// NextAttemptAt is when the delivery may next be attempted: the end of its
+	// retry backoff, or of the lease of an attempt in flight.
+	NextAttemptAt time.Time
 }
 
-// Payload is the JSON body shape POSTed to a merchant's webhook callback URL, per the
-// task brief's "Webhook payload JSON shape" spec. Event distinguishes what triggered
-// this particular delivery (the Event* constants in internal/eventwatcher, e.g.
-// "payment.seen", "payment.confirmed", "invoice.expired") since a merchant receives
-// several webhooks for one invoice over its life. TxID is empty for events not
-// caused by a transaction ("invoice.expired").
+// Event returns the payload's "event" value (for example "payment.confirmed"), or
+// "" if the payload has none.
+func (d *Delivery) Event() string {
+	var p struct {
+		Event string `json:"event"`
+	}
+	if err := json.Unmarshal(d.Payload, &p); err != nil {
+		return ""
+	}
+	return p.Event
+}
+
+// PastRetryWindow reports whether the delivery is older than the retry window
+// (DefaultRetryMaxAge) at now.
+func (d *Delivery) PastRetryWindow(now time.Time) bool {
+	return !now.Before(d.CreatedAt.Add(DefaultRetryMaxAge))
+}
+
+// RetriesExhausted reports whether the worker has given up on the delivery: it has
+// not been delivered, it has been attempted, and it will not be attempted again
+// automatically, because it has used DefaultRetryMaxAttempts or because its next
+// attempt could only come after the retry window has closed. Such a delivery can
+// still be retried by hand from the admin UI. A delivery that has never been
+// attempted is never exhausted: it always gets a first attempt (see ClaimNext).
+//
+// This is the same rule as ListPage's FilterAbandoned. The worker logs a warning
+// at the attempt that makes it true.
+func (d *Delivery) RetriesExhausted(now time.Time) bool {
+	if (d.Status != StatusPending && d.Status != StatusFailed) || d.Attempts == 0 {
+		return false
+	}
+	deadline := d.CreatedAt.Add(DefaultRetryMaxAge)
+	return d.Attempts >= DefaultRetryMaxAttempts || !now.Before(deadline) || !d.NextAttemptAt.Before(deadline)
+}
+
+// ValidateCallbackURL checks that raw is usable as a webhook callback URL: an
+// absolute http:// or https:// URL with a host. A value such as
+// "shop.example/webhook" (no scheme) would make every send fail. The error never
+// repeats raw, which may carry credentials.
+func ValidateCallbackURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("is not a valid URL: %v", withoutURL(err))
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("must be an absolute URL starting with https:// or http:// (got scheme %q)", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return errors.New("must include a host name, for example https://shop.example/webhook")
+	}
+	return nil
+}
+
+// Payload is the JSON body POSTed to the merchant's webhook callback URL. Event
+// distinguishes what triggered this particular delivery (the Event* constants in
+// internal/eventwatcher, e.g. "payment.seen", "payment.confirmed",
+// "invoice.expired") since a merchant receives several webhooks for one invoice
+// over its life.
+//
+// No field has omitempty, so every webhook has the same shape: a field that does
+// not apply to an event is an empty string or zero. The field names are part of
+// the contract with store plugins and are documented in the README;
+// TestPayload_FieldNames pins them.
 type Payload struct {
 	InvoiceID   string `json:"invoice_id"`
 	PaymentID   string `json:"payment_id"`
 	OrderRef    string `json:"order_ref"`
 	Status      string `json:"status"`
 	AmountUTari uint64 `json:"amount_utari"`
-	TxID        string `json:"tx_id"`
-	ConfirmedAt string `json:"confirmed_at,omitempty"`
+	// TxID is the transaction that caused the event; empty for events not caused
+	// by a transaction ("invoice.expired", "invoice.cancelled").
+	TxID string `json:"tx_id"`
+	// ConfirmedAt is when the invoice was confirmed (RFC 3339). It is set on the
+	// event that confirmed the invoice and empty on every other event.
+	ConfirmedAt string `json:"confirmed_at"`
 	Event       string `json:"event"`
 
 	// Chain is the network the invoice is paid on: "l1" or "ootle".
-	Chain string `json:"chain,omitempty"`
+	Chain string `json:"chain"`
 
-	// AmountReceivedUTari is a C2-fix addition (task brief "fix C2 and add
-	// auth", part 1): the cumulative amount actually received so far for this
-	// invoice (invoice.Invoice.AmountReceivedUTari at the time this webhook
-	// fired), alongside AmountUTari above which remains the *invoiced* amount.
-	// Only meaningfully populated for "payment.underpaid" (and any subsequent
-	// "payment.confirmed" that followed an underpayment) — it lets the
-	// merchant's plugin show both numbers (invoiced vs. received) rather than
-	// just "something went wrong".
-	AmountReceivedUTari uint64 `json:"amount_received_utari,omitempty"`
+	// AmountReceivedUTari is the cumulative confirmed amount received so far for
+	// this invoice (invoice.Invoice.AmountReceivedUTari when the webhook was
+	// queued), alongside AmountUTari above, which remains the *invoiced* amount.
+	// It is 0, and still present, until a confirmed payment has been received.
+	AmountReceivedUTari uint64 `json:"amount_received_utari"`
 
 	// DeliveryID identifies this webhook. It is the same on every retry of the
 	// same webhook, and it is inside the signed body, so a receiver can use it to
 	// ignore a webhook it has already processed (retries, or a replayed request).
-	DeliveryID string `json:"delivery_id,omitempty"`
+	DeliveryID string `json:"delivery_id"`
 	// CreatedAt is when the event happened (RFC 3339, UTC) — not when this
 	// particular attempt was sent.
-	CreatedAt string `json:"created_at,omitempty"`
+	CreatedAt string `json:"created_at"`
 }
 
 // Store wraps a *pgxpool.Pool with this package's webhook-delivery persistence
@@ -190,11 +260,14 @@ func insertDelivery(ctx context.Context, db execer, d *Delivery) error {
 	return nil
 }
 
+// deliveryColumns is the column list scanDelivery expects, in its order.
+const deliveryColumns = `id, invoice_id, callback_url, payload, status, attempts, last_error, response_code, created_at, delivered_at, next_attempt_at`
+
 // GetByID looks up a delivery by its primary key. Returns ErrNotFound if no such row
 // exists.
 func (s *Store) GetByID(ctx context.Context, id uuid.UUID) (*Delivery, error) {
 	row := s.db.QueryRow(ctx, `
-		SELECT id, invoice_id, callback_url, payload, status, attempts, last_error, response_code, created_at, delivered_at
+		SELECT `+deliveryColumns+`
 		FROM webhook_deliveries WHERE id = $1
 	`, id)
 	return scanDelivery(row)
@@ -204,7 +277,7 @@ func (s *Store) GetByID(ctx context.Context, id uuid.UUID) (*Delivery, error) {
 // limit rows.
 func (s *Store) ListRecent(ctx context.Context, limit int) ([]*Delivery, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT id, invoice_id, callback_url, payload, status, attempts, last_error, response_code, created_at, delivered_at
+		SELECT `+deliveryColumns+`
 		FROM webhook_deliveries
 		ORDER BY created_at DESC
 		LIMIT $1
@@ -212,8 +285,70 @@ func (s *Store) ListRecent(ctx context.Context, limit int) ([]*Delivery, error) 
 	if err != nil {
 		return nil, fmt.Errorf("webhook: list recent: %w", err)
 	}
-	defer rows.Close()
+	return collectDeliveries(rows, "list recent")
+}
 
+// FilterAbandoned is a ListPage filter, alongside the Status values: deliveries
+// the worker has given up on (see Delivery.RetriesExhausted).
+const FilterAbandoned = "abandoned"
+
+// abandonedWhere is the SQL condition that selects abandoned deliveries, the same
+// rule as Delivery.RetriesExhausted (keep the two in step). Its placeholders are $1
+// to $4, filled by abandonedArgs.
+const abandonedWhere = `status IN ($1, $2) AND attempts > 0 AND (
+	attempts >= $3
+	OR created_at + make_interval(secs => $4::float8) <= now()
+	OR next_attempt_at >= created_at + make_interval(secs => $4::float8))`
+
+func abandonedArgs() []any {
+	return []any{StatusPending, StatusFailed, DefaultRetryMaxAttempts, DefaultRetryMaxAge.Seconds()}
+}
+
+// CountAbandoned returns how many deliveries have been abandoned (see
+// FilterAbandoned).
+func (s *Store) CountAbandoned(ctx context.Context) (int, error) {
+	var n int
+	if err := s.db.QueryRow(ctx, `SELECT count(*) FROM webhook_deliveries WHERE `+abandonedWhere, abandonedArgs()...).Scan(&n); err != nil {
+		return 0, fmt.Errorf("webhook: count abandoned: %w", err)
+	}
+	return n, nil
+}
+
+// ListPage returns one page of deliveries, newest first. filter is "" (every
+// delivery), one of the Status values, or FilterAbandoned. Any other filter value
+// matches nothing, like invoice.Store.ListPage's status filter. limit <= 0 means
+// no limit.
+func (s *Store) ListPage(ctx context.Context, filter string, limit, offset int) ([]*Delivery, error) {
+	query := `SELECT ` + deliveryColumns + ` FROM webhook_deliveries`
+	var args []any
+	switch filter {
+	case "":
+	case FilterAbandoned:
+		args = abandonedArgs()
+		query += ` WHERE ` + abandonedWhere
+	default:
+		args = append(args, filter)
+		query += ` WHERE status = $1`
+	}
+	query += ` ORDER BY created_at DESC, seq DESC`
+	if limit > 0 {
+		args = append(args, limit)
+		query += fmt.Sprintf(" LIMIT $%d", len(args))
+	}
+	if offset > 0 {
+		args = append(args, offset)
+		query += fmt.Sprintf(" OFFSET $%d", len(args))
+	}
+
+	rows, err := s.db.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("webhook: list page: %w", err)
+	}
+	return collectDeliveries(rows, "list page")
+}
+
+func collectDeliveries(rows pgx.Rows, what string) ([]*Delivery, error) {
+	defer rows.Close()
 	var out []*Delivery
 	for rows.Next() {
 		d, err := scanDelivery(rows)
@@ -223,7 +358,7 @@ func (s *Store) ListRecent(ctx context.Context, limit int) ([]*Delivery, error) 
 		out = append(out, d)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("webhook: list recent: rows: %w", err)
+		return nil, fmt.Errorf("webhook: %s: rows: %w", what, err)
 	}
 	return out, nil
 }
@@ -250,35 +385,51 @@ func (s *Store) MarkDelivered(ctx context.Context, id uuid.UUID, responseCode in
 // never got a response at all, e.g. connection refused). delivered_at is left NULL.
 // Returns ErrNotFound if no such row exists.
 func (s *Store) MarkFailed(ctx context.Context, id uuid.UUID, statusCode *int, errMsg string) error {
-	tag, err := s.db.Exec(ctx, `
+	_, err := s.markFailed(ctx, id, statusCode, errMsg)
+	return err
+}
+
+// markFailed is MarkFailed, also returning the delivery's new next_attempt_at (when
+// its retry backoff ends).
+func (s *Store) markFailed(ctx context.Context, id uuid.UUID, statusCode *int, errMsg string) (time.Time, error) {
+	var nextAttemptAt time.Time
+	err := s.db.QueryRow(ctx, `
 		UPDATE webhook_deliveries
 		SET status = $2, response_code = $3, last_error = $4,
 		    next_attempt_at = now() + make_interval(secs => LEAST($6::float8, $5::float8 * power(2, GREATEST(attempts - 1, 0))))
 		WHERE id = $1
-	`, id, StatusFailed, statusCode, errMsg, RetryBackoffBase.Seconds(), RetryBackoffMax.Seconds())
+		RETURNING next_attempt_at
+	`, id, StatusFailed, statusCode, errMsg, RetryBackoffBase.Seconds(), RetryBackoffMax.Seconds()).Scan(&nextAttemptAt)
 	if err != nil {
-		return fmt.Errorf("webhook: mark failed: %w", err)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return time.Time{}, ErrNotFound
+		}
+		return time.Time{}, fmt.Errorf("webhook: mark failed: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return nextAttemptAt, nil
 }
 
 // IncrementAttempts bumps a delivery's attempts counter by one. Called once per send
 // attempt (initial delivery and every manual retry), independent of the outcome.
 // Returns ErrNotFound if no such row exists.
 func (s *Store) IncrementAttempts(ctx context.Context, id uuid.UUID) error {
-	tag, err := s.db.Exec(ctx, `
-		UPDATE webhook_deliveries SET attempts = attempts + 1 WHERE id = $1
-	`, id)
+	_, err := s.incrementAttempts(ctx, id)
+	return err
+}
+
+// incrementAttempts is IncrementAttempts, also returning the new attempt count.
+func (s *Store) incrementAttempts(ctx context.Context, id uuid.UUID) (int, error) {
+	var attempts int
+	err := s.db.QueryRow(ctx, `
+		UPDATE webhook_deliveries SET attempts = attempts + 1 WHERE id = $1 RETURNING attempts
+	`, id).Scan(&attempts)
 	if err != nil {
-		return fmt.Errorf("webhook: increment attempts: %w", err)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, ErrNotFound
+		}
+		return 0, fmt.Errorf("webhook: increment attempts: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return attempts, nil
 }
 
 // ClaimNext picks the next delivery that is due, marks it as being attempted, and
@@ -289,12 +440,18 @@ func (s *Store) IncrementAttempts(ctx context.Context, id uuid.UUID) error {
 // send that never reports back (a crash mid-send) becomes due again when the lease
 // runs out.
 //
-// A delivery is due when it is pending or failed, its next_attempt_at has passed, it
-// has attempts left (maxAttempts) and it is younger than maxAge. Deliveries for one
-// invoice go out in the order they were created: a delivery is held back while an
-// earlier one for the same invoice is still retryable, so a store never sees
-// "confirmed" before the "seen" that preceded it. An earlier delivery that has run
-// out of attempts or age no longer holds anything back.
+// A delivery is retryable when it is pending or failed, has attempts left
+// (maxAttempts), and either is younger than maxAge or has never been attempted. A
+// delivery that has never been attempted always gets a first attempt, however old
+// it is: otherwise a webhook held back behind an earlier one for the whole of its
+// own window (see below), or queued just before a long outage, would be dropped
+// without ever being sent. It is due when it is retryable and its next_attempt_at
+// has passed.
+//
+// Deliveries for one invoice go out in the order they were created: a delivery is
+// held back while an earlier one for the same invoice is still retryable, so a
+// store never sees "confirmed" before the "seen" that preceded it. An earlier
+// delivery that has run out of attempts or age no longer holds anything back.
 func (s *Store) ClaimNext(ctx context.Context, maxAge time.Duration, maxAttempts int, lease time.Duration) (*Delivery, error) {
 	cutoff := time.Now().UTC().Add(-maxAge)
 	row := s.db.QueryRow(ctx, `
@@ -307,20 +464,20 @@ func (s *Store) ClaimNext(ctx context.Context, maxAge time.Duration, maxAttempts
 			WHERE c.status IN ($1, $2)
 			  AND c.next_attempt_at <= now()
 			  AND c.attempts < $3
-			  AND c.created_at > $4
+			  AND (c.created_at > $4 OR c.attempts = 0)
 			  AND NOT EXISTS (
 				SELECT 1 FROM webhook_deliveries e
 				WHERE e.invoice_id = c.invoice_id
 				  AND e.seq < c.seq
 				  AND e.status IN ($1, $2)
 				  AND e.attempts < $3
-				  AND e.created_at > $4
+				  AND (e.created_at > $4 OR e.attempts = 0)
 			  )
 			ORDER BY c.seq
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
 		)
-		RETURNING id, invoice_id, callback_url, payload, status, attempts, last_error, response_code, created_at, delivered_at
+		RETURNING `+deliveryColumns+`
 	`, StatusPending, StatusFailed, maxAttempts, cutoff, lease.Seconds())
 	return scanDelivery(row)
 }
@@ -331,7 +488,7 @@ type rowScanner interface {
 
 func scanDelivery(row rowScanner) (*Delivery, error) {
 	var d Delivery
-	err := row.Scan(&d.ID, &d.InvoiceID, &d.CallbackURL, &d.Payload, &d.Status, &d.Attempts, &d.LastError, &d.ResponseCode, &d.CreatedAt, &d.DeliveredAt)
+	err := row.Scan(&d.ID, &d.InvoiceID, &d.CallbackURL, &d.Payload, &d.Status, &d.Attempts, &d.LastError, &d.ResponseCode, &d.CreatedAt, &d.DeliveredAt, &d.NextAttemptAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -360,9 +517,22 @@ type Sender struct {
 // 10s request timeout — long enough for a merchant's plugin to do its own signature
 // verification and a small amount of work, short enough that one slow/unreachable
 // merchant endpoint can't stall the event-watcher loop indefinitely.
+//
+// The Sender never follows redirects. Go's client would repeat a POST answered
+// with 301, 302 or 303 as a GET without the body, so the store would receive an
+// empty request that could still be answered 2xx and recorded as delivered, and a
+// 307 or 308 would re-send the signed body to whatever host the Location header
+// names. Instead the 3xx itself is the result: a failed attempt, retried and shown
+// in the admin UI, until the callback URL is set to the address the store answers
+// on directly.
 func NewSender(hmacSecret string) *Sender {
 	return &Sender{
-		httpClient: &http.Client{Timeout: 10 * time.Second},
+		httpClient: &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		hmacSecret: hmacSecret,
 	}
 }
@@ -370,9 +540,12 @@ func NewSender(hmacSecret string) *Sender {
 // Send POSTs payload to callbackURL with an X-TariPay-Signature header
 // ("sha256=<hex HMAC-SHA256 of payload using hmacSecret>") and
 // Content-Type: application/json. Returns the response status code on any completed
-// HTTP round trip (2xx or not — deciding what to do with a non-2xx is the caller's
-// job, see the Attempt helper below) and a non-nil error only on a transport-level
-// failure (DNS, connection refused, timeout) where no status code was ever obtained.
+// HTTP round trip (2xx or not, including a redirect, which is not followed —
+// deciding what to do with a non-2xx is the caller's job, see sendAndRecord below)
+// and a non-nil error only on a transport-level failure (DNS, connection refused,
+// timeout) where no status code was ever obtained. The error does not include
+// callbackURL, because it is stored on the delivery row and logged, and the URL may
+// carry credentials.
 //
 // Constant-time comparison of the signature is the RECEIVING side's job (the WooCommerce
 // plugin, built separately) — this method only needs to compute the HMAC correctly on
@@ -384,14 +557,14 @@ func (s *Sender) Send(ctx context.Context, callbackURL string, payload []byte) (
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, callbackURL, bytes.NewReader(payload))
 	if err != nil {
-		return 0, fmt.Errorf("webhook: build request: %w", err)
+		return 0, fmt.Errorf("webhook: build request: %w", withoutURL(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-TariPay-Signature", "sha256="+signature)
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("webhook: send: %w", err)
+		return 0, fmt.Errorf("webhook: send: %w", withoutURL(err))
 	}
 	defer resp.Body.Close() //nolint:errcheck // best-effort close on an already-completed response; failure here is inconsequential.
 	// Drain and discard the response body so the connection can be reused by the
@@ -402,50 +575,119 @@ func (s *Sender) Send(ctx context.Context, callbackURL string, payload []byte) (
 	return resp.StatusCode, nil
 }
 
-// Attempt performs one delivery attempt for delivery: increments its attempt counter,
-// sends it via sender, and records the outcome (MarkDelivered on any 2xx response,
-// MarkFailed otherwise — including on a transport-level Send error, which is recorded
-// in the store but NOT returned by Attempt, since a failed delivery is an expected,
-// fully-handled outcome, not a caller bug). Attempt's own (non-nil) return value is
-// reserved for infra-level failures — the Store writes themselves failing — which
-// callers (internal/eventwatcher, cmd/gateway's admin retry route) should log and treat
-// as this attempt's bookkeeping being unreliable, not just "the webhook failed".
-//
-// This is shared by both the event-watcher's initial delivery attempt and the admin
-// UI's manual retry route so the increment/send/mark sequence lives in exactly one
-// place.
-func Attempt(ctx context.Context, store *Store, sender SenderInterface, delivery *Delivery) error {
-	if err := store.IncrementAttempts(ctx, delivery.ID); err != nil {
-		return fmt.Errorf("webhook: attempt: increment attempts: %w", err)
+// withoutURL drops the request URL that net/http and net/url put in front of their
+// errors (`Post "https://...": dial tcp ...`). The URL is the configured callback
+// URL, which the operator already knows, and it may carry credentials that must not
+// end up in the log or in the admin UI.
+func withoutURL(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err
 	}
-	return sendAndRecord(ctx, store, sender, delivery)
+	return err
 }
 
-// sendAndRecord sends delivery once and records the outcome. The attempt must
-// already have been counted (IncrementAttempts or ClaimNext). A send failure or
-// non-2xx response is not an error here: it is recorded on the row, which then
-// becomes due again after its retry backoff.
-func sendAndRecord(ctx context.Context, store *Store, sender SenderInterface, delivery *Delivery) error {
-	statusCode, err := sender.Send(ctx, delivery.CallbackURL, delivery.Payload)
+// Attempt performs one manual delivery attempt (the admin UI's retry button): it
+// increments the delivery's attempt counter, sends it to callbackURL, and records the
+// outcome (MarkDelivered on any 2xx response, MarkFailed otherwise — including on a
+// transport-level Send error, which is recorded in the store but NOT returned by
+// Attempt, since a failed delivery is an expected, fully-handled outcome, not a
+// caller bug). Every attempt is logged, as the worker's are.
+//
+// callbackURL must be the currently configured callback URL, not the one stored on
+// the delivery row: a retry has to follow a change of URL rather than re-deliver
+// signed payment data to a stale destination. If it is empty, webhook delivery is
+// off: Attempt returns ErrNoCallbackURL and neither sends nor records anything.
+//
+// Attempt's other non-nil return values are infra-level failures — the Store writes
+// themselves failing — which callers should log and treat as this attempt's
+// bookkeeping being unreliable, not just "the webhook failed".
+func Attempt(ctx context.Context, store *Store, sender SenderInterface, delivery *Delivery, callbackURL string) error {
+	if callbackURL == "" {
+		return ErrNoCallbackURL
+	}
+	alreadyAbandoned := delivery.RetriesExhausted(time.Now())
+	attempt, err := store.incrementAttempts(ctx, delivery.ID)
 	if err != nil {
-		if markErr := store.MarkFailed(ctx, delivery.ID, nil, err.Error()); markErr != nil {
-			return fmt.Errorf("webhook: attempt: mark failed after send error (%v): %w", err, markErr)
+		return fmt.Errorf("webhook: attempt: increment attempts: %w", err)
+	}
+	return sendAndRecord(ctx, store, sender, delivery, callbackURL, attempt, alreadyAbandoned, " (manual retry)")
+}
+
+// sendAndRecord sends delivery once to callbackURL, records the outcome, and logs
+// it. The attempt must already have been counted (incrementAttempts or ClaimNext);
+// attempt is its number. A send failure or non-2xx response is not an error here: it
+// is recorded on the row, which then becomes due again after its retry backoff.
+//
+// When a failed attempt leaves the delivery with no automatic retry ahead of it
+// (Delivery.RetriesExhausted), the worker has given up on it, and that is logged as
+// a warning — once: alreadyAbandoned says whether that was already the case before
+// this attempt (a manual retry of an abandoned delivery), so it is not repeated.
+// via is appended to the log lines to say who made the attempt.
+func sendAndRecord(ctx context.Context, store *Store, sender SenderInterface, delivery *Delivery, callbackURL string, attempt int, alreadyAbandoned bool, via string) error {
+	statusCode, sendErr := sender.Send(ctx, callbackURL, delivery.Payload)
+	if sendErr == nil && statusCode >= 200 && statusCode < 300 {
+		if err := store.MarkDelivered(ctx, delivery.ID, statusCode); err != nil {
+			return fmt.Errorf("webhook: attempt: mark delivered: %w", err)
 		}
+		log.Printf("webhook: %s: delivered on attempt %d%s (HTTP %d)", describe(delivery), attempt, via, statusCode)
 		return nil
 	}
 
-	if statusCode >= 200 && statusCode < 300 {
-		if markErr := store.MarkDelivered(ctx, delivery.ID, statusCode); markErr != nil {
-			return fmt.Errorf("webhook: attempt: mark delivered: %w", markErr)
+	var code *int
+	var errMsg string
+	if sendErr != nil {
+		errMsg = sendErr.Error()
+	} else {
+		code = &statusCode
+		errMsg = fmt.Sprintf("non-2xx response: %d", statusCode)
+		if statusCode >= 300 && statusCode < 400 {
+			errMsg += " (the callback URL redirects; redirects are not followed, so set the callback URL to the address that answers directly)"
 		}
-		return nil
+	}
+	nextAttemptAt, err := store.markFailed(ctx, delivery.ID, code, errMsg)
+	if err != nil {
+		return fmt.Errorf("webhook: attempt: mark failed after %q: %w", errMsg, err)
 	}
 
-	errMsg := fmt.Sprintf("non-2xx response: %d", statusCode)
-	if markErr := store.MarkFailed(ctx, delivery.ID, &statusCode, errMsg); markErr != nil {
-		return fmt.Errorf("webhook: attempt: mark failed after non-2xx response: %w", markErr)
+	after := *delivery
+	after.Status = StatusFailed
+	after.Attempts = attempt
+	after.NextAttemptAt = nextAttemptAt
+	now := time.Now()
+	switch {
+	case !after.RetriesExhausted(now):
+		log.Printf("webhook: %s: attempt %d failed%s: %s; next retry at %s", describe(delivery), attempt, via, errMsg, nextAttemptAt.UTC().Format(time.RFC3339))
+	case alreadyAbandoned:
+		log.Printf("webhook: %s: attempt %d failed%s: %s; no automatic retries left", describe(delivery), attempt, via, errMsg)
+	default:
+		log.Printf("webhook: WARNING: ABANDONED %s after attempt %d%s failed: %s. It will not be retried automatically, because %s. The store has not received this webhook: fix the store's endpoint or the callback URL, then retry it from the admin UI (/admin/webhooks?status=%s)",
+			describe(delivery), attempt, via, errMsg, abandonReason(&after, now), FilterAbandoned)
 	}
 	return nil
+}
+
+// abandonReason says why d, for which RetriesExhausted(now) is true, will not be
+// retried automatically.
+func abandonReason(d *Delivery, now time.Time) string {
+	window := fmt.Sprintf("%g-hour retry window", DefaultRetryMaxAge.Hours())
+	switch {
+	case d.Attempts >= DefaultRetryMaxAttempts:
+		return fmt.Sprintf("it has used all %d attempts", DefaultRetryMaxAttempts)
+	case d.PastRetryWindow(now):
+		return fmt.Sprintf("its %s (counted from when it was queued) has closed", window)
+	default:
+		return fmt.Sprintf("its %s (counted from when it was queued) closes at %s, before its next retry would be due", window, d.CreatedAt.Add(DefaultRetryMaxAge).UTC().Format(time.RFC3339))
+	}
+}
+
+// describe names a delivery for log lines.
+func describe(d *Delivery) string {
+	event := d.Event()
+	if event == "" {
+		event = "unknown"
+	}
+	return fmt.Sprintf("delivery %s (invoice %s, event %s)", d.ID, d.InvoiceID, event)
 }
 
 // Retry policy. ALL FOUR VALUES ARE PLACEHOLDERS, UNCONFIRMED by the project owner:
@@ -456,8 +698,11 @@ func sendAndRecord(ctx context.Context, store *Store, sender SenderInterface, de
 // the delivery is older than DefaultRetryMaxAge or has used DefaultRetryMaxAttempts,
 // whichever comes first. With these values that is roughly 30 attempts over 24
 // hours (the age limit is what normally ends it), so a store that is down for an
-// evening still gets its webhooks. After that the delivery stays "failed" and can
-// only be retried by hand from the admin UI.
+// evening still gets its webhooks. A delivery that has never been attempted (one
+// held back behind an earlier delivery for the same invoice) still gets its first
+// attempt after its 24 hours. When the worker gives up on a delivery it logs a
+// warning; the delivery stays "failed", is listed under "abandoned" on the admin
+// UI's webhook page, and can be retried by hand from there.
 const (
 	RetryBackoffBase        = 30 * time.Second
 	RetryBackoffMax         = time.Hour
@@ -484,10 +729,51 @@ type Worker struct {
 	store  *Store
 	sender SenderInterface
 	nudge  chan struct{}
+
+	// callbackURL is where every delivery is sent, once callbackURLSet; see
+	// WithCallbackURL.
+	callbackURL    string
+	callbackURLSet bool
 }
 
+// NewWorker builds a Worker. Call WithCallbackURL on it with the configured callback
+// URL: the gateway always does.
 func NewWorker(store *Store, sender SenderInterface) *Worker {
 	return &Worker{store: store, sender: sender, nudge: make(chan struct{}, 1)}
+}
+
+// WithCallbackURL makes the worker send every delivery to callbackURL, the callback
+// URL configured now, rather than to the URL stored on the delivery row when it was
+// queued. Correcting or rotating the callback URL therefore applies to deliveries
+// already queued or being retried, and signed payment data is never sent on to an
+// address the operator has stopped using.
+//
+// An empty callbackURL means webhook delivery is off: the worker sends nothing and
+// leaves queued deliveries untouched (they are neither attempted nor aged out early;
+// a delivery that has never been attempted still gets its first attempt once a URL
+// is configured again, see ClaimNext).
+//
+// A worker built without WithCallbackURL sends each delivery to the URL stored on its
+// row. That fallback exists only for internal/eventwatcher's built-in worker, which
+// sends inline what the same watcher has just queued with its own callback URL; it
+// should go once that worker is given the URL too.
+func (w *Worker) WithCallbackURL(callbackURL string) *Worker {
+	w.callbackURL = callbackURL
+	w.callbackURLSet = true
+	return w
+}
+
+// deliveryOff reports whether the worker has been told there is no callback URL.
+func (w *Worker) deliveryOff() bool {
+	return w.callbackURLSet && w.callbackURL == ""
+}
+
+// target is the URL delivery is sent to.
+func (w *Worker) target(delivery *Delivery) string {
+	if w.callbackURLSet {
+		return w.callbackURL
+	}
+	return delivery.CallbackURL
 }
 
 // Nudge asks the worker to look for due deliveries now. It never blocks; nudges
@@ -502,7 +788,24 @@ func (w *Worker) Nudge() {
 // Run sends due deliveries until ctx is cancelled: once at start (catching up on
 // anything queued while the gateway was down), then on every Nudge and every
 // interval.
+//
+// At start it logs a warning if any deliveries have been abandoned (see
+// Delivery.RetriesExhausted), which also covers deliveries whose retry window closed
+// while the gateway was not running. If webhook delivery is off (WithCallbackURL
+// with an empty URL), it logs that and returns at once.
 func (w *Worker) Run(ctx context.Context, interval time.Duration) {
+	if w.deliveryOff() {
+		log.Printf("webhook: worker: no callback URL is configured, so webhook delivery is off: queued deliveries are kept and not sent")
+		return
+	}
+	if n, err := w.store.CountAbandoned(ctx); err != nil {
+		if ctx.Err() == nil {
+			log.Printf("webhook: worker: count abandoned deliveries: %v", err)
+		}
+	} else if n > 0 {
+		log.Printf("webhook: WARNING: abandoned webhook deliveries: %d. The store has not received them and they will not be retried automatically. Review them in the admin UI (/admin/webhooks?status=%s) and retry the ones the store still needs", n, FilterAbandoned)
+	}
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -524,8 +827,12 @@ func (w *Worker) Run(ctx context.Context, interval time.Duration) {
 const maxDeliveriesPerPass = 500
 
 // DeliverDue sends every delivery that is currently due, one at a time, and returns
-// how many it attempted.
+// how many it attempted. Every attempt is logged (see sendAndRecord). It sends and
+// claims nothing when webhook delivery is off (see WithCallbackURL).
 func (w *Worker) DeliverDue(ctx context.Context) (int, error) {
+	if w.deliveryOff() {
+		return 0, nil
+	}
 	attempted := 0
 	for attempted < maxDeliveriesPerPass {
 		if ctx.Err() != nil {
@@ -539,8 +846,10 @@ func (w *Worker) DeliverDue(ctx context.Context) (int, error) {
 			return attempted, fmt.Errorf("claim next delivery: %w", err)
 		}
 		attempted++
-		if err := sendAndRecord(ctx, w.store, w.sender, delivery); err != nil {
-			log.Printf("webhook: worker: delivery %s: %v", delivery.ID, err)
+		// ClaimNext has counted this attempt: delivery.Attempts is its number. Only
+		// retryable deliveries are claimed, so it was not abandoned before.
+		if err := sendAndRecord(ctx, w.store, w.sender, delivery, w.target(delivery), delivery.Attempts, false, ""); err != nil {
+			log.Printf("webhook: worker: %s: %v", describe(delivery), err)
 		}
 	}
 	return attempted, nil
