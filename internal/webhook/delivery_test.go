@@ -90,7 +90,7 @@ func TestWorker_RedirectIsAFailedAttempt(t *testing.T) {
 	if got.LastError == nil || !strings.Contains(*got.LastError, "redirect") {
 		t.Errorf("LastError = %v, want it to say the callback URL redirects", got.LastError)
 	}
-	if got.RetriesExhausted(time.Now()) {
+	if got.RetriesExhausted() {
 		t.Error("RetriesExhausted() = true, want false: a redirect is retried")
 	}
 	if n := landing.Load(); n != 0 {
@@ -435,8 +435,8 @@ func TestWorker_DeliverDue_NeverAttemptedDeliveryIsSentWhateverItsAge(t *testing
 		t.Errorf("DeliverDue() after the failed first attempt = %d, %v; want 0, nil", n, err)
 	}
 	got := mustGet(t, s, old)
-	if got.Status != StatusFailed || got.Attempts != 1 || !got.RetriesExhausted(time.Now()) {
-		t.Errorf("Status = %q, Attempts = %d, RetriesExhausted = %v; want %q, 1, true", got.Status, got.Attempts, got.RetriesExhausted(time.Now()), StatusFailed)
+	if got.Status != StatusFailed || got.Attempts != 1 || !got.RetriesExhausted() {
+		t.Errorf("Status = %q, Attempts = %d, RetriesExhausted = %v; want %q, 1, true", got.Status, got.Attempts, got.RetriesExhausted(), StatusFailed)
 	}
 }
 
@@ -454,11 +454,15 @@ func TestDelivery_RetriesExhausted(t *testing.T) {
 		{"never attempted, however old", Delivery{Status: StatusPending, CreatedAt: now.Add(-2 * window), NextAttemptAt: now.Add(-2 * window)}, false},
 		{"delivered", Delivery{Status: StatusDelivered, Attempts: 1, CreatedAt: now.Add(-2 * window)}, false},
 		{"out of attempts", Delivery{Status: StatusFailed, Attempts: DefaultRetryMaxAttempts, CreatedAt: now.Add(-time.Hour), NextAttemptAt: now.Add(time.Minute)}, true},
-		{"past its window", Delivery{Status: StatusFailed, Attempts: 3, CreatedAt: now.Add(-window - time.Second), NextAttemptAt: now.Add(-time.Minute)}, true},
+		// The worker owes it the retry it scheduled inside the window, and makes it
+		// late (see TestWorker_DeliverDue_MakesARetryScheduledInsideTheWindowLate).
+		{"past its window, retry scheduled inside it not made yet", Delivery{Status: StatusFailed, Attempts: 3, CreatedAt: now.Add(-window - time.Hour), NextAttemptAt: now.Add(-time.Hour - time.Minute)}, false},
+		{"past its window, next retry scheduled after it closed", Delivery{Status: StatusFailed, Attempts: 3, CreatedAt: now.Add(-window - time.Hour), NextAttemptAt: now.Add(-time.Minute)}, true},
 		{"next retry would come after the window closes", Delivery{Status: StatusFailed, Attempts: 3, CreatedAt: now.Add(-window + time.Minute), NextAttemptAt: now.Add(2 * time.Minute)}, true},
-		{"claimed and never reported back, past its window", Delivery{Status: StatusPending, Attempts: 1, CreatedAt: now.Add(-window - time.Hour), NextAttemptAt: now.Add(-time.Hour)}, true},
+		{"claimed and never reported back, lease ended inside the window", Delivery{Status: StatusPending, Attempts: 1, CreatedAt: now.Add(-window - time.Hour), NextAttemptAt: now.Add(-time.Hour - time.Minute)}, false},
+		{"claimed and never reported back, lease ended after the window", Delivery{Status: StatusPending, Attempts: 1, CreatedAt: now.Add(-window - time.Hour), NextAttemptAt: now.Add(-time.Hour + time.Minute)}, true},
 	} {
-		if got := tc.d.RetriesExhausted(now); got != tc.want {
+		if got := tc.d.RetriesExhausted(); got != tc.want {
 			t.Errorf("%s: RetriesExhausted() = %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -647,13 +651,79 @@ func TestWorker_LogsAbandonmentWhenTheWindowWillHaveClosed(t *testing.T) {
 		t.Fatalf("DeliverDue() = %d, %v; want 1, nil", n, err)
 	}
 	assertLogContains(t, logs.String(), "ABANDONED", id.String(), "retry window", "before its next retry would be due")
-	if got := mustGet(t, s, id); !got.RetriesExhausted(time.Now()) {
+	if got := mustGet(t, s, id); !got.RetriesExhausted() {
 		t.Error("RetriesExhausted() = false, want true")
 	}
 }
 
-// At start the worker warns about deliveries already abandoned, including those
-// whose window closed while the gateway was not running.
+// setNextAttemptAt schedules a delivery's next attempt at a chosen time.
+func setNextAttemptAt(t *testing.T, s *Store, id uuid.UUID, at time.Time) {
+	t.Helper()
+	if _, err := s.db.Exec(context.Background(), `UPDATE webhook_deliveries SET next_attempt_at = $2 WHERE id = $1`, id, at); err != nil {
+		t.Fatalf("setNextAttemptAt: %v", err)
+	}
+}
+
+// A retry scheduled inside the retry window that the worker only gets to after the
+// window has closed (it was busy with other sends, between polls, or not running)
+// is still made. Its failure is the one that abandons the delivery, so the warning
+// is logged then. Judging the window at claim time instead would stop claiming the
+// delivery without a word: abandoned, and nothing in the log until the next restart.
+// Until that retry is made, the delivery is not abandoned and still holds back the
+// later webhooks for its invoice.
+func TestWorker_DeliverDue_MakesARetryScheduledInsideTheWindowLate(t *testing.T) {
+	s, invoiceID := setupStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	queuedAt := now.Add(-DefaultRetryMaxAge - time.Hour) // its window closed an hour ago
+
+	id := seedDeliveryWith(t, s, invoiceID, StatusFailed, 5, queuedAt, testCallbackURL, `{"event":"payment.seen"}`)
+	setNextAttemptAt(t, s, id, queuedAt.Add(DefaultRetryMaxAge-time.Minute)) // due a minute before it closed
+	later := seedDeliveryWith(t, s, invoiceID, StatusPending, 0, now.Add(-time.Minute), testCallbackURL, `{"event":"payment.confirmed"}`)
+
+	if got := mustGet(t, s, id); got.RetriesExhausted() {
+		t.Error("before the owed retry: RetriesExhausted() = true, want false")
+	}
+	if n, err := s.CountAbandoned(ctx); err != nil || n != 0 {
+		t.Errorf("before the owed retry: CountAbandoned() = %d, %v; want 0, nil", n, err)
+	}
+
+	logs := captureLog(t)
+	spy := &recordingSender{fail: map[string]bool{`{"event": "payment.seen"}`: true}}
+	worker := NewWorker(s, spy).WithCallbackURL(testCallbackURL)
+	if n, err := worker.DeliverDue(ctx); err != nil || n != 2 {
+		t.Fatalf("DeliverDue() = %d, %v; want 2, nil (the owed retry, then the webhook held back behind it)", n, err)
+	}
+	want := []string{`{"event": "payment.seen"}`, `{"event": "payment.confirmed"}`}
+	if !reflect.DeepEqual(spy.bodies, want) {
+		t.Errorf("sent %v, want %v (in order)", spy.bodies, want)
+	}
+
+	got := mustGet(t, s, id)
+	if got.Status != StatusFailed || got.Attempts != 6 || !got.RetriesExhausted() {
+		t.Errorf("Status = %q, Attempts = %d, RetriesExhausted = %v; want %q, 6, true", got.Status, got.Attempts, got.RetriesExhausted(), StatusFailed)
+	}
+	if n, err := s.CountAbandoned(ctx); err != nil || n != 1 {
+		t.Errorf("CountAbandoned() = %d, %v; want 1, nil", n, err)
+	}
+	if got := strings.Count(logs.String(), "ABANDONED"); got != 1 {
+		t.Errorf("ABANDONED logged %d times, want 1; log:\n%s", got, logs)
+	}
+	assertLogContains(t, logs.String(), "WARNING", id.String(), invoiceID.String(), "event payment.seen", "after attempt 6", "retry window (counted from when it was queued) has closed")
+	if got := mustGet(t, s, later); got.Status != StatusDelivered {
+		t.Errorf("later delivery Status = %q, want %q", got.Status, StatusDelivered)
+	}
+
+	// That was its last automatic attempt.
+	makeDue(t, s, id)
+	if n, err := worker.DeliverDue(ctx); err != nil || n != 0 {
+		t.Errorf("DeliverDue() after abandonment = %d, %v; want 0, nil", n, err)
+	}
+}
+
+// At start the worker warns about deliveries already abandoned: ones it gave up on
+// before the restart, and ones whose claimed attempt never reported back with the
+// claim's lease running past the end of the retry window.
 func TestWorker_Run_WarnsAboutAbandonedDeliveries(t *testing.T) {
 	s, invoiceID := setupStore(t)
 	seedDelivery(t, s, invoiceID, StatusFailed, 2, time.Now().UTC().Add(-DefaultRetryMaxAge-time.Hour))

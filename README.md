@@ -200,19 +200,36 @@ does not apply to an event is still present, as an empty string or `0`.
 ### Matching webhooks to orders
 
 One order can have several invoices over time. Once an order's invoice is closed
-(confirmed, expired or cancelled), `POST /invoice` with the same `order_ref` creates a new one,
-and an unpaid invoice that is already past its `expires_at` is replaced by a new one
-even before the gateway has marked it `expired`. Webhooks about the earlier invoice can
-still arrive after the new one exists: its `invoice.expired`, a retry of an older
-webhook, or a `payment.late` for money sent to its address.
+(confirmed, expired or cancelled), `POST /invoice` with the same `order_ref` creates a
+new one, and an unpaid invoice that is already past its `expires_at` is replaced by a
+new one even before the gateway has marked it `expired`. Webhooks about the earlier
+invoice can still arrive after the new one exists: any webhook for it that was still
+being retried (including its `payment.confirmed`, if the store's endpoint was down
+when that was first sent), its `invoice.expired`, or a `payment.late` for money sent
+to its address.
 
-The store should therefore keep the `id` that `POST /invoice` returned as the order's
-current invoice, and match every webhook by `invoice_id`, not by `order_ref` alone. A
-lifecycle event whose `invoice_id` is not the order's current invoice must not change
-the order: an earlier invoice expiring says nothing about the current one, which may
-already be paid. Money is different: a `payment.late` or `payment.overpaid` for an
-earlier invoice means the customer did pay to that invoice's address, so the store
-should bring it to the merchant's attention rather than drop it.
+The store should keep the `id` that `POST /invoice` returned as the order's current
+invoice and match every webhook by `invoice_id`, not by `order_ref` alone. What to do
+with a webhook for one of the order's earlier invoices depends on whether it reports
+money:
+
+- **Money received: never drop it.** A `payment.confirmed` for an earlier invoice
+  means the customer paid that invoice in full, even though a newer invoice exists:
+  mark the order paid, or at least flag it to the merchant. A `payment.underpaid`,
+  `payment.overpaid` or `payment.late` for an earlier invoice, or any other webhook
+  for it whose `amount_received_utari` is above `0` (such as the `invoice.expired` of
+  a part-paid invoice), means money arrived at that invoice's address: bring it to the
+  merchant's attention. `amount_received_utari` is the running total for its invoice,
+  so several webhooks can report the same money.
+- **No money: leave the order alone.** A `payment.seen` or `payment.rejected` for an
+  earlier invoice, or its `invoice.expired` or `invoice.cancelled` with
+  `amount_received_utari` of `0`, must not change the order. An earlier invoice
+  expiring says nothing about the current one, which may already be paid.
+
+Before calling `POST /invoice` again for an order that already has an invoice (for
+example when the customer reloads the checkout page), the store can read that invoice
+with `GET /invoice/{id}`. If it is `confirmed`, the order is paid and needs no new
+invoice.
 
 ### Delivery
 
@@ -233,10 +250,13 @@ before trusting anything in the body.
   not act on. Anything else is retried.
 - **At least once.** Any other answer, a redirect, a timeout or a connection failure is
   retried with exponential backoff (30 seconds, doubling, capped at one hour) for up to
-  24 hours from when the webhook was queued, and for at most 40 attempts. A webhook that
-  has not had its first attempt by the end of those 24 hours (because it was held back
-  behind an earlier one, see below, or the gateway was not running) still gets one
-  attempt. These retry values are provisional.
+  24 hours from when the webhook was queued, and for at most 40 attempts: the gateway
+  stops when a failed attempt would put the next retry 24 hours or more after the
+  webhook was queued. A retry that fell due within those 24 hours is still made if the
+  gateway only gets to it later (because it was busy with other webhooks, or not
+  running). A webhook that has not had its first attempt by the end of those 24 hours
+  (because it was held back behind an earlier one, see below, or the gateway was not
+  running) still gets one attempt. These retry values are provisional.
 - **Abandoned webhooks.** When the gateway gives up on a webhook it logs a warning that
   names the delivery, invoice and event, and lists it as *abandoned* on the admin UI's
   webhook page (`/admin/webhooks?status=abandoned`), where it can be retried by hand.
@@ -246,14 +266,15 @@ before trusting anything in the body.
   is covered by the signature. A receiver should ignore a `delivery_id` it has already
   processed.
 - **In order per invoice only.** A later webhook for an invoice is not sent while an
-  earlier one for the same invoice is still being retried (for up to that earlier
-  webhook's 24 hours). Webhooks for different invoices, including different invoices
-  for the same order, can arrive in any order.
+  earlier one for the same invoice is still being retried (until the gateway sends it
+  or gives up on it, as above). Webhooks for different invoices, including different
+  invoices for the same order, can arrive in any order.
 - **Always to the URL configured now.** Every attempt, including retries of webhooks
   queued before the callback URL was changed, goes to the callback URL configured when
   the attempt is made; the URL a webhook was queued with is kept for reference only.
   With no callback URL configured, nothing is queued or sent. Webhooks queued earlier
-  are kept, unsent, and their 24 hours keep running.
+  are kept, unsent, and their 24 hours keep running; once a callback URL is configured
+  again, each still gets the first attempt or the retry it was due, as above.
 - Webhooks are queued in the same database transaction as the invoice change they
   report, so one is never lost between the two; sending happens in the background.
 
