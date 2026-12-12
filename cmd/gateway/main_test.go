@@ -1788,6 +1788,9 @@ func TestPostInvoice_ConflictReturnsTheOpenInvoice(t *testing.T) {
 		if got.Error == "" {
 			t.Errorf("%s: error is empty", tc.name)
 		}
+		if got.Reason != conflictAmountOrChain {
+			t.Errorf("%s: reason = %q, want %q", tc.name, got.Reason, conflictAmountOrChain)
+		}
 		inv := got.Invoice
 		if inv.ID != first.ID || inv.Address != first.Address || inv.AmountUTari != 1000 || inv.Chain != invoice.ChainL1 {
 			t.Errorf("%s: invoice = %+v, want the open invoice %s for 1000 on l1", tc.name, inv, first.ID)
@@ -1839,6 +1842,16 @@ func TestPostInvoice_OverduePendingInvoiceIsAConflictUntilExpired(t *testing.T) 
 		}
 		if !strings.Contains(got.Error, "expires_at") {
 			t.Errorf("%+v: error = %q, want it to say the invoice is past its expires_at", req, got.Error)
+		}
+		// The invoice may close as confirmed as well as expired: the store must
+		// read it before billing again, not retry until POST succeeds.
+		for _, want := range []string{"confirmed", "GET /invoice/{id}", "nothing received or seen"} {
+			if !strings.Contains(got.Error, want) {
+				t.Errorf("%+v: error = %q, want it to mention %q", req, got.Error, want)
+			}
+		}
+		if got.Reason != conflictOverdue {
+			t.Errorf("%+v: reason = %q, want %q", req, got.Reason, conflictOverdue)
 		}
 	}
 	var rows int
