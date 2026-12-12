@@ -195,10 +195,12 @@ type walletView struct {
 	// them open for ever.
 	watched bool
 	// checkedAt is the time the wallet has been checked up to: an invoice whose
-	// deadline plus the margin is before it is no longer held. For Ootle (and for
-	// layer 1 without height checks) it is the start of the last complete,
-	// healthy check; for layer 1 it is the start of the first pass of the rule at
-	// the top of this file.
+	// deadline plus the margin (for Ootle, the larger of the margin and the list
+	// lag) is before it is no longer held. For Ootle it is the start of the last
+	// complete poll that counted (outside the daemon's recovery window); for layer
+	// 1 without height checks, the start of the last complete, healthy pass; for
+	// layer 1 it is the start of the first pass of the rule at the top of this
+	// file.
 	checkedAt time.Time
 
 	// Layer 1 only.
