@@ -191,8 +191,8 @@ func TestOotleWallet_RefusesAnAccountOpenInvoicesWereNotIssuedFor(t *testing.T) 
 	if client.listAccount != "" {
 		t.Errorf("outputs of account %q were listed", client.listAccount)
 	}
-	if client.accountCalls != 4 {
-		t.Errorf("GetAccount calls = %d, want 4: a refused account must not be kept", client.accountCalls)
+	if client.accountCalls != 3 {
+		t.Errorf("GetAccount calls = %d, want 3: a refused account must not be kept", client.accountCalls)
 	}
 
 	// An open invoice whose address cannot be read is not shown to be this
@@ -310,19 +310,27 @@ func TestPostInvoice_OotleNotEnabled(t *testing.T) {
 	}
 }
 
-// The account check before each poll fails when the wallet daemon does not answer,
-// and when the account it serves is no longer the one the gateway started with.
+// The account check before each poll fails when the wallet daemon does not answer.
+// When the daemon starts serving another account under the configured name while
+// the gateway runs, the new account is checked against the open Ootle invoices as
+// at startup (account): refused while one was issued for the old account, so
+// payments to it are not missed, and taken on, with new invoices addressed to it,
+// once none is.
 func TestOotleWallet_Check(t *testing.T) {
 	client := &fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}
-	w := newOotleWallet(client, testOotleNetwork, "merchant", ootle.NativeTariResourceAddress)
+	var open []*invoice.Invoice
+	w := newOotleWallet(client, testOotleNetwork, "merchant", ootle.NativeTariResourceAddress).
+		withOpenInvoices(func(context.Context) ([]*invoice.Invoice, error) { return open, nil })
 	ctx := context.Background()
 
 	if err := w.check(ctx); err != nil {
 		t.Fatalf("check() before first use error = %v, want nil", err)
 	}
-	if _, err := w.invoiceAddress("payment-1"); err != nil {
+	issued, err := w.invoiceAddress("payment-1")
+	if err != nil {
 		t.Fatalf("invoiceAddress() error = %v", err)
 	}
+	open = []*invoice.Invoice{{ID: uuid.New(), Chain: invoice.ChainOotle, Address: issued}}
 	if err := w.check(ctx); err != nil {
 		t.Fatalf("check() error = %v, want nil", err)
 	}
@@ -331,11 +339,48 @@ func TestOotleWallet_Check(t *testing.T) {
 	if err := w.check(ctx); err == nil {
 		t.Error("check() error = nil with the wallet daemon down")
 	}
-
 	client.accountErr = nil
-	client.account.ComponentAddress = "component_cd"
-	if err := w.check(ctx); err == nil {
-		t.Error("check() error = nil after the wallet daemon's account changed")
+
+	// Another account, with an invoice for the old one open: refused, and no
+	// address is handed out for either account.
+	logBuf := captureLog(t)
+	client.account = ootle.Account{ComponentAddress: "component_cd", Address: testOtherOotleAddress}
+	if err := w.check(ctx); !errors.Is(err, errOotleAccountChanged) {
+		t.Errorf("check() after the wallet daemon's account changed: error = %v, want errOotleAccountChanged", err)
+	}
+	if !strings.Contains(logBuf.String(), "component_cd") {
+		t.Errorf("the account change is not logged:\n%s", logBuf.String())
+	}
+	if _, err := w.invoiceAddress("payment-2"); !errors.Is(err, errOotleAccountChanged) {
+		t.Errorf("invoiceAddress() after the account changed: error = %v, want errOotleAccountChanged", err)
+	}
+	if err := w.check(ctx); !errors.Is(err, errOotleAccountChanged) {
+		t.Errorf("second check() after the account changed: error = %v, want errOotleAccountChanged", err)
+	}
+
+	// The invoice is closed: the new account is taken on.
+	open = nil
+	if err := w.check(ctx); err != nil {
+		t.Fatalf("check() once no invoice for the old account is open: error = %v, want nil", err)
+	}
+	addr, err := w.invoiceAddress("payment-3")
+	if err != nil {
+		t.Fatalf("invoiceAddress() on the new account: error = %v", err)
+	}
+	parsed, _ := ootle.ParseAddress(addr)
+	other, _ := ootle.ParseAddress(testOtherOotleAddress)
+	if !parsed.SameAccount(other) {
+		t.Errorf("invoice address %q is not the new account's", addr)
+	}
+	if _, err := w.listOutputs(ctx); err != nil || client.listAccount != "component_cd" {
+		t.Errorf("listOutputs() = %v, listed account %q; want component_cd", err, client.listAccount)
+	}
+
+	// An invoice issued for the old account after all (created while the switch was
+	// being checked) is caught by the next check.
+	open = []*invoice.Invoice{{ID: uuid.New(), Chain: invoice.ChainOotle, Address: issued}}
+	if err := w.check(ctx); !errors.Is(err, errOotleAccountChanged) {
+		t.Errorf("check() with an invoice for the old account open again: error = %v, want errOotleAccountChanged", err)
 	}
 }
 
