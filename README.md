@@ -326,9 +326,14 @@ and can be paid again).
   starts, checks count again only once the wallet has looked healthy for two minutes,
   giving it time to scan the blocks it missed. A payment is dated by the block that
   holds it, so one mined before the deadline is on time however late the wallet finds
-  it. The margins and delays are provisional. An invoice that is held is still
-  `pending` with an `expires_at` in the past; the store should treat it as described
-  in [Retries and billing an order again](#retries-and-billing-an-order-again).
+  it; if the gateway cannot read that date when the payment's live event arrives, it
+  waits for its next look at the wallet rather than dating the payment from the
+  event. A payment first seen after the deadline does not close a held invoice
+  either: it is recorded, and reported as late or as an overpayment, only once the
+  invoice has been decided (for layer 1, at the latest by the next look at recently
+  closed invoices). The margins and delays are provisional. An invoice that is held
+  is still `pending` with an `expires_at` in the past; the store should treat it as
+  described in [Retries and billing an order again](#retries-and-billing-an-order-again).
 - Money that arrives on a closed invoice never changes its status. It is still added
   to `amount_received_utari` and reported, so the merchant can decide what to do.
 

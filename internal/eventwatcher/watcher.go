@@ -288,6 +288,9 @@ func (w *Watcher) handleEvent(ctx context.Context, ev *tari_generated.Transactio
 // row lock open around it.
 func (w *Watcher) handleTransaction(ctx context.Context, paymentID, txID, status string, amount uint64, observedAt time.Time) {
 	deliveries, err := w.applyTransaction(ctx, paymentID, txID, status, amount, observedAt)
+	if errors.Is(err, errHeldForWallet) {
+		return // logged by applyChainTransaction; a later wallet check records it
+	}
 	if err != nil {
 		// Nothing was committed (applyTransaction rolls back on any error), so
 		// this event had no effect at all. A later event for the same payment,
@@ -394,7 +397,9 @@ func (w *Watcher) queueWebhook(ctx context.Context, tx pgx.Tx, inv *invoice.Invo
 //   - "On time" means the payment was first SEEN at or before expires_at; it does
 //     not have to confirm by then (deadline).
 //   - A transaction first seen after an invoice's deadline does not reopen or pay
-//     it. If the sweep has not closed the invoice yet, it is closed here first.
+//     it. If the sweep has not closed the invoice yet, it is closed here first,
+//     unless expiry is still waiting for a wallet check: then the transaction is
+//     not recorded yet (errHeldForWallet).
 //   - A newly confirmed transaction on a closed invoice is still recorded in the
 //     received total and reported: "payment.overpaid" on a confirmed invoice,
 //     "payment.late" on an expired/cancelled/rejected one. The invoice's status is
@@ -412,11 +417,24 @@ func (w *Watcher) applyTransaction(ctx context.Context, paymentID, txID, status 
 	return w.applyChainTransaction(ctx, invoice.ChainL1, paymentID, txID, txStatus, status, amount, observedAt)
 }
 
+// errHeldForWallet is returned by applyChainTransaction, with nothing recorded,
+// for a transaction first seen after the deadline of an invoice that is still
+// open because expiry is waiting for a wallet check (see walletcheck.go).
+// Recording it would close the invoice before the gateway can know whether it was
+// paid on time. It is not a failure: callers leave the transaction for a later
+// wallet check (a Reconcile pass while the invoice is open, ReconcileClosed or a
+// live event once it is closed, the next Ootle poll) and do not count it against
+// the completeness of the current one, which is what lets the invoice be decided.
+var errHeldForWallet = errors.New("eventwatcher: invoice is waiting for a wallet check")
+
 // applyChainTransaction is applyTransaction for a payment seen on the given chain,
 // with the wallet's status already mapped to txStatus (confirmed, seen or
 // rejected). A payment only ever counts towards an invoice on the same chain: the
 // two chains carry different assets, so a payment on one must never settle an
 // invoice issued on the other, even if it quotes that invoice's payment ID.
+//
+// A transaction first seen after the deadline of an open invoice that expiry is
+// holding for a wallet check is not recorded: it returns errHeldForWallet.
 func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, txID, txStatus, status string, amount uint64, observedAt time.Time) ([]*webhook.Delivery, error) {
 	tx, err := w.invoiceStore.Pool().Begin(ctx)
 	if err != nil {
@@ -478,7 +496,15 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 	// not closed yet: close the invoice first, then treat the transaction as a
 	// payment on a closed invoice (below).
 	txIsLate := summary.TxFirstSeenAt.After(inv.ExpiresAt)
-	if !isTerminalStatus(currentStatus) && txIsLate && now.After(w.deadline(inv, summary)) {
+	if deadline := w.deadline(inv, summary); !isTerminalStatus(currentStatus) && txIsLate && now.After(deadline) {
+		if w.heldForWallet(chain, deadline) {
+			// Expiry is still waiting for a wallet check (see walletcheck.go): a
+			// payment made on time may not have been recorded yet. Closing the
+			// invoice now would turn that payment into a late one, so nothing
+			// is recorded; the deferred Rollback undoes the ledger write.
+			log.Printf("eventwatcher: invoice %s is past its deadline and waiting for a wallet check; tx_id=%s, first seen %s (after the deadline), is left for a later wallet check, which records it once the invoice has been decided", inv.ID, txID, summary.TxFirstSeenAt.UTC().Format(time.RFC3339))
+			return nil, errHeldForWallet
+		}
 		if err := w.invoiceStore.UpdateStatusTx(ctx, tx, inv.ID, invoice.StatusExpired, nil); err != nil {
 			return nil, fmt.Errorf("update status to %q: %w", invoice.StatusExpired, err)
 		}
