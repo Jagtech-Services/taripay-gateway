@@ -80,9 +80,10 @@ func ootleOutputStatus(o ootle.Output) string {
 
 // Poll runs one pass. It returns how many outputs it fed through the ledger (new
 // outputs and ones whose state changed since the last pass). A failure on one
-// output is logged and retried on the next pass; the pass then returns an error
-// after trying every output, and does not count as a complete look at the wallet
-// for the expiry sweep (see walletcheck.go). An output the ledger can never record
+// output is retried on the next pass; the pass tries every output, then returns
+// one error giving the number that failed and the first failure (like Reconcile,
+// so a database outage is not a log line per output per poll), and does not count
+// as a complete look at the wallet for the expiry sweep (see walletcheck.go). An output the ledger can never record
 // (neverRecordable) is the exception: it is logged for manual review and skipped,
 // and does not stop the pass counting. An output first seen after the deadline of
 // an invoice the expiry sweep is holding is not a failure either: it is left for a
@@ -125,6 +126,7 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 		observedAt = observedAt.Add(-lag)
 	}
 	applied, failed := 0, 0
+	var firstFailure error
 	for _, o := range outputs {
 		if ctx.Err() != nil {
 			return applied, ctx.Err()
@@ -160,7 +162,9 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 		}
 		if err != nil {
 			failed++
-			log.Printf("eventwatcher: poll ootle: apply output %s (payment_id=%q): %v (will retry next pass)", o.ID, paymentID, err)
+			if firstFailure == nil {
+				firstFailure = fmt.Errorf("output %s (payment_id=%q): %w", o.ID, paymentID, err)
+			}
 			continue
 		}
 		p.applied[o.ID] = state
@@ -168,7 +172,7 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 		p.watcher.attemptAll(ctx, deliveries)
 	}
 	if failed > 0 {
-		return applied, fmt.Errorf("eventwatcher: poll ootle: %d output(s) could not be recorded", failed)
+		return applied, fmt.Errorf("eventwatcher: poll ootle: %d output(s) could not be recorded and will be retried on the next poll (first: %w)", failed, firstFailure)
 	}
 	counts := start.Sub(p.answeringSince) >= lag
 	p.watcher.noteOotlePoll(start, time.Now(), counts)

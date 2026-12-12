@@ -375,9 +375,18 @@ func TestOotlePoll_RecordFailureIsNotACompletePoll(t *testing.T) {
 	t.Cleanup(restore)
 
 	// The customer's on-time payment is listed by a poll that cannot record it.
+	// The poll says so in one error naming the output (the gateway's poll loop
+	// rate-limits it), not in a log line of its own per output and poll.
 	wallet.outputs = []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}
-	if _, err := p.Poll(ctx); err == nil {
+	logged := captureLog(t)
+	_, err := p.Poll(ctx)
+	if err == nil {
 		t.Errorf("Poll() while the ledger is unavailable: error = nil, want an incomplete poll")
+	} else if msg := err.Error(); !strings.Contains(msg, "1 output(s) could not be recorded") || !strings.Contains(msg, "utxo-1") || !strings.Contains(msg, inv.PaymentID) {
+		t.Errorf("Poll() error = %q, want the number of outputs that failed and the first one", msg)
+	}
+	if strings.Contains(logged.String(), "utxo-1") {
+		t.Errorf("the poll logged the failed output itself:\n%s", logged.String())
 	}
 	if got := w.WalletCheckedAt(invoice.ChainOotle); !got.Equal(before) {
 		t.Errorf("WalletCheckedAt = %v after a poll that could not record an output, want %v", got, before)

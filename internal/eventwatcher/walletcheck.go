@@ -585,13 +585,29 @@ func (w *Watcher) noteOotlePoll(start, end time.Time, counts bool) {
 // waitingFor says what chain's wallet view is waiting for, for the expiry sweep's
 // "held" line.
 func (w *Watcher) waitingFor(chain string) string {
-	if chain != invoice.ChainL1 {
-		return "waiting for a complete poll"
+	if chain == invoice.ChainOotle {
+		v := &w.ootleView
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		return w.ootleWaiting(v)
 	}
 	v := &w.l1View
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return w.l1Waiting(v)
+}
+
+// ootleWaiting says what the Ootle view is waiting for before a held invoice can
+// be released: the Ootle counterpart of l1Waiting. Called with v.mu held.
+func (w *Watcher) ootleWaiting(v *walletView) string {
+	switch {
+	case !v.uncountedSince.IsZero():
+		return fmt.Sprintf("Ootle polls complete but have not counted since %s: the wallet daemon has only just answered again, and its polls count once it has answered for %s", v.uncountedSince.UTC().Format(time.RFC3339), v.listLag)
+	case v.completedAt.IsZero():
+		return "no complete poll of the Ootle wallet daemon yet"
+	default:
+		return fmt.Sprintf("waiting for a complete poll that started at least %s after the deadline (the last complete poll finished at %s)", max(w.gate.margin, v.listLag), v.completedAt.UTC().Format(time.RFC3339))
+	}
 }
 
 func uitoa(n uint64) string {
