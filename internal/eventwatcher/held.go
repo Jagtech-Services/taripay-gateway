@@ -28,7 +28,10 @@ type heldTx struct {
 // closes. It is only a cache: after a restart the wallet check that releases an
 // invoice (a Reconcile pass, or an Ootle poll) holds its late transactions again,
 // because the invoice is still held while that check runs, and so notes them
-// again before the sweep can expire it.
+// again before the sweep can expire it. The same holds for the late transactions
+// of an invoice the settle grace keeps open: every wallet check during the grace
+// holds them again, and so does the check that releases the invoice once the
+// grace is over.
 type heldTxs struct {
 	mu        sync.Mutex
 	byPayment map[string]map[string]heldTx

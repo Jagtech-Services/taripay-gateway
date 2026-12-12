@@ -658,7 +658,15 @@ and can be paid again).
 - An invoice not paid in full is closed as `expired` once `expires_at` passes. If an
   on-time payment is still waiting to confirm, it stays open for a further grace
   period (`TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES` / `payment_settle_grace_minutes`,
-  default 60, `0` to disable).
+  default 60, `0` to disable). The grace period is for on-time payments only: a
+  payment made after `expires_at` never counts towards the invoice, however soon it
+  confirms. While the grace period keeps the invoice open, such a payment is not
+  recorded on it (it does not show in `amount_seen_utari` or
+  `amount_received_utari`); once the invoice has been decided it is recorded and
+  reported, as `payment.late` if the invoice expires (in the same step, so
+  `invoice.expired` already carries it) or as `payment.overpaid` if an on-time
+  payment confirms it. A time-locked on-time payment (see above) keeps the invoice
+  open for the grace period like any other unconfirmed one.
 - **Expiry waits for the wallet.** An unpaid invoice is only expired once the gateway
   can tell that a payment made before its deadline would have been found. For Ootle
   that is a complete poll of the wallet daemon that counts and started at least two
@@ -707,8 +715,9 @@ and can be paid again).
   next look at the wallet (within two minutes while the invoice is open) rather than
   dating the payment from the event, whether the invoice is held or kept open by the
   settle grace period. A payment made after the deadline
-  does not close a held invoice either: it is recorded, and reported as late or as an
-  overpayment, only once the invoice has been decided. If the invoice is then expired
+  does not close a held invoice either (nor one the settle grace period keeps open): it
+  is recorded, and reported as late or as an overpayment, only once the invoice has
+  been decided. If the invoice is then expired
   (or cancelled), the payment is recorded in the same step, so `invoice.expired`
   carries any confirmed amount and the closed invoice shows the payment in
   `amount_seen_utari` or `amount_received_utari` from the moment it closes. The one-minute margin, the two-minute

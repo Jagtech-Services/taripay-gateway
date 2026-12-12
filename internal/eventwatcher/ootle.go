@@ -126,8 +126,9 @@ func ootleOutputStatus(o ootle.Output, resource string) string {
 // as a complete look at the wallet for the expiry sweep (see walletcheck.go). An output the ledger can never record
 // (neverRecordable) is the exception: it is logged for manual review and skipped,
 // and does not stop the pass counting. An output first seen after the deadline of
-// an invoice the expiry sweep is holding is not a failure either: it is left for a
-// pass after the invoice has been decided (errHeldForWallet), and keeps the date
+// an invoice the expiry sweep is holding, or after the expires_at of one the settle
+// grace keeps open for an on-time payment, is not a failure either: it is left for
+// a pass after the invoice has been decided (errHeldForWallet), and keeps the date
 // the pass that first saw it gave it. Nor is an output whose payment ID matches no
 // invoice in this database: it is skipped, and its payment ID is logged once per
 // run of the gateway, together with the others the pass met (unknownPayments). A failure to list the wallet's outputs is returned at once.
@@ -229,10 +230,10 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 		}
 		deliveries, err := p.watcher.applyChainTransaction(ctx, invoice.ChainOotle, paymentID, o.ID, ootleOutputStatus(o, p.resource), walletStatus, o.Value, dated)
 		if errors.Is(err, errHeldForWallet) {
-			// Late on an invoice expiry is holding: left (uncached) for a
-			// poll after the invoice has been decided. Not a failure, or the
-			// poll that decides it could never complete. It keeps the date
-			// this poll gave it.
+			// Late on an invoice expiry is holding, or that the settle grace
+			// keeps open: left (uncached) for a poll after the invoice has
+			// been decided. Not a failure, or the poll that decides it could
+			// never complete. It keeps the date this poll gave it.
 			if !heldBack {
 				p.heldBack[o.ID] = dated
 			}

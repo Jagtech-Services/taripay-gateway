@@ -420,10 +420,12 @@ var mergeableEvents = map[string]bool{
 //     never moves backwards except when the wallet rejects the only payment seen.
 //   - "On time" means the payment was first SEEN at or before expires_at; it does
 //     not have to confirm by then (deadline).
-//   - A transaction first seen after an invoice's deadline does not reopen or pay
-//     it. If the sweep has not closed the invoice yet, it is closed here first,
-//     unless expiry is still waiting for a wallet check: then the transaction is
-//     not recorded yet (errHeldForWallet).
+//   - A transaction first seen after an invoice's expires_at never pays it or
+//     changes its status. While the settle grace keeps the invoice open for an
+//     on-time payment, it is not recorded yet (errHeldForWallet): the grace is for
+//     on-time payments only. Past the deadline, if the sweep has not closed the
+//     invoice yet, it is closed here first, unless expiry is still waiting for a
+//     wallet check: then the transaction is not recorded yet either.
 //   - A newly confirmed transaction on a closed invoice is still recorded in the
 //     received total and reported: "payment.overpaid" on a confirmed invoice,
 //     "payment.late" on an expired/cancelled/rejected one. The invoice's status is
@@ -451,7 +453,10 @@ func (w *Watcher) applyTransaction(ctx context.Context, paymentID, txID, status 
 //     date for (a live event whose wallet record could not be read) on an open
 //     invoice past its expires_at. Dated now it would count as late for good
 //     (first_seen_at is set once), although it may have been mined before the
-//     deadline; the wallet's record dates it by its block.
+//     deadline; the wallet's record dates it by its block;
+//   - one first seen after the expires_at of an invoice that the settle grace
+//     keeps open for an on-time payment. The grace is for that payment: recorded,
+//     a late payment would count towards the invoice.
 //
 // It is not a failure: callers leave the transaction for a later wallet check (a
 // Reconcile pass while the invoice is open, ReconcileClosed or a live event once it
@@ -472,8 +477,9 @@ var errHeldForWallet = errors.New("eventwatcher: invoice is waiting for a wallet
 // means the gateway has no date for it but now.
 //
 // A transaction first seen after the deadline of an open invoice that expiry is
-// holding for a wallet check is not recorded, nor (with expiry waiting for the
-// wallet) is an undated layer-1 transaction on an open invoice past its
+// holding for a wallet check is not recorded, nor is one first seen after the
+// expires_at of an invoice the settle grace keeps open, nor (with expiry waiting
+// for the wallet) is an undated layer-1 transaction on an open invoice past its
 // expires_at: it returns errHeldForWallet.
 func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, txID, txStatus, status string, amount uint64, observedAt time.Time) ([]*webhook.Delivery, error) {
 	tx, err := w.invoiceStore.Pool().Begin(ctx)
@@ -551,11 +557,32 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 	now := time.Now().UTC()
 	currentStatus := inv.Status
 
-	// A transaction first seen after the deadline, on an invoice the sweep has
-	// not closed yet: close the invoice first, then treat the transaction as a
-	// payment on a closed invoice (below).
+	// A transaction made after the invoice's expires_at, on an invoice that is
+	// still open. It never pays the invoice or changes its status.
 	txIsLate := summary.TxFirstSeenAt.After(inv.ExpiresAt)
-	if deadline := w.deadline(inv, summary); !isTerminalStatus(currentStatus) && txIsLate && now.After(deadline) {
+	if deadline := w.deadline(inv, summary); !isTerminalStatus(currentStatus) && txIsLate {
+		held := heldTx{txID: txID, txStatus: txStatus, walletStatus: status, amount: amount, observedAt: observedAt}
+		if !now.After(deadline) {
+			// The settle grace keeps the invoice open for an on-time payment
+			// still waiting to confirm. The grace is for that payment only:
+			// recorded now, a confirmed late payment would count towards the
+			// invoice like an on-time one, so a payer could keep the grace open
+			// with a dust payment made in time (time-locked, it stays unconfirmed
+			// for the whole grace) and pay the rest late. So nothing is recorded
+			// (the deferred Rollback undoes the ledger write) until the invoice
+			// has been decided: the sweep that expires it records the
+			// transaction (closeInvoiceTx) and reports it as payment.late; if an
+			// on-time payment confirms it instead, the next wallet check records
+			// the transaction as an overpayment. Every wallet check meets it again
+			// while the grace lasts, so it is logged once, and again only if what
+			// would be recorded for it changes (heldTxs.note).
+			if w.held.note(paymentID, held) {
+				log.Printf("eventwatcher: invoice %s is open past its expires_at only for the settle grace period of an on-time payment (until %s); tx_id=%s (%d utari, %s), made %s (after the expires_at), does not count towards it and is left for a later wallet check, which records it once the invoice has been decided", inv.ID, deadline.UTC().Format(time.RFC3339), txID, amount, txStatus, summary.TxFirstSeenAt.UTC().Format(time.RFC3339))
+			}
+			return nil, errHeldForWallet
+		}
+		// Past the deadline: close the invoice first, then treat the transaction
+		// as a payment on a closed invoice (below).
 		if w.heldForWallet(chain, deadline) {
 			// Expiry is still waiting for a wallet check (see walletcheck.go): a
 			// payment made on time may not have been recorded yet. Closing the
@@ -565,7 +592,7 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 			// closes the invoice (closeInvoiceTx). Every wallet check holds it
 			// again while the invoice is held, so it is logged once, and again
 			// only if what would be recorded for it changes (heldTxs.note).
-			if w.held.note(paymentID, heldTx{txID: txID, txStatus: txStatus, walletStatus: status, amount: amount, observedAt: observedAt}) {
+			if w.held.note(paymentID, held) {
 				log.Printf("eventwatcher: invoice %s is past its deadline and waiting for a wallet check; tx_id=%s, first seen %s (after the deadline), is left for a later wallet check, which records it once the invoice has been decided", inv.ID, txID, summary.TxFirstSeenAt.UTC().Format(time.RFC3339))
 			}
 			return nil, errHeldForWallet

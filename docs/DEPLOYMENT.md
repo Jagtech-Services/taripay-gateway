@@ -343,6 +343,11 @@ it. The README gives the rules under
 A late payment does not pay the invoice: the invoice is closed as `expired`, and the
 payment is reported to the store as `payment.late`. The grace period does not help a
 late payment. It only gives a payment made in time longer to reach its confirmations.
+While it keeps an invoice open, a late payment is not recorded on the invoice at all,
+however soon it confirms; it is recorded once the invoice closes, and reported as
+`payment.late` (or as `payment.overpaid`, if a payment made in time confirms the
+invoice). So a customer cannot keep the grace period open with a small payment made
+in time (for example a time-locked one, which stays unconfirmed) and pay the rest late.
 
 The other side of this rule: the gateway does not expire an unpaid invoice until it can
 tell that no payment made in time is still to be found. An invoice can therefore stay
