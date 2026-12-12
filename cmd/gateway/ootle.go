@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Jagtech-Services/taripay-gateway/internal/config"
 	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 )
 
@@ -24,7 +25,10 @@ type ootleWalletClient interface {
 // on first use and then kept, so the gateway starts even if the wallet daemon is
 // not up yet and never needs the merchant's address written into its config.
 type ootleWallet struct {
-	client          ootleWalletClient
+	client ootleWalletClient
+	// network is the configured Tari network (config.Config.Network); the
+	// account's address must belong to it.
+	network         string
 	accountName     string
 	resourceAddress string
 
@@ -33,12 +37,18 @@ type ootleWallet struct {
 	address ootle.Address
 }
 
-func newOotleWallet(client ootleWalletClient, accountName, resourceAddress string) *ootleWallet {
-	return &ootleWallet{client: client, accountName: accountName, resourceAddress: resourceAddress}
+// newOotleWallet binds client to the account and resource. network is the Tari
+// network the account must be on; an empty network matches no account, so a wallet
+// built without one never hands out an address.
+func newOotleWallet(client ootleWalletClient, network, accountName, resourceAddress string) *ootleWallet {
+	return &ootleWallet{client: client, network: network, accountName: accountName, resourceAddress: resourceAddress}
 }
 
 // account returns the receiving account, asking the wallet daemon if it has not
-// answered successfully before.
+// answered successfully before. An account whose address is on another network
+// than the configured one is refused (an error wrapping config.ErrWrongNetwork)
+// and not kept, so every later call asks again and fails the same way until the
+// wallet daemon is fixed.
 func (o *ootleWallet) account(ctx context.Context) (ootle.Account, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -52,6 +62,9 @@ func (o *ootleWallet) account(ctx context.Context) (ootle.Account, error) {
 	address, err := ootle.ParseAddress(acct.Address)
 	if err != nil {
 		return ootle.Account{}, fmt.Errorf("ootle: wallet daemon returned account address %q: %w", acct.Address, err)
+	}
+	if err := config.CheckNetwork("Ootle wallet daemon's account", address.Network(), o.network); err != nil {
+		return ootle.Account{}, fmt.Errorf("ootle: %w", err)
 	}
 	o.cached, o.address = &acct, address
 	return acct, nil

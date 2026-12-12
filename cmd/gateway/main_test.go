@@ -22,6 +22,7 @@ import (
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/admin"
+	"github.com/Jagtech-Services/taripay-gateway/internal/config"
 	"github.com/Jagtech-Services/taripay-gateway/internal/db"
 	"github.com/Jagtech-Services/taripay-gateway/internal/eventwatcher"
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
@@ -922,10 +923,14 @@ func TestParseFlags_WebhookHMACSecretIsNotARegisteredFlag(t *testing.T) {
 func TestParseFlags_RemainingFlagsStillWork(t *testing.T) {
 	flags, printVersion, err := parseFlags(newTestFlagSet(), []string{
 		"-config=/etc/taripay/config.toml",
+		"-network=esmeralda",
 		"-wallet-grpc-addr=127.0.0.1:9999",
 		"-http-addr=:9090",
+		"-confirmation-depth=20",
+		"-invoice-ttl-minutes=45",
 		"-webhook-callback-url=https://merchant.example/webhook",
 		"-admin-auth-token=some-admin-token",
+		"-ootle-walletd-url=http://127.0.0.1:5100",
 	})
 	if err != nil {
 		t.Fatalf("parseFlags() error = %v", err)
@@ -948,6 +953,18 @@ func TestParseFlags_RemainingFlagsStillWork(t *testing.T) {
 	if flags.AdminAuthToken != "some-admin-token" {
 		t.Errorf("AdminAuthToken = %q, want the -admin-auth-token flag value", flags.AdminAuthToken)
 	}
+	if flags.Network != "esmeralda" {
+		t.Errorf("Network = %q, want the -network flag value", flags.Network)
+	}
+	if flags.OotleWalletdURL != "http://127.0.0.1:5100" {
+		t.Errorf("OotleWalletdURL = %q, want the -ootle-walletd-url flag value", flags.OotleWalletdURL)
+	}
+	if flags.ConfirmationDepth == nil || *flags.ConfirmationDepth != 20 {
+		t.Errorf("ConfirmationDepth = %v, want a pointer to 20 (the -confirmation-depth flag value)", flags.ConfirmationDepth)
+	}
+	if flags.InvoiceTTLMinutes == nil || *flags.InvoiceTTLMinutes != 45 {
+		t.Errorf("InvoiceTTLMinutes = %v, want a pointer to 45 (the -invoice-ttl-minutes flag value)", flags.InvoiceTTLMinutes)
+	}
 	// PostgresDSN/WebhookHMACSecret must remain unset by parseFlags itself (no
 	// flag populates them) — config.Load is still responsible for resolving
 	// them from env var/config file, which parseFlags has no part in.
@@ -956,6 +973,38 @@ func TestParseFlags_RemainingFlagsStillWork(t *testing.T) {
 	}
 	if flags.WebhookHMACSecret != "" {
 		t.Errorf("WebhookHMACSecret = %q, want empty (parseFlags never populates this field)", flags.WebhookHMACSecret)
+	}
+}
+
+// TestParseFlags_IntFlagsOnlyOverrideWhenGiven: an absent -confirmation-depth or
+// -invoice-ttl-minutes must leave its pointer nil so config.Load falls through to
+// the env var, config file and default; an explicit 0 must still arrive as 0 so
+// config.Load can reject it rather than silently using the default.
+func TestParseFlags_IntFlagsOnlyOverrideWhenGiven(t *testing.T) {
+	flags, _, err := parseFlags(newTestFlagSet(), nil)
+	if err != nil {
+		t.Fatalf("parseFlags() error = %v", err)
+	}
+	if flags.ConfirmationDepth != nil || flags.InvoiceTTLMinutes != nil {
+		t.Errorf("no flags given: ConfirmationDepth = %v, InvoiceTTLMinutes = %v; want both nil", flags.ConfirmationDepth, flags.InvoiceTTLMinutes)
+	}
+	if flags.Network != "" {
+		t.Errorf("no flags given: Network = %q, want empty", flags.Network)
+	}
+
+	flags, _, err = parseFlags(newTestFlagSet(), []string{"-confirmation-depth=0", "-invoice-ttl-minutes=0"})
+	if err != nil {
+		t.Fatalf("parseFlags() error = %v", err)
+	}
+	if flags.ConfirmationDepth == nil || *flags.ConfirmationDepth != 0 {
+		t.Errorf("-confirmation-depth=0: ConfirmationDepth = %v, want a pointer to 0", flags.ConfirmationDepth)
+	}
+	if flags.InvoiceTTLMinutes == nil || *flags.InvoiceTTLMinutes != 0 {
+		t.Errorf("-invoice-ttl-minutes=0: InvoiceTTLMinutes = %v, want a pointer to 0", flags.InvoiceTTLMinutes)
+	}
+
+	if _, _, err := parseFlags(newTestFlagSet(), []string{"-confirmation-depth=ten"}); err == nil {
+		t.Error("parseFlags(-confirmation-depth=ten) error = nil, want an error")
 	}
 }
 
@@ -1130,6 +1179,35 @@ func TestAPIAuth_AuthorisedRequestsAreNotLoggedAsFailures(t *testing.T) {
 	if strings.Contains(logBuf.String(), "authentication failed") {
 		t.Errorf("an authorised request was logged as a failure: %s", logBuf.String())
 	}
+}
+
+// TestPostInvoice_L1WalletOnWrongNetworkIs502: when the layer-1 address resolver
+// refuses the wallet's address for being on another network (as main's
+// resolveAddress does through config.CheckL1Address), no invoice is created, the
+// store sees 502 without detail, and the log names both networks.
+func TestPostInvoice_L1WalletOnWrongNetworkIs502(t *testing.T) {
+	srv := setupTestServer(t, config.CheckNetwork("layer-1 wallet", "esmeralda", "mainnet"))
+	logBuf := captureLog(t)
+
+	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-l1-wrong-network", AmountUTari: 1000})
+	resp, err := postInvoice(srv.URL, body)
+	if err != nil {
+		t.Fatalf("POST /invoice: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("status = %d, want 502", resp.StatusCode)
+	}
+	if strings.Contains(string(respBody), "esmeralda") {
+		t.Errorf("response %s reveals the wallet's network to the caller", respBody)
+	}
+	for _, want := range []string{"esmeralda", "mainnet"} {
+		if !strings.Contains(logBuf.String(), want) {
+			t.Errorf("log %q does not name %q", logBuf.String(), want)
+		}
+	}
+	verifyNoRowForOrderRef(t, "order-l1-wrong-network")
 }
 
 func TestPostInvoice_RetryReturnsSameInvoiceWith200(t *testing.T) {

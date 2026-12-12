@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/Jagtech-Services/taripay-gateway/internal/config"
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
 	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 )
@@ -15,6 +17,10 @@ import (
 // testOotleAddress is the address literal from tari-ootle
 // crates/ootle_address/src/macros.rs.
 const testOotleAddress = "otl_loc_1nsy5c5mfn7jgmg5nm3s3m4vr829tgpeehmymkme6k5wszde6wc7zcfwtyyxwn62tqefqyfyjangalt4zrygzwyf8c6c2jtfqyd8dk0gtwcv5x"
+
+// testOotleNetwork is the network testOotleAddress belongs to (its otl_loc_
+// prefix), which these tests configure the wallet for.
+const testOotleNetwork = "localnet"
 
 type fakeOotleClient struct {
 	account      ootle.Account
@@ -40,7 +46,7 @@ func (f *fakeOotleClient) ListOutputs(_ context.Context, resourceAddress, accoun
 
 func TestOotleWallet_InvoiceAddressCarriesThePaymentID(t *testing.T) {
 	client := &fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}
-	w := newOotleWallet(client, "merchant", ootle.NativeTariResourceAddress)
+	w := newOotleWallet(client, testOotleNetwork, "merchant", ootle.NativeTariResourceAddress)
 
 	const paymentID = "0d8f7a0e-6f0b-4c53-9d0e-2f1f5f7f1a11"
 	addr, err := w.invoiceAddress(paymentID)
@@ -79,7 +85,7 @@ func TestOotleWallet_InvoiceAddressCarriesThePaymentID(t *testing.T) {
 
 func TestOotleWallet_RetriesTheAccountLookupAfterAFailure(t *testing.T) {
 	client := &fakeOotleClient{accountErr: errors.New("connection refused")}
-	w := newOotleWallet(client, "", ootle.NativeTariResourceAddress)
+	w := newOotleWallet(client, testOotleNetwork, "", ootle.NativeTariResourceAddress)
 	if _, err := w.invoiceAddress("pid"); err == nil {
 		t.Fatal("invoiceAddress() succeeded with the wallet daemon down")
 	}
@@ -95,14 +101,80 @@ func TestOotleWallet_RetriesTheAccountLookupAfterAFailure(t *testing.T) {
 
 	// An address the wallet daemon returns that is not a valid Ootle address is
 	// refused rather than handed to a customer.
-	bad := newOotleWallet(&fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: "not-an-address"}}, "", "")
+	bad := newOotleWallet(&fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: "not-an-address"}}, testOotleNetwork, "", "")
 	if _, err := bad.invoiceAddress("pid"); !errors.Is(err, ootle.ErrInvalidAddress) {
 		t.Errorf("invalid account address: error = %v, want ErrInvalidAddress", err)
 	}
 }
 
+// TestOotleWallet_RefusesAnAccountOnAnotherNetwork: a wallet daemon whose account
+// address belongs to another network than the configured one never has an address
+// handed out, the error names both networks, and the refused account is not kept,
+// so the check runs again on every call rather than only at startup.
+func TestOotleWallet_RefusesAnAccountOnAnotherNetwork(t *testing.T) {
+	client := &fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}
+	w := newOotleWallet(client, "mainnet", "", ootle.NativeTariResourceAddress)
+
+	addr, err := w.invoiceAddress("pid")
+	if !errors.Is(err, config.ErrWrongNetwork) {
+		t.Fatalf("invoiceAddress() = %q, %v; want an error wrapping ErrWrongNetwork", addr, err)
+	}
+	for _, want := range []string{testOotleNetwork, "mainnet", "TARIPAY_NETWORK"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+	if _, err := w.listOutputs(context.Background()); !errors.Is(err, config.ErrWrongNetwork) {
+		t.Errorf("listOutputs() error = %v, want ErrWrongNetwork", err)
+	}
+	if _, err := w.account(context.Background()); !errors.Is(err, config.ErrWrongNetwork) {
+		t.Errorf("account() error = %v, want ErrWrongNetwork", err)
+	}
+	if client.accountCalls != 3 {
+		t.Errorf("GetAccount calls = %d, want 3: a refused account must not be cached", client.accountCalls)
+	}
+	if client.listAccount != "" {
+		t.Errorf("listOutputs reached the wallet daemon for account %q on the wrong network", client.listAccount)
+	}
+
+	// A wallet built without a network refuses every account.
+	none := newOotleWallet(&fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}, "", "", "")
+	if _, err := none.invoiceAddress("pid"); !errors.Is(err, config.ErrWrongNetwork) {
+		t.Errorf("no configured network: error = %v, want ErrWrongNetwork", err)
+	}
+}
+
+// TestPostInvoice_OotleWalletOnWrongNetworkIs502: an invoice on a wallet on the
+// wrong network is not created; the store sees 502 and the log names both networks.
+func TestPostInvoice_OotleWalletOnWrongNetworkIs502(t *testing.T) {
+	wallet := newOotleWallet(&fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}, "mainnet", "", ootle.NativeTariResourceAddress)
+	srv := setupTestServerWithStore(t, nil, func(s *invoice.Store) {
+		s.WithChainResolver(invoice.ChainOotle, wallet.invoiceAddress)
+	})
+	logBuf := captureLog(t)
+
+	resp, err := postInvoice(srv.URL, []byte(`{"order_ref":"order-wrong-network","amount_utari":1000,"chain":"ootle"}`))
+	if err != nil {
+		t.Fatalf("POST /invoice: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("status = %d, want 502", resp.StatusCode)
+	}
+	if strings.Contains(string(body), "otl_") {
+		t.Errorf("response %s carries an Ootle address", body)
+	}
+	for _, want := range []string{"wrong Tari network", testOotleNetwork, "mainnet"} {
+		if !strings.Contains(logBuf.String(), want) {
+			t.Errorf("log %q does not mention %q", logBuf.String(), want)
+		}
+	}
+	verifyNoRowForOrderRef(t, "order-wrong-network")
+}
+
 func TestPostInvoice_Ootle(t *testing.T) {
-	wallet := newOotleWallet(&fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}, "", ootle.NativeTariResourceAddress)
+	wallet := newOotleWallet(&fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}, testOotleNetwork, "", ootle.NativeTariResourceAddress)
 	srv := setupTestServerWithStore(t, nil, func(s *invoice.Store) {
 		s.WithChainResolver(invoice.ChainOotle, wallet.invoiceAddress)
 	})
