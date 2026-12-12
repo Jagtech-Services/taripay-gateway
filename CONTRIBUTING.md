@@ -1,0 +1,438 @@
+# Contributing to TariPay Gateway
+
+TariPay Gateway is a self-hosted payment gateway for Tari. A merchant runs one gateway
+next to their own Tari wallet. The gateway creates an invoice for each order, watches the
+wallet for the payment, records it in PostgreSQL, and tells the merchant's store about it
+with signed webhooks.
+
+This file explains how to set up a development environment, which checks a change has to
+pass, how commits and pull requests should look, how to change the database schema, and
+which project rules every change has to respect.
+
+- `README.md` describes the HTTP API, the main settings, the invoice lifecycle and the
+  webhooks.
+- `AGENTS.md` holds the project's conventions in the form given to AI coding agents.
+- `SECURITY.md` explains how to report a security problem. Please do not open a public
+  issue for one.
+
+If you plan a larger change, it is worth opening an issue first to check that it fits the
+project's scope (see [Project rules](#project-rules)).
+
+## What you need
+
+| Tool | Version | Used for |
+|---|---|---|
+| Go | 1.25.14 or newer | Building and testing. `go.mod` declares `go 1.25.14`, and CI installs the version named in that file. |
+| PostgreSQL | CI uses 17 | Most of the tests run against a real database. Other versions are not tested. |
+| golangci-lint | v2.13 | Linting. CI pins this version. |
+| Docker | optional | The easiest way to get a throwaway PostgreSQL. It also lets you try the container image build. |
+
+You do not need a Tari wallet to build the gateway or to run its tests. The tests replace
+the wallets and the store's webhook endpoint with fakes.
+
+## Get the code and build it
+
+```sh
+git clone https://github.com/Jagtech-Services/taripay-gateway.git
+cd taripay-gateway
+go build ./...
+```
+
+The code is laid out as `cmd/<binary>/main.go` plus `internal/<package>/`:
+
+| Path | What it holds |
+|---|---|
+| `cmd/gateway` | The gateway itself: flags, startup, the invoice HTTP API and `GET /health`. |
+| `cmd/healthcheck` | A small helper the container image uses for its health check. |
+| `internal/config` | Reads every setting from flags, environment variables, a TOML file and defaults. |
+| `internal/db` | The PostgreSQL connection, the migration runner and the SQL migrations. |
+| `internal/invoice` | Invoices and the ledger of payments recorded against them. |
+| `internal/eventwatcher` | Watches the wallets for payments and moves invoices through their lifecycle. |
+| `internal/webhook` | The webhook queue, signing and delivery. |
+| `internal/admin` | The admin UI (Go templates and HTMX). |
+| `internal/httpauth` | The bearer-token check used by the invoice API. |
+| `internal/ootle` | Ootle (layer 2) addresses and the read-only client for the Ootle wallet daemon. |
+
+## Running the tests
+
+Most of the test suite, about three quarters of the tests at the time of writing, talks to
+a real PostgreSQL database. The tests find it through the environment variable
+`TARIPAY_TEST_POSTGRES_DSN`, which holds a PostgreSQL connection string.
+
+> **The tests wipe the database they are given.** Each database-backed test starts by
+> dropping the gateway's tables and creating them again. Give the tests a database of
+> their own. Never point `TARIPAY_TEST_POSTGRES_DSN` at a database that holds real
+> invoices.
+
+### Start a throwaway database
+
+Any empty PostgreSQL database will do, as long as the user in the connection string may
+create and drop tables in it. With Docker, this starts one with the same image, user,
+password and database name that CI uses, reachable from your own machine only:
+
+```sh
+docker run --rm -d --name taripay-test-postgres \
+  -e POSTGRES_USER=taripay \
+  -e POSTGRES_PASSWORD=taripay \
+  -e POSTGRES_DB=taripay_test \
+  -p 127.0.0.1:5432:5432 \
+  postgres:17
+```
+
+Give the database a few seconds to start before you run the tests. If port 5432 is
+already in use on your machine, change the first `5432` to a free port and use the same
+port in the connection string below. When you are finished,
+`docker stop taripay-test-postgres` stops the database and deletes it.
+
+### Run the tests
+
+```sh
+export TARIPAY_TEST_POSTGRES_DSN=postgres://taripay:taripay@127.0.0.1:5432/taripay_test
+go test -p 1 -count=1 -race -v ./...
+```
+
+This is the test command CI runs. Each flag is there for a reason:
+
+- `-p 1` tests one package at a time. By default Go tests several packages at once, and
+  every database-backed package resets the same database, so two packages running
+  together would delete each other's tables. **Do not leave this flag out.**
+- `-count=1` makes Go run the tests again instead of reusing a cached result.
+- `-race` turns on Go's race detector.
+- `-v` lists every test, including any that were skipped.
+
+`AGENTS.md` lists the short form `go test ./...`. Whenever the database variable is set,
+use the full command above instead.
+
+For the same reason as `-p 1`, do not call `t.Parallel()` in a test that uses the
+database.
+
+### If `TARIPAY_TEST_POSTGRES_DSN` is not set
+
+The tests that need a database do not fail. They skip themselves with this message:
+
+```
+SKIP: TARIPAY_TEST_POSTGRES_DSN not set, no live Postgres to test against
+```
+
+`go test` still reports success, but only the tests that need no database have run: all
+of `internal/config`, `internal/httpauth` and `internal/ootle`, and a minority of the
+tests in the other packages. The database-backed tests in `cmd/gateway`,
+`internal/admin`, `internal/db`, `internal/eventwatcher`, `internal/invoice` and
+`internal/webhook` have not. A passing run without the variable therefore says very
+little. Without `-v` the skipped tests are not shown at all.
+
+### Tests are part of every change
+
+New behaviour needs tests, and a bug fix needs a test that fails without the fix. "There
+were no tests for this before" is not a reason to leave them out. Follow the pattern the
+existing tests use: a real database, and fakes for the wallets and for the store's webhook
+endpoint. A new database-backed test should use its package's existing setup helper, so
+that it skips when the variable is unset and starts from a clean schema like the others.
+
+## Running the gateway on your machine
+
+```sh
+export TARIPAY_POSTGRES_DSN=postgres://USER:PASSWORD@HOST:5432/DATABASE
+go run ./cmd/gateway
+```
+
+- The database connection string is the only setting that must be set. Without it the
+  gateway exits with an error.
+- Use a different database from the one the tests use, because the tests wipe theirs.
+- On startup the gateway applies any database migrations that have not been applied yet.
+- It listens on `:8090` and expects a `minotari_console_wallet` gRPC service at
+  `127.0.0.1:18143` unless told otherwise.
+- Without a reachable wallet the gateway still starts. `GET /health` then answers `503`,
+  and creating a layer-1 invoice fails with `502`.
+- `POST /invoice` answers `503` until `TARIPAY_API_AUTH_TOKEN` is set, and the admin UI is
+  not served until `TARIPAY_ADMIN_AUTH_TOKEN` is set.
+
+`README.md` describes the main settings. `internal/config/config.go` holds the complete
+list of the gateway's settings, with their environment variables and defaults, and
+`go run ./cmd/gateway -h` lists the command-line flags.
+
+If you test with real payments, use a wallet on a Tari test network, never one that holds
+real funds.
+
+## Checks that must pass
+
+A change is complete only when all of these pass. They are the checks CI runs on every
+pull request (`.github/workflows/ci.yml`).
+
+| Check | Command | It passes when |
+|---|---|---|
+| Build | `go build ./...` | It exits without an error. |
+| Vet | `go vet ./...` | It reports nothing. |
+| Format | `gofmt -l .` | It prints nothing. `gofmt -w .` fixes the files it lists. |
+| Lint | `golangci-lint run` | It reports nothing. |
+| Tests | `go test -p 1 -count=1 -race -v ./...` | Every test passes, with `TARIPAY_TEST_POSTGRES_DSN` set so that none of the database tests are skipped. |
+
+Notes:
+
+- CI runs golangci-lint **v2.13** with the configuration in `.golangci.yml`. Install it
+  as described on <https://golangci-lint.run>. A different version may report different
+  findings; CI's result is the one that counts.
+- If you add, remove or upgrade a dependency, run `go mod tidy` and commit `go.mod` and
+  `go.sum` together.
+- A second workflow, `.github/workflows/docker-build.yml`, repeats the same checks and
+  then builds the container image on every pull request. If you change the Dockerfile, or
+  add files the build needs, you can try the build yourself with
+  `docker build -f docker/gateway/Dockerfile .`
+- Update `README.md` when you change the API, a setting, a default or a webhook. It is
+  what operators read.
+
+## Commits and pull requests
+
+### Commit messages
+
+Commits must follow [Conventional Commits](https://www.conventionalcommits.org/):
+
+```
+type(scope): short summary of the change
+
+A few plain sentences: what was wrong or missing, and what the change does about it.
+```
+
+The scope is optional. When you use one, name the package or area the change touches,
+for example `gateway`, `admin`, `webhook`, `eventwatcher`, `invoice`, `config` or `ootle`.
+
+The type matters, because it decides the next version number under
+[Semantic Versioning](https://semver.org/). The examples are real commits from this
+repository.
+
+| Commit | Example | Next version before 1.0.0 | Next version from 1.0.0 |
+|---|---|---|---|
+| `fix:` | `fix(eventwatcher): count each wallet transaction once via a ledger` | Patch: `0.y.Z` | Patch: `x.y.Z` |
+| `feat:` | `feat(gateway): let the store cancel an unpaid invoice` | Minor: `0.Y.0` | Minor: `x.Y.0` |
+| `!` after the type or scope, or a `BREAKING CHANGE:` footer | `feat(gateway)!: require an API token to create invoices and reject conflicting retries` | Minor: `0.Y.0` | Major: `X.0.0` |
+| `docs:`, `test:`, `refactor:`, `build:`, `ci:`, `chore:` | `ci: add GitHub Actions CI workflow` | No release on their own | No release on their own |
+
+Choose the type by what the change means to someone who runs the gateway, not by the size
+of the diff.
+
+A change is **breaking** when an existing installation, or the store's plugin, has to
+change for things to keep working. Typical cases are a setting that becomes required or
+is renamed, a change to an API request or response, and a change to the webhook body or
+its signature. Mark it with `!` and add a `BREAKING CHANGE:` footer that tells operators
+what they have to do, as the example in the table does.
+
+[release-please](https://github.com/googleapis/release-please) reads the commit types on
+`main` and proposes each release; see [docs/RELEASING.md](docs/RELEASING.md). The first
+release will be `0.1.0`. Before `1.0.0`, a breaking change bumps the minor version, not
+the major one (`bump-minor-pre-major` in `release-please-config.json`). Because pull
+requests are rebase-merged, release-please sees every commit of a pull request, not
+just its title: each commit needs a Conventional Commit message, and a commit that does
+not follow the format is left out of the version and the changelog.
+
+### Branches and history
+
+- **Never commit or push directly to `main`.** Every change arrives through a pull
+  request from a branch.
+- **Rebase, never merge.** A pull request branch must not contain merge commits. To bring
+  your branch up to date, rebase it on `main` and force-push it:
+
+  ```sh
+  git fetch origin
+  git rebase origin/main
+  git push --force-with-lease
+  ```
+
+### Pull requests
+
+Use the same `type(scope): summary` format for the pull request title. In the
+description, say:
+
+- what the change does and why;
+- how you tested it, including whether the database tests ran or were skipped;
+- every new or changed setting and default, and where each default value comes from;
+- whether it contains a database migration;
+- whether it is a breaking change, and what an operator has to do;
+- whether an AI tool wrote any of its commits, which parts, and which model (see
+  [AI-assisted contributions](#ai-assisted-contributions)).
+
+## Adding a database migration
+
+The schema is changed only through SQL files in `internal/db/migrations/`. The gateway
+has its own small migration runner in `internal/db/db.go`. It does not use a migration
+framework, so there is no extra tool to install.
+
+### How migrations are applied
+
+Every `.sql` file in that directory is compiled into the gateway binary
+(`//go:embed migrations/*.sql`). Each time the gateway starts, it:
+
+1. creates a `schema_migrations` table if there is none;
+2. sorts the `*.up.sql` files by name;
+3. runs each one that is not yet recorded in `schema_migrations`, inside its own
+   transaction, and records it there under its file name without the `.up.sql` ending.
+
+If a migration fails, its transaction is rolled back and the gateway refuses to start.
+So a migration either applies completely or not at all, and operators get schema changes
+simply by starting a newer gateway.
+
+### Steps
+
+1. Take the next unused four-digit number and a short lower-case description, and create
+   a pair of files:
+
+   ```
+   internal/db/migrations/NNNN_description.up.sql
+   internal/db/migrations/NNNN_description.down.sql
+   ```
+
+   An existing pair is `0007_invoice_chain.up.sql` and `0007_invoice_chain.down.sql`.
+   Keep the leading zeros, because the files are applied in name order.
+2. Write the change in the `.up.sql` file. Start with a comment that says what the
+   migration does and why, and what happens to rows that already exist.
+3. Write the exact reverse in the `.down.sql` file. The gateway never runs it, but the
+   test suite does: `internal/db/migrations_test.go` applies every migration, reverts
+   every migration, and applies them all again. That test fails if your `.down.sql` is
+   missing or if its SQL fails, but it does not prove that the reverse is complete. For
+   the usual kind of migration, one that adds a column, an index or a constraint to an
+   existing table, a `.down.sql` that leaves part of the change behind still passes,
+   because reverting the earlier migrations drops the whole table afterwards.
+
+   So check the reverse by hand. One way: take a scratch database that has every
+   migration before yours applied (running a gateway built without your migration
+   against it once does that), and save the output of `pg_dump --schema-only` for it.
+   Apply your `.up.sql` and then your `.down.sql` with `psql`, save the output of
+   `pg_dump --schema-only` again, and compare the two. They should be identical, apart
+   from the `\restrict` and `\unrestrict` lines, which recent versions of `pg_dump` fill
+   with a random key.
+4. Do not register the files anywhere. They are picked up by name.
+5. If the migration creates a new table, add that table to the reset statement in the
+   test helpers. Each helper starts with
+   `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`
+   and then applies every migration again. A table that is missing from that list
+   survives the reset, and the migration that creates it then fails because the table
+   already exists. Search the `_test.go` files for `DROP TABLE IF EXISTS schema_migrations`
+   to find every copy.
+6. Run the full test suite against a database, as described above.
+
+### Rules
+
+- **Never edit or rename a migration that is already on `main`.** A database that has
+  applied it will not run it again, so your edit would reach new installations only.
+  Add a new migration instead.
+- **Remember the data that is already there.** Migrations run against databases that
+  hold a merchant's real invoices. A new `NOT NULL` column needs a `DEFAULT`, as in
+  `0003_amount_received.up.sql`.
+- **Each file runs inside one transaction.** Statements that PostgreSQL refuses to run
+  inside a transaction, such as `CREATE INDEX CONCURRENTLY`, cannot be used.
+
+## Project rules
+
+Most of these rules come from `AGENTS.md`. The others are decisions recorded in the code,
+and each one says where. A pull request that breaks a rule will be asked to change,
+however good the code is.
+
+### One merchant per gateway
+
+Every deployment is single-tenant: one gateway, one wallet and one database, for one
+merchant. Someone else may run a merchant's gateway for them, but each merchant still
+gets a gateway, a wallet and a database of their own. Do not add anything that puts
+several merchants' funds, wallets or records into one process or one database. For
+example, do not add tenant or merchant identifiers to the schema or the API.
+
+### Wallet gRPC calls go through go-tari-lib
+
+The gateway talks to the layer-1 wallet (`minotari_console_wallet`) only through the
+`walletGRPC` package of [go-tari-lib](https://github.com/Jagtech-Services/go-tari-lib).
+The generated gRPC types it uses come from
+[go-tari-grpc-lib](https://github.com/Jagtech-Services/go-tari-grpc-lib).
+
+Do not write your own gRPC calls to the wallet in this repository, and do not copy
+either library's code into it. If the call you need is not wrapped by `walletGRPC` yet,
+stop and raise it in an issue here, so that it can be added to the library first. Changes
+to the libraries are made in their own repositories.
+
+The Ootle wallet daemon is a separate case. It speaks JSON-RPC, not gRPC, and its small
+read-only client lives in this repository in `internal/ootle`.
+
+### Settings come from configuration
+
+Nothing that differs between deployments may be hard-coded. Addresses, the database
+connection string, thresholds, lifetimes and secrets are all settings. `internal/config`
+resolves each one in this order: command-line flag, environment variable, TOML config
+file, default. When you add a setting:
+
+- give it a `TARIPAY_...` environment variable and a key in the TOML file;
+- add a command-line flag only if the value is not a secret. A flag's value is visible to
+  other users of the machine in the process list, which is why the database connection
+  string, the webhook signing secret, the API token and the Ootle API key have no flag;
+- if it has a default, declare the default as a named constant;
+- make the gateway refuse to start, with a clear message, when the value is invalid,
+  instead of silently falling back to the default;
+- add tests for it in `internal/config/config_test.go`, and document it in `README.md`.
+
+**Every default you add must carry a comment that says where the value comes from**: an
+upstream default (name the file it was taken from), a decision by the project owner, or,
+when nobody has decided yet, the words `PLACEHOLDER, UNCONFIRMED`.
+`internal/config/config.go` has examples of the first two kinds, and
+`cmd/gateway/main.go` of the third.
+
+The confirmation depth, the invoice lifetime and the handling of underpayments and
+overpayments are the project owner's decisions. Do not change those values, or choose a
+new default of that kind, without saying so plainly in the code comment and in the pull
+request description.
+
+### Out of scope for version 1
+
+Please do not send pull requests for these. Open an issue if you want to discuss one.
+
+- **Refunds.** The gateway only watches for incoming payments. It never asks a wallet to
+  send funds.
+- **Multi-currency support.**
+- **Hosted multi-tenant admin tooling**, meaning tools for running many merchants from
+  one installation.
+
+### Other conventions
+
+- **Admin UI:** plain Go templates and HTMX, with no JavaScript framework. HTMX is served
+  from the copy in `internal/admin/static/`, not from a CDN. Use plain HTML forms, ask
+  for confirmation before a destructive action (the webhook retry button shows how), and
+  report the result in a `.flash-message` banner.
+- **Layout:** keep to `cmd/<binary>/main.go` and `internal/<package>/`. Do not add a new
+  top-level layout.
+- **No cgo:** `docker/gateway/Dockerfile` builds the container image with
+  `CGO_ENABLED=0`, so a dependency that needs cgo would break the build.
+- **Invoice addresses:** a layer-1 invoice hands out the wallet's one-sided address with
+  the invoice's payment ID embedded in it. The project owner decided this (see
+  `invoiceAddress` in `cmd/gateway/main.go`); do not switch it to the wallet's
+  interactive address.
+
+## AI-assisted contributions
+
+> **Draft.** The project owner has not confirmed this section yet. `AGENTS.md` asks AI
+> agents to flag substantial contributions so that they can be disclosed in the way this
+> file describes. The rules below are the proposed way to do that, and they may change.
+
+You may use AI coding tools to contribute. Much of the code already in this repository
+was written by AI coding agents working under the project owner's direction and review.
+The recent commits record this with a `Co-Authored-By` trailer; older commits do not
+carry one.
+
+These rules apply to every commit that an AI tool wrote, in whole or in part. Help that
+amounts to autocomplete, formatting or a mechanical rename does not count.
+
+1. **The commit carries a `Co-Authored-By` trailer that names the model**, at the end of
+   the commit message, as this repository's recent commits do. For example:
+
+   ```
+   Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+   ```
+
+2. **The pull request description says so.** If any commit in the pull request carries
+   such a trailer, the description names the model and says roughly which parts of the
+   change it wrote.
+3. **A human reviews the change and takes responsibility for it before it is merged.**
+   Whoever opens the pull request must have read and understood every line and must have
+   run the checks in this file, and answers for the change as if they had typed it.
+   "The AI wrote it" is not an answer to a review comment.
+
+The same checks, tests and project rules apply whoever, or whatever, wrote the code. If
+you direct an AI agent to work in this repository, have it read `AGENTS.md` first.
+
+## License
+
+TariPay Gateway is released under the MIT License. See `LICENSE`.
