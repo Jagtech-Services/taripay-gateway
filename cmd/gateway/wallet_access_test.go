@@ -615,7 +615,8 @@ func TestGatewayMain_UsesTheWalletConnectionThroughout(t *testing.T) {
 	go func() { exited <- cmd.Wait() }()
 
 	// waitUntil polls cond. The limit allows for the event stream's reconnect
-	// backoff, which doubles from 1s on every short-lived stream.
+	// backoff, which doubles from 1s on every short-lived stream up to
+	// eventWatcherMaxBackoff (30s).
 	waitUntil := func(what string, cond func() bool) {
 		t.Helper()
 		deadline := time.Now().Add(time.Minute)
@@ -630,6 +631,19 @@ func TestGatewayMain_UsesTheWalletConnectionThroughout(t *testing.T) {
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
+	}
+	// endEventStream ends the gateway's transaction event stream cleanly, as a
+	// wallet that drops it does. It waits until the stand-in has the stream open:
+	// the gateway logs its catch-up, and that it is opening the stream, before the
+	// stand-in has admitted it, so ending the streams open when the test sees those
+	// lines can end none. A stream missed that way stays open, so no reconnect
+	// comes, nor the catch-up before it, and the layer-1 wallet check next runs on
+	// its timer (reconcileInterval, 2 minutes), after waitUntil has given up.
+	endEventStream := func(when string) {
+		t.Helper()
+		waitUntil("the event stream to be open, to end it "+when, func() bool {
+			return slices.Contains(srv.EndStreams(), "stream_transaction_events")
+		})
 	}
 	// logged reports whether one line of main's output contains every part.
 	logged := func(parts ...string) bool {
@@ -711,7 +725,7 @@ func TestGatewayMain_UsesTheWalletConnectionThroughout(t *testing.T) {
 
 	// The wallet drops the event stream: the catch-up before it reopens looks the
 	// open invoice up in the wallet.
-	srv.EndStreams()
+	endEventStream("after the invoice was created")
 	waitUntil("the catch-up after the stream ended to check the open invoice", func() bool {
 		return logged("gateway: eventwatcher: reconcile: checked 1 open layer-1 invoice(s) in the wallet")
 	})
@@ -721,7 +735,7 @@ func TestGatewayMain_UsesTheWalletConnectionThroughout(t *testing.T) {
 	srv.SetAllow(slices.DeleteFunc(slices.Clone(walletconn.RequiredMethods), func(m string) bool {
 		return m == "get_state" || m == "check_connectivity"
 	}))
-	srv.EndStreams()
+	endEventStream("after the allowlist changed")
 	wantUnhealthy("with check_connectivity not allowed")
 	const methodNotListed = "because its grpc_server_allow_methods setting does not list it: add "
 	waitUntil("GET /health's wallet check to log the refused method", probedAndLogged(

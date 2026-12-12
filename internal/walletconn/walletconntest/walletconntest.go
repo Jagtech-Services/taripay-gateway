@@ -27,6 +27,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -70,9 +71,15 @@ type Server struct {
 
 	mu       sync.Mutex
 	calls    []string
-	allow    []string                   // as Options.Allow
-	streams  map[int]context.CancelFunc // ends each open server stream
+	allow    []string           // as Options.Allow
+	streams  map[int]openStream // each open server stream, until it ends
 	streamID int
+}
+
+// openStream is a server stream the Server has admitted and not yet ended.
+type openStream struct {
+	name string             // its method's allowlist name, such as "stream_transaction_events"
+	end  context.CancelFunc // ends it, as EndStreams does
 }
 
 // Start starts a Server on opts.Addr, or a free port on 127.0.0.1. It stops when
@@ -82,7 +89,7 @@ func Start(t testing.TB, opts Options) *Server {
 	if opts.Wallet == nil {
 		opts.Wallet = &Wallet{}
 	}
-	s := &Server{opts: opts, allow: opts.Allow, streams: map[int]context.CancelFunc{}}
+	s := &Server{opts: opts, allow: opts.Allow, streams: map[int]openStream{}}
 
 	serverOpts := []grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -95,7 +102,7 @@ func Start(t testing.TB, opts Options) *Server {
 			if err := s.admit(ss.Context(), info.FullMethod); err != nil {
 				return err
 			}
-			ctx, untrack := s.trackStream(ss.Context())
+			ctx, untrack := s.trackStream(ss.Context(), info.FullMethod)
 			defer untrack()
 			return handler(srv, &endableStream{ServerStream: ss, ctx: ctx})
 		}),
@@ -141,23 +148,35 @@ func (s *Server) SetAllow(allow []string) {
 }
 
 // EndStreams ends every server stream open now, such as the transaction event
-// stream, cleanly; the client then opens them again.
-func (s *Server) EndStreams() {
+// stream, cleanly, and returns the allowlist names of the streams it ended, in
+// order; the client then opens them again.
+//
+// A stream is open here only once the server has admitted it, a moment after the
+// client started opening it, so a stream the client is still opening is not ended.
+// A test that must end a stream, such as one the client has just said it is
+// opening, calls EndStreams until the stream's name is among those returned.
+func (s *Server) EndStreams() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, end := range s.streams {
-		end()
+	var ended []string
+	for id, stream := range s.streams {
+		stream.end()
+		delete(s.streams, id)
+		ended = append(ended, stream.name)
 	}
+	slices.Sort(ended)
+	return ended
 }
 
-// trackStream returns the context an open stream's handler runs with, which
-// EndStreams cancels, and the function that stops tracking it when it ends.
-func (s *Server) trackStream(parent context.Context) (context.Context, func()) {
+// trackStream returns the context the handler of an open stream of fullMethod runs
+// with, which EndStreams cancels, and the function that stops tracking it when it
+// ends.
+func (s *Server) trackStream(parent context.Context, fullMethod string) (context.Context, func()) {
 	ctx, end := context.WithCancel(parent)
 	s.mu.Lock()
 	id := s.streamID
 	s.streamID++
-	s.streams[id] = end
+	s.streams[id] = openStream{name: AllowName(rpcName(fullMethod)), end: end}
 	s.mu.Unlock()
 	return ctx, func() {
 		s.mu.Lock()
@@ -187,7 +206,7 @@ func (s *Server) Calls() []string {
 // admit checks a call's credentials and then its method, in the wallet's order:
 // the authentication interceptor runs before the method handler's allowlist check.
 func (s *Server) admit(ctx context.Context, fullMethod string) error {
-	rpc := fullMethod[strings.LastIndex(fullMethod, "/")+1:]
+	rpc := rpcName(fullMethod)
 	name := AllowName(rpc)
 	s.mu.Lock()
 	s.calls = append(s.calls, name)
@@ -222,6 +241,12 @@ func (s *Server) validCredentials(ctx context.Context) bool {
 	}
 	username, password, ok := strings.Cut(string(decoded), ":")
 	return ok && username == s.opts.Username && password == s.opts.Password
+}
+
+// rpcName is the method name at the end of a full gRPC method name:
+// "/tari.rpc.Wallet/GetState" becomes "GetState".
+func rpcName(fullMethod string) string {
+	return fullMethod[strings.LastIndex(fullMethod, "/")+1:]
 }
 
 // AllowName is the wallet's grpc_server_allow_methods name for a gRPC method name:
