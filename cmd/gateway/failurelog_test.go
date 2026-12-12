@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -320,5 +321,95 @@ func TestNewWebhookWorker_RepeatedPassFailureIsLoggedOnce(t *testing.T) {
 	<-done
 	if n := strings.Count(logged.String(), "webhook: worker: claim next delivery"); n != 1 {
 		t.Errorf("a failed pass logged %d time(s) over 20 nudges and as many ticks, want 1:\n%s", n, logged)
+	}
+}
+
+// A wallet that answers GET /health's check but is not Online (not connected to
+// its base node) fails the check: /health reports it down, so the log names its
+// status, and recovery is logged once, when the wallet is Online again, not when
+// it first answers.
+func TestHealth_WalletNotOnlineIsLoggedAsAFailure(t *testing.T) {
+	logged := captureLog(t)
+	type step struct {
+		name   string
+		resp   *tari_generated.CheckConnectivityResponse
+		err    error
+		online bool
+		// newLine is a fragment of the one line the step should log, "" for none.
+		newLine string
+	}
+	status := func(s tari_generated.CheckConnectivityResponse_OnlineStatus) *tari_generated.CheckConnectivityResponse {
+		return &tari_generated.CheckConnectivityResponse{Status: s}
+	}
+	steps := []step{
+		{name: "unreachable", err: errors.New("rpc error: code = Unavailable desc = connection refused"), newLine: "rpc error: code = Unavailable desc = connection refused"},
+		{name: "Offline", resp: status(tari_generated.CheckConnectivityResponse_Offline), newLine: "the wallet reports its connectivity status as Offline, not Online"},
+		{name: "Offline again", resp: status(tari_generated.CheckConnectivityResponse_Offline)},
+		{name: "Connecting", resp: status(tari_generated.CheckConnectivityResponse_Connecting), newLine: "the wallet reports its connectivity status as Connecting, not Online"},
+		{name: "Online", resp: status(tari_generated.CheckConnectivityResponse_Online), online: true, newLine: "succeeding again (failing since "},
+		{name: "Online again", resp: status(tari_generated.CheckConnectivityResponse_Online), online: true},
+	}
+	var current step
+	wallet := func() (*tari_generated.CheckConnectivityResponse, error) { return current.resp, current.err }
+	// With a database, the Online step is also the first answer of 200; without
+	// one every answer is 503, and only the wallet's part of it is checked.
+	var pool *pgxpool.Pool
+	if dsn := os.Getenv("TARIPAY_TEST_POSTGRES_DSN"); dsn != "" {
+		var err error
+		if pool, err = pgxpool.New(context.Background(), dsn); err != nil {
+			t.Fatalf("pgxpool.New: %v", err)
+		}
+		defer pool.Close()
+	}
+	srv := httptest.NewServer(newHealthEndpoint(pool, wallet, nil, nil, "test"))
+	defer srv.Close()
+
+	const prefix = "gateway: health: wallet connectivity check: "
+	before := 0
+	for _, s := range steps {
+		current = s
+		status, got, _ := getHealth(t, srv.URL, 5*time.Second)
+		if got.WalletConnected != s.online {
+			t.Errorf("%s: wallet_connected = %v, want %v", s.name, got.WalletConnected, s.online)
+		}
+		want := http.StatusServiceUnavailable
+		if pool != nil && s.online {
+			want = http.StatusOK
+		}
+		if status != want {
+			t.Errorf("%s: status = %d, want %d (database: %v)", s.name, status, want, pool != nil)
+		}
+		lines := logLines(logged.String())
+		added := lines[before:]
+		before = len(lines)
+		switch {
+		case s.newLine == "" && len(added) != 0:
+			t.Errorf("%s: logged %q, want nothing", s.name, added)
+		case s.newLine != "" && (len(added) != 1 || !strings.Contains(added[0], prefix+s.newLine)):
+			t.Errorf("%s: logged %q, want one line containing %q", s.name, added, prefix+s.newLine)
+		}
+	}
+	if n := strings.Count(logged.String(), "succeeding again"); n != 1 {
+		t.Errorf("%q logged %d time(s), want 1 (at the Online step):\n%s", "succeeding again", n, logged)
+	}
+}
+
+// A wallet that is Offline from the first check is logged once, with its status,
+// however many probes follow.
+func TestHealth_WalletOfflineFromTheStartIsLoggedOnce(t *testing.T) {
+	logged := captureLog(t)
+	wallet := func() (*tari_generated.CheckConnectivityResponse, error) {
+		return &tari_generated.CheckConnectivityResponse{Status: tari_generated.CheckConnectivityResponse_Offline}, nil
+	}
+	srv := httptest.NewServer(newHealthEndpoint(nil, wallet, nil, nil, "test"))
+	defer srv.Close()
+	for i := 0; i < 4; i++ {
+		if _, got, _ := getHealth(t, srv.URL, 5*time.Second); got.WalletConnected {
+			t.Fatalf("probe %d: wallet_connected = true for an Offline wallet", i)
+		}
+	}
+	got := logLines(logged.String())
+	if len(got) != 1 || !strings.HasSuffix(got[0], "gateway: health: wallet connectivity check: the wallet reports its connectivity status as Offline, not Online") {
+		t.Fatalf("four probes of an Offline wallet logged %q, want one line naming its status", got)
 	}
 }
