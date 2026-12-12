@@ -369,6 +369,66 @@ func TestLockedPaymentsAreHeldUntilTheyUnlock(t *testing.T) {
 	}
 }
 
+// Locked and cancelled records are judged the same way on every path that reads
+// them from the wallet, not only by walletTransactionStatus on its own.
+func TestLockedAndCancelledPaymentsThroughReconcileAndConfirmDue(t *testing.T) {
+	wallet := newFakeWallet(120)
+	store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	inv, err := store.Create(ctx, "order-locked-e2e", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	locked := minedTxn(oneSidedConfirmed, 7, 1000, 100)
+	locked.LockHeight = 150
+	cancelled := minedTxn(oneSidedConfirmed, 8, 1000, 100)
+	cancelled.IsCancelled = true
+	wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{locked, cancelled}
+
+	if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusSeen || got.AmountReceivedUTari != 0 {
+		t.Fatalf("after Reconcile: status %q received %d, want seen / 0 (locked and cancelled payments do not count)", got.Status, got.AmountReceivedUTari)
+	}
+
+	wallet.tip = 149 // one block short of the lock height
+	if _, err := w.ConfirmDue(ctx, wallet.lookup); err != nil {
+		t.Fatalf("ConfirmDue() error = %v", err)
+	}
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusSeen || got.AmountReceivedUTari != 0 {
+		t.Fatalf("below the lock height: status %q received %d, want seen / 0", got.Status, got.AmountReceivedUTari)
+	}
+
+	wallet.tip = 150 // the lock height is reached
+	if _, err := w.ConfirmDue(ctx, wallet.lookup); err != nil {
+		t.Fatalf("ConfirmDue() error = %v", err)
+	}
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 1000 {
+		t.Fatalf("after unlock: status %q received %d, want confirmed / 1000 (the cancelled record never counts)", got.Status, got.AmountReceivedUTari)
+	}
+	wantWebhooks(EventPaymentSeen, EventPaymentConfirmed)
+}
+
+func TestLockedPaymentLiveEventIsHeld(t *testing.T) {
+	wallet := newFakeWallet(120)
+	store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	inv, err := store.Create(ctx, "order-locked-event", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	locked := minedTxn(oneSidedConfirmed, 7, 1000, 100)
+	locked.LockHeight = 150
+	wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{locked}
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Confirmed", "7", 1000))
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusSeen || got.AmountReceivedUTari != 0 {
+		t.Fatalf("status %q received %d, want seen / 0 (locked until block 150)", got.Status, got.AmountReceivedUTari)
+	}
+	wantWebhooks(EventPaymentSeen)
+}
+
 // A rejected record carrying a lock height (an orphaned coinbase carries its
 // maturity) is not shown to the store as a payment on its way.
 func TestReconcile_RejectedRecordWithALockHeightIsNotSeen(t *testing.T) {
@@ -389,6 +449,40 @@ func TestReconcile_RejectedRecordWithALockHeightIsNotSeen(t *testing.T) {
 	}
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending {
 		t.Fatalf("status %q, want pending (the payment was rejected)", got.Status)
+	}
+	wantWebhooks()
+}
+
+// A layer-1 payment that carries no invoice payment ID (none, or anything but a
+// canonical UUID string, which is the only form the gateway issues) cannot be for
+// an invoice, and is dropped before it costs a wallet lookup or a database call.
+func TestHandleEvent_IgnoresLayer1PaymentsWithoutAnInvoicePaymentID(t *testing.T) {
+	wallet := newFakeWallet(100)
+	store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	inv, err := store.Create(ctx, "order-l1-not-a-tag", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	// The upper-case and NUL-carrying IDs would reach a wallet lookup (and, with
+	// a NUL, a failing database query) without the check. An empty ID never
+	// reaches a lookup; it is here for completeness.
+	for i, id := range []string{"", "abc\x00", strings.ToUpper(inv.PaymentID), inv.PaymentID + "\x00"} {
+		wallet.txns[id] = []*tari_generated.TransactionInfo{minedTxn(oneSidedConfirmed, uint64(100+i), 1000, 50)}
+		w.handleEvent(ctx, inboundEventWithAmount(id, "One-Sided Confirmed", "100", 1000))
+	}
+	if wallet.lookups != 0 {
+		t.Errorf("wallet looked up %d time(s) for payments that carry no invoice payment ID", wallet.lookups)
+	}
+	var rows int
+	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM invoice_transactions`).Scan(&rows); err != nil {
+		t.Fatalf("count ledger rows: %v", err)
+	}
+	if rows != 0 {
+		t.Errorf("ledger has %d row(s), want none", rows)
+	}
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending || got.AmountReceivedUTari != 0 {
+		t.Errorf("status %q received %d, want pending / 0", got.Status, got.AmountReceivedUTari)
 	}
 	wantWebhooks()
 }
