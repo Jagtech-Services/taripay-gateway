@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -481,6 +482,12 @@ func main() {
 	registerAdminRoutes(handler, adminServer, cfg.AdminAuthToken)
 
 	log.Printf("gateway: version %s, listening on %s (wallet grpc: %s)", version, cfg.HTTPListenAddr, cfg.WalletGRPCAddress)
+	if listensOnEveryInterface(cfg.HTTPListenAddr) {
+		// Not a WARNING: the Docker image always does this, inside its
+		// container. Outside a container it means the network can reach the
+		// gateway around the reverse proxy.
+		log.Printf("gateway: listening on every network interface (TARIPAY_HTTP_LISTEN_ADDR %s): only the reverse proxy should be able to reach this port. In Docker that is up to the ports: entry; without Docker, set TARIPAY_HTTP_LISTEN_ADDR to 127.0.0.1:8090 or a private address", cfg.HTTPListenAddr)
+	}
 	httpServer := newHTTPServer(cfg.HTTPListenAddr, handler)
 
 	go func() {
@@ -1005,6 +1012,21 @@ type cancelInvoiceFunc func(ctx context.Context, id uuid.UUID) (*invoice.Invoice
 // maxOrderRefBytes bounds order_ref. 255 is generous for any cart's order number or
 // reference and keeps a caller from storing arbitrarily large keys.
 const maxOrderRefBytes = 255
+
+// listensOnEveryInterface reports whether addr, a listen address such as ":8090",
+// listens on every network interface: no host, or an unspecified address (0.0.0.0
+// or ::). A host name, or an address that does not parse, is reported as not.
+func listensOnEveryInterface(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsUnspecified()
+}
 
 // orderRefBadRune returns the first character of ref that POST /invoice refuses, and
 // true, or false if there is none: a control character (C0 such as NUL, CR, LF and

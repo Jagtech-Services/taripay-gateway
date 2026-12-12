@@ -2,8 +2,10 @@ package config
 
 import (
 	"math"
+	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -546,5 +548,29 @@ func TestLoad_OotleWalletdURLMustBeUsable(t *testing.T) {
 		if err != nil || cfg.OotleWalletdURL != raw {
 			t.Errorf("Load() with %s=%q = %v; want it accepted as is", envOotleWalletdURL, raw, err)
 		}
+	}
+}
+
+// The gateway speaks plain HTTP and relies on a reverse proxy for TLS and for
+// keeping /admin and /health private. Its default listen address used to be
+// ":8090", every network interface, so a gateway started outside Docker without the
+// setting was reachable around the proxy. The default is loopback only; the Docker
+// image, where loopback would cut the gateway off from the published port, sets
+// every interface of the container itself.
+func TestDefaultHTTPListenAddrIsLoopbackOnly(t *testing.T) {
+	host, port, err := net.SplitHostPort(DefaultHTTPListenAddr)
+	if err != nil {
+		t.Fatalf("DefaultHTTPListenAddr %q does not parse: %v", DefaultHTTPListenAddr, err)
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() || port != "8090" {
+		t.Errorf("DefaultHTTPListenAddr = %q, want a loopback address on port 8090", DefaultHTTPListenAddr)
+	}
+
+	dockerfile, err := os.ReadFile("../../docker/gateway/Dockerfile")
+	if err != nil {
+		t.Fatalf("read the gateway's Dockerfile: %v", err)
+	}
+	if !regexp.MustCompile(`(?m)^ENV TARIPAY_HTTP_LISTEN_ADDR=:8090$`).Match(dockerfile) {
+		t.Error("docker/gateway/Dockerfile does not set ENV TARIPAY_HTTP_LISTEN_ADDR=:8090: in a container the loopback default cuts the gateway off from its published port")
 	}
 }

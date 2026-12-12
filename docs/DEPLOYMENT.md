@@ -221,7 +221,7 @@ Network, database and listener:
 |---|---|---|---|---|
 | `TARIPAY_NETWORK` | `-network` | `network` | `mainnet` (provisional) | **Yes, on a test network.** One of `mainnet`, `esmeralda`, `nextnet`, `stagenet`, `igor` or `localnet`. Every wallet must be on it. See [The network](#the-network). |
 | `TARIPAY_POSTGRES_DSN` **Secret** | - | `postgres_dsn` | none | **Yes.** The gateway exits at startup without it. It is a Postgres connection string and contains the database password. The example's compose file builds it from `POSTGRES_PASSWORD`. |
-| `TARIPAY_HTTP_LISTEN_ADDR` | `-http-addr` | `http_listen_addr` | `:8090` (every network interface, port 8090) | No, in Docker. Outside Docker, set it to a private address. See [Keep the gateway's port private](#keep-the-gateways-port-private). |
+| `TARIPAY_HTTP_LISTEN_ADDR` | `-http-addr` | `http_listen_addr` | `127.0.0.1:8090` (loopback only). The Docker image sets `:8090` (every interface of its container), which overrides `http_listen_addr` in a config file. | No. Outside Docker, set it to a private address if the proxy is on another machine. See [Keep the gateway's port private](#keep-the-gateways-port-private). |
 | `TARIPAY_CONFIG_FILE` | `-config` | not applicable | none | No. |
 
 The layer-1 wallet's gRPC connection. The README explains each of these under
@@ -839,6 +839,7 @@ gateway: layer-1 wallet is on esmeralda
 gateway: layer-1 payments are confirmed at 10 confirmation(s)
 gateway: ootle invoices disabled (TARIPAY_OOTLE_WALLETD_URL is not set)
 gateway: version <version>, listening on :8090 (wallet grpc: wallet:18143)
+gateway: listening on every network interface (TARIPAY_HTTP_LISTEN_ADDR :8090): only the reverse proxy should be able to reach this port. ...
 gateway: eventwatcher: reconcile: checked 0 open layer-1 invoice(s) in the wallet
 gateway: eventwatcher: opening the wallet's transaction event stream
 ```
@@ -990,16 +991,21 @@ and `/admin` and `/health` are exposed despite the proxy's rules.
   `127.0.0.1:8090` only, so that nothing reaches it except a reverse proxy on the same
   server. Keep it that way. A plain `8090:8090` would publish the port on every network
   interface, and ports published by Docker are usually not filtered by host firewall
-  tools such as `ufw`. Leave `TARIPAY_HTTP_LISTEN_ADDR` at its default inside the
-  container: Docker forwards a published port to the container's network address, not
-  to its loopback address, so `127.0.0.1:8090` there would cut off the proxy too.
+  tools such as `ufw`. Leave `TARIPAY_HTTP_LISTEN_ADDR` at the image's `:8090` inside
+  the container: Docker forwards a published port to the container's network address,
+  not to its loopback address, so `127.0.0.1:8090` there would cut off the proxy too.
+  The gateway logs `listening on every network interface` at every start in Docker;
+  that is expected there.
 - **If your proxy runs in a container**, remove the gateway's `ports:` entry altogether
   and attach the proxy to the gateway's `default` network, which Docker names
   `taripay_default`. Do not attach the proxy to the `db`, `l1` or `ootle` networks.
-- **Without Docker**, the default `:8090` listens on every network interface, public
-  ones included. Set `TARIPAY_HTTP_LISTEN_ADDR` to `127.0.0.1:8090` when the proxy runs
-  on the same server, or to the server's address on a private network when it does
-  not.
+- **Without Docker**, the default `127.0.0.1:8090` listens on the loopback interface
+  only, which suits a proxy on the same server. When the proxy runs on another
+  machine, set `TARIPAY_HTTP_LISTEN_ADDR` to the server's address on a private
+  network. Releases before this one defaulted to `:8090`, every network interface,
+  public ones included: if you relied on that, set the address explicitly. A gateway
+  listening on every interface logs `listening on every network interface` at
+  startup.
 
 Check it from a machine outside your network. This must fail to connect:
 
