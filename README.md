@@ -108,8 +108,9 @@ answer `503`**, so invoice creation is never left open.
 
 ### Creating an invoice
 
-`POST /invoice` takes a JSON body of at most 64 KiB. Fields the gateway does not know
-are ignored.
+`POST /invoice` takes a body that is a single JSON object, at most 64 KiB in total.
+Nothing but whitespace may follow the object. Fields the gateway does not know are
+ignored.
 
 | Field | Required | Meaning |
 |---|---|---|
@@ -150,7 +151,12 @@ order that already has one, the store must read the invoice it stored with
   above zero, a payment has arrived for it or is on its way, and the merchant has to
   settle that with the customer before billing again;
 - if it is `expired` or `cancelled` with nothing received, it may request a new invoice;
-- if it is still `pending`, it can keep using it, or cancel it and request a new one.
+- if it is still `pending` and its `expires_at` has not passed, it can keep using it, or
+  cancel it and request a new one. A `pending` invoice whose `expires_at` has passed is
+  treated like an `expired` one with nothing received: request a new invoice, and do not
+  show the old invoice's address again. A payment first seen after `expires_at` does not
+  pay the order: the gateway closes the invoice as `expired`, records the payment, and
+  reports it with `payment.late` once it confirms.
 
 ### The invoice object
 
@@ -210,7 +216,7 @@ Every error from the invoice endpoints is a JSON object:
 |---|---|---|---|
 | `200` | The order's open invoice for the same amount and chain, unchanged. | The invoice is now cancelled, or already was. | The invoice. |
 | `201` | A new invoice. | | |
-| `400` | The body is not valid JSON or is larger than 64 KiB; `order_ref` is missing or longer than 255 bytes; `amount_utari` is missing, 0 or too large; or `chain` is not `l1` or `ootle`, or names a chain this gateway has not enabled. | The id is not a UUID. | The id is not a UUID. |
+| `400` | The body is larger than 64 KiB, or is not a single JSON object (including anything but whitespace after the object); `order_ref` is missing or longer than 255 bytes; `amount_utari` is missing, 0 or too large; or `chain` is not `l1` or `ootle`, or names a chain this gateway has not enabled. | The id is not a UUID. | The id is not a UUID. |
 | `401` | The API token is missing or wrong. The body is `{"error":"unauthorized"}`. | The same. | |
 | `404` | | No invoice has this id. | No invoice has this id. |
 | `409` | The order already has an open invoice for a different amount or on a different chain. | A payment has been seen for the invoice (`seen` or `underpaid`), or it is closed in another way (`confirmed`, `expired`, or `rejected` on an invoice from an older version). | |
@@ -218,7 +224,12 @@ Every error from the invoice endpoints is a JSON object:
 | `502` | The wallet could not supply an address, so no invoice was created. | | |
 | `503` | No API token is configured, so the endpoint is disabled. | The same. | |
 
-A `400`, `401`, `404` or `409` will happen again if the same request is sent unchanged.
+A `400`, `401` or `404` will happen again if the same request is sent unchanged. A `409`
+lasts only as long as the invoice it names stays as it is: `POST /invoice` succeeds once
+that invoice closes (including a `pending` invoice whose `expires_at` has passed), and
+cancelling a `seen` invoice can succeed later if the wallet rejects every payment seen
+for it, which returns it to `pending`. Read the `invoice` in the `409` body to see where it
+stands.
 After a `500` or `502`, try again later: a repeated `POST /invoice` returns any invoice
 the failed attempt did create, and cancelling twice is harmless. A path or method the
 gateway does not serve gets Go's plain-text `404` or `405` rather than JSON.
