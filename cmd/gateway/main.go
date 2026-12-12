@@ -326,6 +326,10 @@ func main() {
 		}
 		cancelCheck()
 	}
+	var ootleHealth ootleHealthFunc
+	if ootleWallet != nil {
+		ootleHealth = ootleWallet.check
+	}
 	webhookStore := webhook.NewStore(database.Pool)
 	sender := webhook.NewSender(cfg.WebhookHMACSecret)
 
@@ -362,7 +366,7 @@ func main() {
 		log.Fatalf("gateway: admin: %v", err)
 	}
 
-	handler := newHandler(invoiceStore, time.Duration(cfg.InvoiceTTLMinutes)*time.Minute, database.Pool, getWalletConnectivity, version, cfg.APIAuthToken, watcher.Cancel)
+	handler := newHandler(invoiceStore, time.Duration(cfg.InvoiceTTLMinutes)*time.Minute, database.Pool, getWalletConnectivity, ootleHealth, version, cfg.APIAuthToken, watcher.Cancel)
 	if cfg.APIAuthToken == "" {
 		log.Printf("gateway: WARNING: no API auth token configured (TARIPAY_API_AUTH_TOKEN / api_auth_token) — POST /invoice and POST /invoice/{id}/cancel are DISABLED and will answer 503 until one is set")
 	}
@@ -580,6 +584,7 @@ func runEventWatcherWithBackoff(ctx context.Context, watcher *eventwatcher.Watch
 			return
 		}
 
+		log.Printf("gateway: eventwatcher: opening the wallet's transaction event stream")
 		err := watcher.Run(ctx)
 		if ctx.Err() != nil {
 			return
@@ -659,7 +664,7 @@ func runOotlePollLoop(ctx context.Context, poll func(ctx context.Context) (int, 
 				log.Printf("gateway: ootle poll loop: %v", err)
 			}
 		} else if n > 0 {
-			log.Printf("gateway: ootle poll loop: recorded %d payment update(s)", n)
+			log.Printf("gateway: ootle poll loop: checked %d new or changed output(s) against the ledger", n)
 		}
 		cancel()
 		select {
@@ -816,8 +821,16 @@ type healthResponse struct {
 	Status          string `json:"status"`
 	WalletConnected bool   `json:"wallet_connected"`
 	DBConnected     bool   `json:"db_connected"`
-	Version         string `json:"version"`
+	// OotleConnected is present only when Ootle invoices are enabled: whether
+	// the Ootle wallet daemon answered and still serves the account the gateway
+	// started with.
+	OotleConnected *bool  `json:"ootle_connected,omitempty"`
+	Version        string `json:"version"`
 }
+
+// ootleHealthFunc checks the Ootle wallet daemon for GET /health. Nil means Ootle
+// invoices are not enabled.
+type ootleHealthFunc func(ctx context.Context) error
 
 // healthCheckTimeout bounds how long GET /health's handler will wait on the
 // wallet-connectivity/DB-ping checks below before giving up — task brief part 4
@@ -849,7 +862,10 @@ type getWalletConnectivityFunc func() (*tari_generated.CheckConnectivityResponse
 // /health (its DB check then always reports unreachable rather than panicking),
 // and getWalletConnectivity may likewise be nil (its check then always reports
 // unreachable).
-func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Pool, getWalletConnectivity getWalletConnectivityFunc, buildVersion, apiAuthToken string, cancelInvoice cancelInvoiceFunc) *http.ServeMux {
+//
+// ootleHealth, when not nil, adds the Ootle wallet daemon to GET /health: Ootle
+// payments are not detected while it is unreachable, so the gateway is not healthy.
+func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Pool, getWalletConnectivity getWalletConnectivityFunc, ootleHealth ootleHealthFunc, buildVersion, apiAuthToken string, cancelInvoice cancelInvoiceFunc) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// POST /invoice mints an invoice and a wallet address, so it requires the
@@ -1059,9 +1075,19 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 			}
 		}
 
+		var ootleConnected *bool
+		if ootleHealth != nil {
+			ok := true
+			if err := ootleHealth(ctx); err != nil {
+				log.Printf("gateway: health: ootle wallet daemon check: %v", err)
+				ok = false
+			}
+			ootleConnected = &ok
+		}
+
 		status := http.StatusOK
 		overall := "ok"
-		if !walletConnected || !dbConnected {
+		if !walletConnected || !dbConnected || (ootleConnected != nil && !*ootleConnected) {
 			// 503, not 200 (task brief part 4's explicit requirement): an
 			// orchestrator's health/readiness probe must actually reflect
 			// readiness, not just "the HTTP listener answered".
@@ -1073,6 +1099,7 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 			Status:          overall,
 			WalletConnected: walletConnected,
 			DBConnected:     dbConnected,
+			OotleConnected:  ootleConnected,
 			Version:         buildVersion,
 		})
 	})

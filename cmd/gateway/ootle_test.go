@@ -236,3 +236,32 @@ func TestPostInvoice_OotleNotEnabled(t *testing.T) {
 		t.Errorf("status = %d, want 400 when Ootle is not configured", resp.StatusCode)
 	}
 }
+
+// The health probe fails when the wallet daemon does not answer, and when the
+// account it serves is no longer the one the gateway started with.
+func TestOotleWallet_Check(t *testing.T) {
+	client := &fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}
+	w := newOotleWallet(client, testOotleNetwork, "merchant", ootle.NativeTariResourceAddress)
+	ctx := context.Background()
+
+	if err := w.check(ctx); err != nil {
+		t.Fatalf("check() before first use error = %v, want nil", err)
+	}
+	if _, err := w.invoiceAddress("payment-1"); err != nil {
+		t.Fatalf("invoiceAddress() error = %v", err)
+	}
+	if err := w.check(ctx); err != nil {
+		t.Fatalf("check() error = %v, want nil", err)
+	}
+
+	client.accountErr = errors.New("connection refused")
+	if err := w.check(ctx); err == nil {
+		t.Error("check() error = nil with the wallet daemon down")
+	}
+
+	client.accountErr = nil
+	client.account.ComponentAddress = "component_cd"
+	if err := w.check(ctx); err == nil {
+		t.Error("check() error = nil after the wallet daemon's account changed")
+	}
+}
