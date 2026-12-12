@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -470,6 +473,13 @@ func runGatewayMain(t *testing.T, settings ...string) (string, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	out, err := gatewayMainCommand(ctx, settings...).CombinedOutput()
+	return string(out), err
+}
+
+// gatewayMainCommand is the command runGatewayMain runs: this test binary, running
+// main in TestGatewayMainChild, with settings as its only TARIPAY_ variables.
+func gatewayMainCommand(ctx context.Context, settings ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGatewayMainChild$")
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(kv, "TARIPAY_") && !strings.HasPrefix(kv, runMainEnv+"=") {
@@ -478,8 +488,19 @@ func runGatewayMain(t *testing.T, settings ...string) (string, error) {
 	}
 	cmd.Env = append(cmd.Env, runMainEnv+"=1")
 	cmd.Env = append(cmd.Env, settings...)
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	return cmd
+}
+
+// unusedLocalAddr returns a 127.0.0.1 address no one was listening on a moment ago.
+func unusedLocalAddr(t *testing.T) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := lis.Addr().String()
+	_ = lis.Close()
+	return addr
 }
 
 // TestGatewayMain_ChecksTheWalletAtStartup runs main itself against a stand-in
@@ -492,12 +513,7 @@ func runGatewayMain(t *testing.T, settings ...string) (string, error) {
 func TestGatewayMain_ChecksTheWalletAtStartup(t *testing.T) {
 	srv, caFile := startTestTLSWallet(t, address.MainNet)
 	untrusted := walletconntest.NewCA(t).WriteFile(t)
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	noDatabase := lis.Addr().String()
-	_ = lis.Close()
+	noDatabase := unusedLocalAddr(t)
 
 	settings := func(password, caFile string) []string {
 		return []string{
@@ -543,6 +559,213 @@ func TestGatewayMain_ChecksTheWalletAtStartup(t *testing.T) {
 		}
 		if strings.Contains(out, reachedDatabase) {
 			t.Errorf("%s: main went on to the database:\n%s", tc.name, out)
+		}
+	}
+}
+
+// TestGatewayMain_UsesTheWalletConnectionThroughout runs main past its startup,
+// against a database and a stand-in wallet that requires credentials and TLS, and
+// checks that what main starts after the startup check reaches the wallet over the
+// same connection: GET /health's wallet check, a new invoice's address, and the
+// layer-1 wallet check the event stream's catch-up runs (startLayer1Checks), which
+// must look the open invoice up. Then the wallet refuses the gateway, first two
+// methods its allowlist no longer lists, then (restarted after an outage) the
+// gateway's credentials, and each refusal must be explained, naming what to change,
+// in the lines GET /health's wallet check and the layer-1 wallet check write through
+// their failureLogs, and in the event stream's: a refusal that follows an outage is
+// a new failure, logged at once, not a repeat that rate limiting holds back.
+func TestGatewayMain_UsesTheWalletConnectionThroughout(t *testing.T) {
+	newTestStore(t) // an empty, migrated database; skips without TARIPAY_TEST_POSTGRES_DSN
+	walletAddress := testL1Address(t, address.MainNet, "")
+	ca := walletconntest.NewCA(t)
+	walletOptions := walletconntest.Options{
+		Username:    testWalletUser,
+		Password:    testWalletPassword,
+		Allow:       walletconn.RequiredMethods,
+		Certificate: ca.Issue(t, "localhost"),
+		Wallet:      &walletconntest.Wallet{OneSidedAddress: walletAddress, ScannedHeight: 1000},
+	}
+	srv := walletconntest.Start(t, walletOptions)
+	const (
+		apiToken          = "main-test-api-token-0123456789abcdef0123456789abcdef"
+		newWalletPassword = "new-wallet-grpc-password-0123456789abcdef"
+	)
+	httpAddr := unusedLocalAddr(t)
+	baseURL := "http://" + httpAddr
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel() // kills main if the test ends before stopping it
+	out := &syncBuffer{}
+	cmd := gatewayMainCommand(ctx,
+		"TARIPAY_NETWORK=mainnet",
+		"TARIPAY_WALLET_GRPC_ADDR="+srv.Addr,
+		"TARIPAY_WALLET_GRPC_USERNAME="+testWalletUser,
+		"TARIPAY_WALLET_GRPC_PASSWORD="+testWalletPassword,
+		"TARIPAY_WALLET_GRPC_TLS_CA_FILE="+ca.WriteFile(t),
+		"TARIPAY_WALLET_GRPC_TLS_SERVER_NAME=localhost",
+		"TARIPAY_HTTP_LISTEN_ADDR="+httpAddr,
+		"TARIPAY_POSTGRES_DSN="+os.Getenv("TARIPAY_TEST_POSTGRES_DSN"),
+		"TARIPAY_API_AUTH_TOKEN="+apiToken,
+	)
+	cmd.Stdout, cmd.Stderr = out, out
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start main: %v", err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+
+	// waitUntil polls cond. The limit allows for the event stream's reconnect
+	// backoff, which doubles from 1s on every short-lived stream.
+	waitUntil := func(what string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(time.Minute)
+		for !cond() {
+			select {
+			case err := <-exited:
+				t.Fatalf("main exited (%v) while waiting for %s; its output:\n%s", err, what, out.String())
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s; main's output:\n%s", what, out.String())
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	// logged reports whether one line of main's output contains every part.
+	logged := func(parts ...string) bool {
+		for _, line := range strings.Split(out.String(), "\n") {
+			if !slices.ContainsFunc(parts, func(p string) bool { return !strings.Contains(line, p) }) {
+				return true
+			}
+		}
+		return false
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	health := func() (int, healthResponse, error) {
+		resp, err := client.Get(baseURL + "/health")
+		if err != nil {
+			return 0, healthResponse{}, err
+		}
+		defer resp.Body.Close()
+		var got healthResponse
+		err = json.NewDecoder(resp.Body).Decode(&got)
+		return resp.StatusCode, got, err
+	}
+	// probedAndLogged runs GET /health's checks once more, then reports whether
+	// one line contains every part.
+	probedAndLogged := func(parts ...string) func() bool {
+		return func() bool {
+			_, _, _ = health()
+			return logged(parts...)
+		}
+	}
+	wantUnhealthy := func(when string) {
+		t.Helper()
+		code, got, err := health()
+		if err != nil {
+			t.Fatalf("GET /health %s: %v", when, err)
+		}
+		if code != http.StatusServiceUnavailable || got.WalletConnected || !got.DBConnected {
+			t.Errorf("GET /health %s = %d %+v, want 503 with the wallet not connected and the database connected", when, code, got)
+		}
+	}
+
+	// Started: GET /health's wallet check and the stream's first catch-up went
+	// through the connection the startup check used.
+	var (
+		code int
+		got  healthResponse
+	)
+	waitUntil("GET /health to answer", func() bool {
+		var err error
+		code, got, err = health()
+		return err == nil
+	})
+	if code != http.StatusOK || !got.WalletConnected || !got.DBConnected {
+		t.Fatalf("GET /health = %d %+v, want 200 with the wallet and the database connected; main's output:\n%s", code, got, out.String())
+	}
+	waitUntil("the first catch-up's wallet check", func() bool {
+		return logged("gateway: eventwatcher: reconcile: checked 0 open layer-1 invoice(s) in the wallet")
+	})
+	if !logged("layer-1 wallet answered every gRPC method the gateway uses") || logged("WARNING: layer-1 wallet") {
+		t.Errorf("want the startup check passed without a wallet warning; main's output:\n%s", out.String())
+	}
+
+	// A new invoice gets its address from the wallet.
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/invoice", strings.NewReader(`{"order_ref":"main-test-order","amount_utari":1000}`))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+apiToken)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST /invoice: %v", err)
+	}
+	var inv invoiceResponse
+	decodeErr := json.NewDecoder(resp.Body).Decode(&inv)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || decodeErr != nil || inv.Address != walletAddress {
+		t.Fatalf("POST /invoice = %d %+v (decode error %v), want 201 with the wallet's address %s; main's output:\n%s", resp.StatusCode, inv, decodeErr, walletAddress, out.String())
+	}
+
+	// The wallet drops the event stream: the catch-up before it reopens looks the
+	// open invoice up in the wallet.
+	srv.EndStreams()
+	waitUntil("the catch-up after the stream ended to check the open invoice", func() bool {
+		return logged("gateway: eventwatcher: reconcile: checked 1 open layer-1 invoice(s) in the wallet")
+	})
+
+	// The wallet's allowlist stops listing two methods the gateway uses: each
+	// check that uses one says which method to add.
+	srv.SetAllow(slices.DeleteFunc(slices.Clone(walletconn.RequiredMethods), func(m string) bool {
+		return m == "get_state" || m == "check_connectivity"
+	}))
+	srv.EndStreams()
+	wantUnhealthy("with check_connectivity not allowed")
+	const methodNotListed = "because its grpc_server_allow_methods setting does not list it: add "
+	waitUntil("GET /health's wallet check to log the refused method", probedAndLogged(
+		"gateway: health: wallet connectivity check: ", "the wallet refused the gRPC method CheckConnectivity "+methodNotListed+`"check_connectivity"`))
+	waitUntil("the layer-1 wallet check to log the refused method", func() bool {
+		return logged("gateway: wallet check: ", "the wallet refused the gRPC method GetState "+methodNotListed+`"get_state"`)
+	})
+
+	// The wallet shuts down and, after an outage the checks report, starts again
+	// with another password. Each check then logs the refused credentials at once.
+	srv.Stop()
+	waitUntil("GET /health's wallet check to log the outage", probedAndLogged("gateway: health: wallet connectivity check: ", "code = Unavailable"))
+	waitUntil("the layer-1 wallet check to log the outage", func() bool {
+		return logged("gateway: wallet check: ", "code = Unavailable")
+	})
+	restarted := walletOptions
+	restarted.Addr, restarted.Password = srv.Addr, newWalletPassword
+	walletconntest.Start(t, restarted)
+	const credentialsRefused = "check that TARIPAY_WALLET_GRPC_USERNAME (wallet_grpc_username) and TARIPAY_WALLET_GRPC_PASSWORD (wallet_grpc_password) match"
+	waitUntil("GET /health's wallet check to log the refused credentials", probedAndLogged(
+		"gateway: health: wallet connectivity check: ", "the wallet refused the gateway's gRPC credentials on CheckConnectivity", credentialsRefused))
+	wantUnhealthy("with the credentials refused")
+	for _, want := range [][]string{
+		{"gateway: wallet check: ", "the wallet refused the gateway's gRPC credentials on GetState", credentialsRefused},
+		{"gateway: eventwatcher: ", "the wallet refused the gateway's gRPC credentials on StreamTransactionEvents", credentialsRefused},
+	} {
+		waitUntil("a log line with "+strings.Join(want, " ... "), func() bool { return logged(want...) })
+	}
+
+	// SIGTERM, as from a service manager, stops main cleanly.
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("signal main: %v", err)
+	}
+	select {
+	case err := <-exited:
+		if err != nil || !logged("gateway: shutting down") {
+			t.Errorf("main exited with %v, want a clean shutdown; its output:\n%s", err, out.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("main did not exit within 30s of SIGTERM; its output:\n%s", out.String())
+	}
+	for _, secret := range []string{testWalletPassword, newWalletPassword, apiToken} {
+		if strings.Contains(out.String(), secret) {
+			t.Errorf("main's output contains a secret it was given")
 		}
 	}
 }

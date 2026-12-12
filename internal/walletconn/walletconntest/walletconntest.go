@@ -47,12 +47,17 @@ type Options struct {
 	// call must carry, as the wallet's grpc_authentication setting.
 	Username, Password string
 	// Allow lists the methods served, by their grpc_server_allow_methods names
-	// ("get_state"). Nil serves every method, as the wallet does by default.
+	// ("get_state"), until Server.SetAllow changes it. Nil serves every method, as
+	// the wallet does by default.
 	Allow []string
 	// Certificate, when not nil, makes the server speak TLS with it.
 	Certificate *tls.Certificate
 	// Wallet answers the calls that are let through; nil means &Wallet{}.
 	Wallet tari_generated.WalletServer
+	// Addr is the host:port to listen on, such as a stopped Server's Addr, to
+	// start a wallet again where the gateway expects it. Empty means a free port
+	// on 127.0.0.1.
+	Addr string
 }
 
 // Server is a running stand-in wallet gRPC server.
@@ -60,18 +65,24 @@ type Server struct {
 	// Addr is the server's host:port on 127.0.0.1.
 	Addr string
 
-	opts  Options
-	mu    sync.Mutex
-	calls []string
+	opts Options
+	srv  *grpc.Server
+
+	mu       sync.Mutex
+	calls    []string
+	allow    []string                   // as Options.Allow
+	streams  map[int]context.CancelFunc // ends each open server stream
+	streamID int
 }
 
-// Start starts a Server on a free port on 127.0.0.1. It stops when the test ends.
+// Start starts a Server on opts.Addr, or a free port on 127.0.0.1. It stops when
+// the test ends.
 func Start(t testing.TB, opts Options) *Server {
 	t.Helper()
 	if opts.Wallet == nil {
 		opts.Wallet = &Wallet{}
 	}
-	s := &Server{opts: opts}
+	s := &Server{opts: opts, allow: opts.Allow, streams: map[int]context.CancelFunc{}}
 
 	serverOpts := []grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -84,7 +95,9 @@ func Start(t testing.TB, opts Options) *Server {
 			if err := s.admit(ss.Context(), info.FullMethod); err != nil {
 				return err
 			}
-			return handler(srv, ss)
+			ctx, untrack := s.trackStream(ss.Context())
+			defer untrack()
+			return handler(srv, &endableStream{ServerStream: ss, ctx: ctx})
 		}),
 	}
 	if opts.Certificate != nil {
@@ -93,18 +106,75 @@ func Start(t testing.TB, opts Options) *Server {
 			MinVersion:   tls.VersionTLS12,
 		})))
 	}
-	srv := grpc.NewServer(serverOpts...)
-	tari_generated.RegisterWalletServer(srv, opts.Wallet)
+	s.srv = grpc.NewServer(serverOpts...)
+	tari_generated.RegisterWalletServer(s.srv, opts.Wallet)
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	addr := opts.Addr
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
+	lis, err := net.Listen("tcp", addr)
 	if err != nil {
 		t.Fatalf("walletconntest: listen: %v", err)
 	}
 	s.Addr = lis.Addr().String()
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
+	go func() { _ = s.srv.Serve(lis) }()
+	t.Cleanup(s.Stop)
 	return s
 }
+
+// Stop stops the server at once, closing its connections, as a wallet that shuts
+// down does. Start with Options.Addr set to s.Addr starts a wallet there again.
+func (s *Server) Stop() {
+	s.srv.Stop()
+}
+
+// SetAllow changes the methods the server serves from now on, as the wallet's
+// grpc_server_allow_methods setting does when the wallet restarts with a new list
+// (see Options.Allow). Like the wallet, the server checks a call when it starts, so
+// a stream already open is not affected: a restarted wallet has dropped those,
+// which EndStreams does.
+func (s *Server) SetAllow(allow []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.allow = allow
+}
+
+// EndStreams ends every server stream open now, such as the transaction event
+// stream, cleanly; the client then opens them again.
+func (s *Server) EndStreams() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, end := range s.streams {
+		end()
+	}
+}
+
+// trackStream returns the context an open stream's handler runs with, which
+// EndStreams cancels, and the function that stops tracking it when it ends.
+func (s *Server) trackStream(parent context.Context) (context.Context, func()) {
+	ctx, end := context.WithCancel(parent)
+	s.mu.Lock()
+	id := s.streamID
+	s.streamID++
+	s.streams[id] = end
+	s.mu.Unlock()
+	return ctx, func() {
+		s.mu.Lock()
+		delete(s.streams, id)
+		s.mu.Unlock()
+		end()
+	}
+}
+
+// endableStream is a server stream whose handler sees ctx, which EndStreams can
+// cancel, as its context.
+type endableStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *endableStream) Context() context.Context { return s.ctx }
 
 // Calls returns the allowlist names of the calls that reached the server, in
 // order, whether they were let through or not.
@@ -121,12 +191,13 @@ func (s *Server) admit(ctx context.Context, fullMethod string) error {
 	name := AllowName(rpc)
 	s.mu.Lock()
 	s.calls = append(s.calls, name)
+	allow := s.allow
 	s.mu.Unlock()
 
 	if s.opts.Password != "" && !s.validCredentials(ctx) {
 		return status.Error(codes.Unauthenticated, "Auth failed")
 	}
-	if s.opts.Allow != nil && !contains(s.opts.Allow, name) {
+	if allow != nil && !contains(allow, name) {
 		return status.Errorf(codes.PermissionDenied, "`%s` method not allowed by configuration", rpc)
 	}
 	return nil
