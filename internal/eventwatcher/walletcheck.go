@@ -142,11 +142,33 @@ const (
 
 	// walletCheckOverdueFactor times the stuck-height limit is how long no
 	// layer-1 check may count before GET /health fails (L1CheckOverdue): 40
-	// minutes with the defaults. Twice the stuck limit, so a quiet spell on a
-	// healthy chain does not fail the probe (no block for 36 minutes, which a
-	// check needs about four minutes on top of, has a chance of about 1 in 66
-	// million on mainnet), while a wallet that will not catch up, a stuck base
-	// node or a network that makes no blocks is reported within the hour.
+	// minutes with the defaults, counted from the last check that counted (or
+	// the gateway's first check). Twice the stuck limit, so that a wallet that
+	// will not catch up, a stuck base node or a network that makes no blocks is
+	// reported within the hour, while a healthy chain's quiet spells rarely fail
+	// the probe. They can, in two ways:
+	//
+	//   - a single gap of about 36 minutes with no block (a check needs about
+	//     four minutes on top of it): about 1 in 66 million per block on
+	//     mainnet;
+	//   - the stuck rule: once the height has stood still past the stuck limit,
+	//     the block that ends the spell does not count (the wallet must settle
+	//     for the recovery delay, then take in another block), so a first gap of
+	//     over 20 minutes followed by a second long gap, together about 40
+	//     minutes, fails the probe too, for example 24 minutes then 18
+	//     (TestL1CheckOverdue_AStuckSpellThenALongGapFailsHealth). This is the
+	//     more likely way: simulating Poisson blocks against this code, 250
+	//     years of mainnet's two-minute blocks failed the probe 7 times (about
+	//     once in 35 years, or 1 in 9 million blocks), all of them after a
+	//     stuck spell, against 3 single gaps over 36 minutes.
+	//
+	// On a slow test network the stuck rule makes failures common: with an
+	// average of 4, 5 or 6 minutes between blocks the same simulation fails the
+	// probe about once a week, five times a week and twice a day. Each failure
+	// lasts until the next check counts, normally a few minutes. Counting from
+	// the block that ends a stuck spell instead would hide a chain that makes a
+	// block only every 25 minutes, whose checks never count
+	// (TestL1CheckOverdue_BlocksSlowerThanTheStuckLimitFailHealth).
 	walletCheckOverdueFactor = 2
 )
 
