@@ -618,6 +618,76 @@ func TestLedgerSummaryTx(t *testing.T) {
 	}
 }
 
+// No payment to an invoice can have been made before the invoice existed, so a
+// date before its created_at (an Ootle output dated from a poll before a restart,
+// a block's timestamp) is stored as created_at. That never changes whether the
+// payment is on time: a date at or before expires_at stays so, and a later one is
+// unchanged, even for an invoice whose expires_at is before its created_at.
+func TestRecordTransactionTx_FirstSeenIsNeverBeforeTheInvoice(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+	inv, err := s.Create(ctx, "order-first-seen-floor", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	stored, err := s.GetByID(ctx, inv.ID)
+	if err != nil {
+		t.Fatalf("GetByID() error = %v", err)
+	}
+	created, expires := stored.CreatedAt, stored.ExpiresAt
+
+	tx, err := s.Pool().Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin() error = %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	firstSeen := func(invoiceID uuid.UUID, txID string, observedAt time.Time) time.Time {
+		t.Helper()
+		if _, _, err := s.RecordTransactionTx(ctx, tx, invoiceID, txID, 100, StatusSeen, "wallet", observedAt); err != nil {
+			t.Fatalf("RecordTransactionTx(%s) error = %v", txID, err)
+		}
+		var at time.Time
+		if err := tx.QueryRow(ctx, `SELECT first_seen_at FROM invoice_transactions WHERE invoice_id = $1 AND tx_id = $2`, invoiceID, txID).Scan(&at); err != nil {
+			t.Fatalf("read first_seen_at: %v", err)
+		}
+		return at
+	}
+
+	if got := firstSeen(inv.ID, "before", created.Add(-12*time.Minute)); !got.Equal(created) {
+		t.Errorf("dated 12 minutes before the invoice: first_seen_at = %v, want created_at %v", got, created)
+	}
+	later := created.Add(time.Minute).Truncate(time.Microsecond)
+	if got := firstSeen(inv.ID, "after", later); !got.Equal(later) {
+		t.Errorf("dated after the invoice: first_seen_at = %v, want %v unchanged", got, later)
+	}
+	if got := firstSeen(inv.ID, "now", time.Time{}); got.Before(created) {
+		t.Errorf("dated now: first_seen_at = %v, before created_at %v", got, created)
+	}
+	summary, err := s.LedgerSummaryTx(ctx, tx, inv.ID, "before", expires)
+	if err != nil || !summary.OnTimeInFlight || !summary.TxFirstSeenAt.Equal(created) {
+		t.Errorf("summary = %+v, %v; want the clamped payment on time", summary, err)
+	}
+
+	// An invoice whose expires_at is before its created_at (only a test or a hand
+	// edit makes one): the floor is the earlier of the two, so a payment dated
+	// before both stays on time.
+	odd, err := s.Create(ctx, "order-first-seen-odd", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	var oddExpires time.Time
+	if err := tx.QueryRow(ctx, `UPDATE invoices SET expires_at = created_at - interval '1 minute' WHERE id = $1 RETURNING expires_at`, odd.ID).Scan(&oddExpires); err != nil {
+		t.Fatalf("backdate expires_at: %v", err)
+	}
+	if got := firstSeen(odd.ID, "early", oddExpires.Add(-time.Hour)); !got.Equal(oddExpires) {
+		t.Errorf("dated before both: first_seen_at = %v, want expires_at %v", got, oddExpires)
+	}
+	between := oddExpires.Add(30 * time.Second).Truncate(time.Microsecond)
+	if got := firstSeen(odd.ID, "between", between); !got.Equal(between) {
+		t.Errorf("dated after expires_at: first_seen_at = %v, want %v unchanged (late stays late)", got, between)
+	}
+}
+
 func TestCreateOrGet(t *testing.T) {
 	s := setupStore(t, nil)
 	ctx := context.Background()

@@ -225,3 +225,30 @@ func TestOotlePoll_WithNothingStoredDatesFromTheOldestOpenOotleInvoice(t *testin
 	}
 	wantWebhooks(EventPaymentConfirmed)
 }
+
+// Seen on Esmeralda: after a restart, an output is dated from the stored start of
+// the last poll that counted, minus the list lag, which can be before an invoice
+// created just before the restart. The ledger dates it no earlier than the
+// invoice's creation, and it stays on time.
+func TestOotlePoll_OutputIsNotDatedBeforeItsInvoice(t *testing.T) {
+	store, w, wantWebhooks := ootleStores(t)
+	ctx := context.Background()
+	w.WithExpiryGate(nil, DefaultWalletCheckMargin, 0, 0).WithOotleListLag(DefaultOotleListLag)
+	// The last poll that counted before the restart started ten minutes ago; the
+	// invoice was created after it.
+	if err := store.SetLastCountedOotlePoll(ctx, time.Now().Add(-10*time.Minute)); err != nil {
+		t.Fatalf("SetLastCountedOotlePoll() error = %v", err)
+	}
+	inv := ootleInvoice(t, store, "order-ootle-created-after-last-poll", 1000)
+	created := mustInvoice(t, store, inv.ID).CreatedAt
+	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	p := w.NewOotlePoller(wallet.list)
+	mustPoll(t, p, 1)
+	if got := firstSeenAt(t, store, inv, "utxo-1"); !got.Equal(created) {
+		t.Errorf("first_seen_at = %v, want the invoice's created_at %v (the poll dated it %v)", got, created, p.lastComplete.Add(-DefaultOotleListLag))
+	}
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {
+		t.Errorf("status %q, want confirmed", got.Status)
+	}
+	wantWebhooks(EventPaymentConfirmed)
+}
