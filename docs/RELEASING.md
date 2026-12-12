@@ -79,6 +79,12 @@ minor version may contain breaking changes.
 Merchants who want to upgrade deliberately should run a specific version, such as
 `ghcr.io/jagtech-services/taripay-gateway:0.1.0`, rather than `latest`.
 
+The deployment guide, [docs/DEPLOYMENT.md](DEPLOYMENT.md), and its example
+`docker/compose.example.yml` do not use a published image yet. They were written before
+there was one, so they build the image from a checkout of the repository and upgrade by
+pulling a newer commit. Once the first release's image can be pulled, change both to run
+a specific version, and change the guide's upgrade steps to match.
+
 ## How the version number is chosen
 
 Release Please reads the commits since the last release. Commits that do not follow
