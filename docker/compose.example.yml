@@ -1,6 +1,7 @@
 # Example Docker Compose deployment for TariPay Gateway.
 #
 # Read docs/DEPLOYMENT.md first: it explains every step and every choice here.
+# It needs Docker Engine 28.0.1 or later and Docker Compose 2.24 or later.
 #
 # How to use this file (the guide's "Run it with Docker Compose" section has
 # the exact commands):
@@ -207,6 +208,11 @@ volumes:
 # Postgres and each wallet sit on a network of their own, shared only with the
 # gateway. Other containers cannot reach them, and the wallets cannot reach
 # each other or the database. Attach nothing else to these networks.
+#
+# Unpublished ports stay private only on Docker Engine 28.0.1 or later. Older
+# engines could let other machines on the local network reach them, including
+# the layer-1 wallet's unauthenticated gRPC port. See "Why the Docker Engine
+# version matters" in docs/DEPLOYMENT.md.
 networks:
   # The gateway's own way out, for webhooks to the store, and the network its
   # port is published through. Only the gateway, and a reverse proxy running
