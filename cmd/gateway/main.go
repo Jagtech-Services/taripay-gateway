@@ -235,18 +235,10 @@ func main() {
 	// Which network is the layer-1 wallet on? A wallet on another network than
 	// cfg.Network stops the gateway here, before the database is touched. A wallet
 	// that is down only warns: every invoice address it hands out later is checked
-	// again in resolveAddress below, so the check holds then too.
-	checkCtx, cancelCheck := context.WithTimeout(ctx, walletRPCTimeout)
-	if addrs, err := wallet.GetAddresses(checkCtx); err != nil {
-		log.Printf("gateway: WARNING: layer-1 wallet not reachable yet, so its network could not be checked at startup (each invoice address is still checked against %s): %v", cfg.Network, err)
-	} else if network, err := config.L1AddressNetwork(addrs.GetOneSidedAddressBase58()); err != nil {
-		log.Printf("gateway: WARNING: could not tell which network the layer-1 wallet is on (each invoice address is still checked against %s, and refused if it cannot be decoded): %v", cfg.Network, err)
-	} else if err := config.CheckNetwork("layer-1 wallet", network, cfg.Network); err != nil {
+	// again by the resolver below, so the check holds then too.
+	if err := checkL1WalletNetwork(ctx, wallet.GetAddresses, cfg.Network); err != nil {
 		log.Fatalf("gateway: %v", err)
-	} else {
-		log.Printf("gateway: layer-1 wallet is on %s", network)
 	}
-	cancelCheck()
 
 	database, err := db.Connect(ctx, cfg.PostgresDSN)
 	if err != nil {
@@ -259,26 +251,9 @@ func main() {
 	}
 
 	// Wire the real walletGRPC.GetPaymentIdAddress as invoice.Store's address
-	// resolver — see invoiceAddress for which of the returned address forms an
-	// invoice hands out. The address must belong to cfg.Network: one from a wallet
-	// on another network is refused, so no invoice is created (POST /invoice
-	// answers 502) and the error naming both networks is logged.
-	resolveAddress := func(paymentID string) (string, error) {
-		callCtx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
-		defer cancel()
-		resp, err := wallet.GetPaymentIdAddress(callCtx, paymentID)
-		if err != nil {
-			return "", fmt.Errorf("wallet GetPaymentIdAddress: %w", err)
-		}
-		address, err := invoiceAddress(resp, paymentID)
-		if err != nil {
-			return "", err
-		}
-		if err := config.CheckL1Address(address, cfg.Network); err != nil {
-			return "", err
-		}
-		return address, nil
-	}
+	// resolver; each address it returns must belong to cfg.Network (see
+	// newL1AddressResolver).
+	resolveAddress := newL1AddressResolver(ctx, wallet.GetPaymentIdAddress, cfg.Network)
 	getCompletedByPaymentID := func(paymentID string) ([]*tari_generated.TransactionInfo, error) {
 		callCtx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
 		defer cancel()
@@ -426,6 +401,67 @@ func invoiceAddress(resp *tari_generated.GetCompleteAddressResponse, paymentID s
 		return "", fmt.Errorf("walletGRPC.GetPaymentIdAddress: empty one-sided address for payment_id %s", paymentID)
 	}
 	return address, nil
+}
+
+// paymentIDAddressFunc is the shape of walletGRPC.Client.GetPaymentIdAddress.
+type paymentIDAddressFunc func(ctx context.Context, paymentID string) (*tari_generated.GetCompleteAddressResponse, error)
+
+// walletAddressesFunc is the shape of walletGRPC.Client.GetAddresses.
+type walletAddressesFunc func(ctx context.Context) (*tari_generated.GetCompleteAddressResponse, error)
+
+// newL1AddressResolver returns invoice.Store's layer-1 address resolver. For each
+// new invoice it asks the wallet (getPaymentIDAddress, which is
+// walletGRPC.Client.GetPaymentIdAddress in production) for the payment ID's
+// address, within walletRPCTimeout, and picks the address with invoiceAddress.
+// That address must belong to network: one on another network, or one that
+// cannot be decoded, is refused with an error (wrapping config.ErrWrongNetwork
+// for a mismatch, naming both networks), so no invoice is created and POST
+// /invoice answers 502. Because the check runs on every address, it holds even
+// when the wallet was down at startup and checkL1WalletNetwork could not run.
+func newL1AddressResolver(ctx context.Context, getPaymentIDAddress paymentIDAddressFunc, network string) invoice.ResolveAddressFunc {
+	return func(paymentID string) (string, error) {
+		callCtx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
+		defer cancel()
+		resp, err := getPaymentIDAddress(callCtx, paymentID)
+		if err != nil {
+			return "", fmt.Errorf("wallet GetPaymentIdAddress: %w", err)
+		}
+		address, err := invoiceAddress(resp, paymentID)
+		if err != nil {
+			return "", err
+		}
+		if err := config.CheckL1Address(address, network); err != nil {
+			return "", err
+		}
+		return address, nil
+	}
+}
+
+// checkL1WalletNetwork asks the layer-1 wallet for its address at startup
+// (getAddresses is walletGRPC.Client.GetAddresses in production), within
+// walletRPCTimeout, and logs which network the wallet is on. It returns an error,
+// which stops the gateway, only when the wallet is on another network than
+// network. A wallet that cannot be reached, or whose address cannot be decoded, is
+// only warned about: newL1AddressResolver checks every invoice address again, so
+// no invoice is created with an unchecked address either way.
+func checkL1WalletNetwork(ctx context.Context, getAddresses walletAddressesFunc, network string) error {
+	ctx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
+	defer cancel()
+	addrs, err := getAddresses(ctx)
+	if err != nil {
+		log.Printf("gateway: WARNING: layer-1 wallet not reachable yet, so its network could not be checked at startup (each invoice address is still checked against %s): %v", network, err)
+		return nil
+	}
+	detected, err := config.L1AddressNetwork(addrs.GetOneSidedAddressBase58())
+	if err != nil {
+		log.Printf("gateway: WARNING: could not tell which network the layer-1 wallet is on (each invoice address is still checked against %s, and refused if it cannot be decoded): %v", network, err)
+		return nil
+	}
+	if err := config.CheckNetwork("layer-1 wallet", detected, network); err != nil {
+		return err
+	}
+	log.Printf("gateway: layer-1 wallet is on %s", detected)
+	return nil
 }
 
 // checkWebhookConfig resolves the combined webhook-callback-URL/HMAC-secret startup
