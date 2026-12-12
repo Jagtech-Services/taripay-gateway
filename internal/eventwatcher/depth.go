@@ -102,13 +102,14 @@ func (w *Watcher) depthStatus(walletStatus string, minedHeight, tip uint64) (txS
 // ledger status has already been decided. It reports whether the transaction was
 // recorded; on an error nothing was (applyChainTransaction rolls back), and the
 // next Reconcile or ConfirmDue pass reads the transaction from the wallet again.
-// errHeldForWallet is passed on unlogged (applyChainTransaction logs it).
+// The error is not logged here: a pass (Reconcile, ReconcileClosed, ConfirmDue)
+// returns the first one with the number that failed, and the gateway logs that
+// through a failure log, so a transaction that cannot be recorded is not a line on
+// every pass; a live event logs its own (handleGatedEvent). errHeldForWallet is
+// not a failure (applyChainTransaction logs it).
 func (w *Watcher) handleMappedTransaction(ctx context.Context, paymentID, txID, txStatus, walletStatus string, amount uint64, observedAt time.Time) error {
 	deliveries, err := w.applyChainTransaction(ctx, invoice.ChainL1, paymentID, txID, txStatus, walletStatus, amount, observedAt)
 	if err != nil {
-		if !errors.Is(err, errHeldForWallet) {
-			log.Printf("eventwatcher: apply transaction (payment_id=%q, tx_id=%s, status=%q): %v (will retry on the next wallet check)", paymentID, txID, walletStatus, err)
-		}
 		return err
 	}
 	w.attemptAll(ctx, deliveries)
@@ -279,7 +280,9 @@ func (w *Watcher) handleGatedEvent(ctx context.Context, paymentID, txID, walletS
 			observedAt = transactionInfoObservedAt(txn, time.Now())
 		}
 	}
-	_ = w.handleMappedTransaction(ctx, paymentID, txID, invoice.StatusSeen, walletStatus, amount, observedAt)
+	if err := w.handleMappedTransaction(ctx, paymentID, txID, invoice.StatusSeen, walletStatus, amount, observedAt); err != nil && !errors.Is(err, errHeldForWallet) {
+		log.Printf("eventwatcher: apply transaction (payment_id=%q, tx_id=%s, status=%q): %v (will retry on the next wallet check)", paymentID, txID, walletStatus, err)
+	}
 }
 
 // ConfirmDue re-checks every layer-1 payment that has been seen but not yet
@@ -292,6 +295,12 @@ func (w *Watcher) handleGatedEvent(ctx context.Context, paymentID, txID, walletS
 // A payment the wallet stops reporting altogether stays "seen" in the ledger and
 // is looked up again on every pass; that costs one wallet call per pass and is not
 // cleaned up automatically.
+//
+// A payment that cannot be looked up, or whose transactions cannot be recorded, is
+// looked up again on the next pass, and the others are still checked. Like
+// Reconcile, the pass then returns one error giving the number that failed and the
+// first failure, rather than a log line for each on every pass (every 30 seconds
+// in the gateway, while the wallet reports its height but fails the lookups).
 func (w *Watcher) ConfirmDue(ctx context.Context, lookup GetCompletedByPaymentIDFunc) (int, error) {
 	if !w.depthGated() {
 		return 0, nil
@@ -308,15 +317,22 @@ func (w *Watcher) ConfirmDue(ctx context.Context, lookup GetCompletedByPaymentID
 		return 0, err
 	}
 
-	examined := 0
+	examined, failed := 0, 0
+	var first error
 	for _, paymentID := range paymentIDs {
 		if ctx.Err() != nil {
 			return examined, ctx.Err()
 		}
 		examined++
 		if _, err := w.applyPaymentHistory(ctx, paymentID, lookup, tip); err != nil {
-			log.Printf("eventwatcher: confirm due: look up transactions for payment_id %q: %v (skipping)", paymentID, err)
+			failed++
+			if first == nil {
+				first = fmt.Errorf("payment_id %s: %w", paymentID, err)
+			}
 		}
+	}
+	if failed > 0 {
+		return examined, fmt.Errorf("eventwatcher: confirm due: %d of %d payment(s) waiting for confirmations could not be checked and are looked up again on the next pass (first: %w)", failed, examined, first)
 	}
 	return examined, nil
 }
