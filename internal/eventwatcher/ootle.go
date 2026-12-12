@@ -118,6 +118,15 @@ func ootleOutputStatus(o ootle.Output) string {
 // of the downtime, as for an outage of the daemon. A pass whose start cannot be
 // stored does not count.
 //
+// Those starts come from the gateway's clock. One after the start of the current
+// pass means the clock has been set back since (a fast clock corrected, while the
+// gateway ran or across a restart): it is logged as a WARNING and replaced by the
+// current pass's start, so no output is ever dated after the pass that found it,
+// and a pass that counts stores its own start even though it is earlier. Dating
+// across a restart trusts the clock that stored the value: once a fast clock has
+// stored one, a deadline more than the list lag before the restart cannot be
+// judged in the payer's favour.
+//
 // With no pass that counted to go by (the first run of the gateway with Ootle on,
 // or the first after an upgrade from a version that did not store it), new outputs
 // are dated the list lag before the first pass since the gateway started that
@@ -145,11 +154,20 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 		p.answeringSince = time.Time{}
 		return 0, fmt.Errorf("eventwatcher: poll ootle: list outputs: %w", err)
 	}
-	if p.answeringSince.IsZero() {
+	if p.answeringSince.IsZero() || p.answeringSince.After(start) {
 		p.answeringSince = start
 	}
-	if p.lastComplete.IsZero() {
+	switch {
+	case p.lastComplete.IsZero():
 		p.lastComplete = start
+	case p.lastComplete.After(start):
+		// The clock has been set back since that poll started (corrected
+		// while the gateway ran, or across a restart, by NTP or a move to
+		// another host). Dated by it, new outputs would be dated after the poll
+		// that found them, so later than they can have committed, and the value
+		// would stay until real time passed it.
+		log.Printf("eventwatcher: poll ootle: WARNING: the date new outputs are dated by, the start of %s (%s), is after this poll started (%s): the clock has been set back since. New outputs are dated by this poll instead; a payment the daemon listed in between may be dated later than it was made", p.datedByText(), p.lastComplete.UTC().Format(time.RFC3339), start.UTC().Format(time.RFC3339))
+		p.lastComplete, p.fromEarlierRun = start, false
 	}
 
 	observedAt := p.lastComplete.Add(-lag)
@@ -225,23 +243,28 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 			p.recovering = false
 			log.Printf("eventwatcher: poll ootle: the wallet daemon has answered for %s; Ootle polls count", lag)
 		}
-		if start.After(p.lastComplete) {
-			p.lastComplete, p.fromEarlierRun = start, false
-		}
+		p.lastComplete, p.fromEarlierRun = start, false
 	case p.recovering:
 	case !p.completedBefore:
 		p.recovering = true
-		datedBy := "the first poll since the gateway started"
-		if p.fromEarlierRun {
-			datedBy = "the last poll that counted before the gateway started"
-		}
-		log.Printf("eventwatcher: poll ootle: the wallet daemon answers, but may have started with the gateway and still be scanning for outputs: until it has answered for %s, Ootle invoices past their deadline stay open, and new outputs are dated by %s (started %s)", lag, datedBy, p.lastComplete.UTC().Format(time.RFC3339))
+		log.Printf("eventwatcher: poll ootle: the wallet daemon answers, but may have started with the gateway and still be scanning for outputs: until it has answered for %s, Ootle invoices past their deadline stay open, and new outputs are dated by %s (started %s)", lag, p.datedByText(), p.lastComplete.UTC().Format(time.RFC3339))
 	default:
 		p.recovering = true
 		log.Printf("eventwatcher: poll ootle: the wallet daemon answers again, but may still be scanning for outputs it missed: until it has answered for %s, Ootle invoices past their deadline stay open, and new outputs are dated by the last poll that counted (started %s)", lag, p.lastComplete.UTC().Format(time.RFC3339))
 	}
 	p.completedBefore = true
 	return applied, nil
+}
+
+// datedByText names the poll new outputs are dated by, for the log.
+func (p *OotlePoller) datedByText() string {
+	if p.fromEarlierRun {
+		return "the last poll that counted before the gateway started"
+	}
+	if p.completedBefore {
+		return "the last poll that counted"
+	}
+	return "the first poll since the gateway started"
 }
 
 // loadLastCounted reads the start of the last pass that counted in an earlier run
