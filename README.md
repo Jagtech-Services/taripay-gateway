@@ -64,8 +64,11 @@ test suite at a throwaway database.
   starts with `TARIPAY_` but is not one of the names above is reported with a warning,
   since it is otherwise ignored.
 - **Effective configuration.** The gateway logs every setting once when it starts.
-  Secrets appear only as `set` or `unset`, and passwords and query values inside URLs
-  are masked.
+  Secrets appear only as `set` or `unset`, and the webhook callback URL and the Ootle
+  wallet daemon URL only as their scheme, host and port and a fingerprint, such as
+  `https://shop.example (sha256:5cca5043)`: their user information, path and query,
+  any of which can hold a credential, are never logged. To check a URL against the
+  fingerprint, run `printf %s "$URL" | sha256sum | cut -c1-8`.
 - **Weak secrets.** The admin token, the API token, the webhook HMAC secret and the
   wallet gRPC password should each be at least 32 random characters, for example the output of
   `openssl rand -hex 32`. A shorter one is accepted but logged with an `INSECURE`
@@ -819,7 +822,9 @@ before trusting anything in the body.
   invoices for the same order, can arrive in any order.
 - **Always to the URL configured now.** Every attempt, including retries of webhooks
   queued before the callback URL was changed, goes to the callback URL configured when
-  the attempt is made; the URL a webhook was queued with is kept for reference only.
+  the attempt is made. Only the scheme, host and port and a fingerprint of the URL a
+  webhook was queued with are kept, for reference; the database never holds the URL
+  itself.
   With no callback URL configured, nothing is queued or sent. Webhooks queued earlier
   are kept, unsent, and their 24 hours keep running; once a callback URL is configured
   again, each still gets the first attempt or the retry it was due, as above.

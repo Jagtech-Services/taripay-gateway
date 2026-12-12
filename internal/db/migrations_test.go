@@ -2,6 +2,8 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"strings"
 	"testing"
@@ -252,4 +254,82 @@ func TestMigrate_0009SeedsTheOotlePollStartFromOpenOotleInvoices(t *testing.T) {
 			t.Fatalf("ootle_poll_state: %d row(s) (%v), want none", n, at)
 		}
 	})
+}
+
+// On a database upgraded from a release that stored each webhook's callback URL
+// whole, migration 0011 replaces it with a fingerprint the operator can check the
+// old URL against (printf %s "$URL" | sha256sum | cut -c1-8). Nothing of the URL
+// itself, which may carry the store's credential, is left.
+func TestMigrate_0011ScrubsStoredCallbackURLs(t *testing.T) {
+	dsn := testDSN()
+	if dsn == "" {
+		t.Skip("SKIP: TARIPAY_TEST_POSTGRES_DSN not set, no live Postgres to test against")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	database, err := Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+	t.Cleanup(database.Close)
+	reset := func() {
+		if _, err := database.Pool.Exec(context.Background(), `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices, ootle_poll_state CASCADE`); err != nil {
+			t.Fatalf("cleanup: %v", err)
+		}
+	}
+	t.Cleanup(func() {
+		reset()
+		if err := database.Migrate(context.Background()); err != nil {
+			t.Errorf("re-apply Migrate() error = %v", err)
+		}
+	})
+	reset()
+	migrateTo(t, ctx, database, "0010_invoice_ootle_resource")
+
+	const callbackURL = "https://hook-user:hook-pass@shop.example/wc-api/path-token?key=query-token"
+	const described = "https://shop.example (sha256:0123abcd)"
+	if _, err := database.Pool.Exec(ctx, `
+		INSERT INTO invoices (id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at)
+		VALUES ('00000000-0000-0000-0000-000000000001', 'pid', 'order', 1000, 'addr', 'pending', now(), now() + interval '30 minutes')`); err != nil {
+		t.Fatalf("insert invoice: %v", err)
+	}
+	for i, u := range []string{callbackURL, callbackURL, described, ""} {
+		if _, err := database.Pool.Exec(ctx, `
+			INSERT INTO webhook_deliveries (id, invoice_id, callback_url, payload, status, attempts, created_at)
+			VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000001', $1, '{}'::jsonb, 'pending', $2, now())`, u, i); err != nil {
+			t.Fatalf("insert delivery: %v", err)
+		}
+	}
+	if err := database.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate() from 0010 error = %v", err)
+	}
+	rows, err := database.Pool.Query(ctx, `SELECT callback_url FROM webhook_deliveries ORDER BY attempts`)
+	if err != nil {
+		t.Fatalf("read deliveries: %v", err)
+	}
+	var got []string
+	for rows.Next() {
+		var u string
+		if err := rows.Scan(&u); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, u)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+	// The fingerprint is printf %s "$callbackURL" | sha256sum | cut -c1-8, as
+	// internal/safeurl.Fingerprint computes it (not imported here: package db
+	// does not depend on it).
+	sum := sha256.Sum256([]byte(callbackURL))
+	scrubbed := "(queued before migration 0011; sha256:" + hex.EncodeToString(sum[:4]) + ")"
+	want := []string{scrubbed, scrubbed, described, ""}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("callback_url after migration 0011 = %q, want %q", got, want)
+	}
+
+	// 0011's down migration has nothing to undo, and runs.
+	if err := database.MigrateDown(ctx); err != nil {
+		t.Fatalf("MigrateDown() error = %v", err)
+	}
 }

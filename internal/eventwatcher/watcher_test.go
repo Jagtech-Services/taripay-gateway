@@ -1708,7 +1708,7 @@ func TestWatcher_AsyncDeliveryQueuesAndLeavesSendingToTheWorker(t *testing.T) {
 	}
 
 	spy := &spySender{}
-	worker := webhook.NewWorker(webhookStore, spy)
+	worker := webhook.NewWorker(webhookStore, spy).WithCallbackURL(testCallbackURL)
 	w := NewWatcher(invoiceStore, webhookStore, spy, testCallbackURL, nil).WithAsyncDelivery(worker)
 
 	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "tx-1", 1000))
