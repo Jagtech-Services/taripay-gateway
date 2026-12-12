@@ -269,15 +269,23 @@ func grpcLogger(out io.Writer, getenv func(string) string) (l grpclog.LoggerV2, 
 func main() {
 	setUpLogging(os.Stderr)
 
-	fs := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+	// The flag package would print a parse error, and the whole usage text after
+	// it (two lines for each flag), straight to stderr: each line its own entry to
+	// a log shipper, none with a timestamp or a "gateway: ..." prefix, on every
+	// restart of a container with a mistyped flag in its command. So it prints
+	// nothing here: a parse error is logged as one entry, and the usage is printed
+	// only when it is asked for with -h or -help.
+	fs := flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	flags, printVersion, err := parseFlags(fs, os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		fs.SetOutput(os.Stderr)
+		fs.Usage()
+		return
+	}
 	if err != nil {
-		// flag.ExitOnError above already calls os.Exit(2) on a parse error
-		// (unknown flag, -h/-help, etc.) before returning here — this is
-		// only reachable if that error-handling policy is ever changed to
-		// something that returns instead of exiting, so it's a defensive
-		// fallback, not the primary path.
-		log.Fatalf("gateway: %v", err)
+		log.Printf("gateway: %v; run with -h to list the flags", err)
+		os.Exit(2) // as flag.ExitOnError did: the usual exit status for a usage error
 	}
 
 	if printVersion {

@@ -456,13 +456,18 @@ func TestNewWalletClient_UsesTheConfiguredConnection(t *testing.T) {
 // misspelled setting.
 const runMainEnv = "GATEWAY_TEST_RUN_MAIN"
 
+// runMainArgsEnv, in a child process's environment, holds the command-line
+// arguments TestGatewayMainChild runs main with, separated by spaces; none if it
+// is unset.
+const runMainArgsEnv = "GATEWAY_TEST_MAIN_ARGS"
+
 // TestGatewayMainChild runs main in the child process runGatewayMain starts, and
 // does nothing anywhere else.
 func TestGatewayMainChild(t *testing.T) {
 	if os.Getenv(runMainEnv) != "1" {
 		return
 	}
-	os.Args = []string{"gateway"}
+	os.Args = append([]string{"gateway"}, strings.Fields(os.Getenv(runMainArgsEnv))...)
 	main()
 }
 
@@ -480,11 +485,12 @@ func runGatewayMain(t *testing.T, settings ...string) (string, error) {
 // gatewayMainCommand is the command runGatewayMain runs: this test binary, running
 // main in TestGatewayMainChild, with settings as its only TARIPAY_ variables, and
 // its only GRPC_GO_LOG_ ones (gRPC's logging, which would otherwise change what
-// main writes with whatever the environment running the tests has set).
+// main writes with whatever the environment running the tests has set). main's
+// command-line arguments are the runMainArgsEnv setting, if settings has one.
 func gatewayMainCommand(ctx context.Context, settings ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGatewayMainChild$")
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "TARIPAY_") && !strings.HasPrefix(kv, "GRPC_GO_LOG_") && !strings.HasPrefix(kv, runMainEnv+"=") {
+		if !strings.HasPrefix(kv, "TARIPAY_") && !strings.HasPrefix(kv, "GRPC_GO_LOG_") && !strings.HasPrefix(kv, runMainEnv+"=") && !strings.HasPrefix(kv, runMainArgsEnv+"=") {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
