@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -255,6 +256,49 @@ func TestGatewayMain_LogsEveryEntryOnOneLine(t *testing.T) {
 			}
 			if tc.wantGRPC != "" && !sawGRPC {
 				t.Errorf("no line of gRPC's contains %q, so its multi-line entries were not tested\nfull output:\n%s", tc.wantGRPC, out)
+			}
+		})
+	}
+}
+
+// TestGatewayMain_LogsABadFlagOnOneLine runs main with a flag it does not have, and
+// with a flag value it cannot parse, as a container whose command has a typo would
+// on every restart. Each must be logged as one entry, with a timestamp and main's
+// prefix and without the usage text, and main must exit with status 2, as it did
+// when the flag package handled the error.
+func TestGatewayMain_LogsABadFlagOnOneLine(t *testing.T) {
+	for _, tc := range []struct{ args, want string }{
+		{"-bogus", "gateway: flag provided but not defined: -bogus; run with -h to list the flags"},
+		{"-confirmation-depth=x", `gateway: invalid value "x" for flag -confirmation-depth: parse error; run with -h to list the flags`},
+	} {
+		t.Run(tc.args, func(t *testing.T) {
+			out, err := runGatewayMain(t, runMainArgsEnv+"="+tc.args)
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+				t.Errorf("main exited with %v, want exit status 2", err)
+			}
+			lines := logLines(out)
+			if len(lines) != 1 || !logTimestamp.MatchString(lines[0]) || !strings.HasSuffix(lines[0], " "+tc.want) {
+				t.Errorf("main wrote:\n%s\nwant one line: a timestamp then %s", out, tc.want)
+			}
+		})
+	}
+}
+
+// TestGatewayMain_PrintsTheUsageWhenAsked runs main with -h and with -help. The
+// usage text, with every flag, is printed as it was asked for, and main exits
+// successfully.
+func TestGatewayMain_PrintsTheUsageWhenAsked(t *testing.T) {
+	for _, arg := range []string{"-h", "-help"} {
+		t.Run(arg, func(t *testing.T) {
+			out, err := runGatewayMain(t, runMainArgsEnv+"="+arg)
+			if err != nil {
+				t.Errorf("main exited with %v, want success", err)
+			}
+			for _, want := range []string{"Usage of gateway:\n", "\n  -wallet-grpc-addr string\n", "\n  -version\n"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("main's output does not contain %q:\n%s", want, out)
+				}
 			}
 		})
 	}
