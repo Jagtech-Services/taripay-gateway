@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -91,6 +92,32 @@ const (
 // PLACEHOLDER, UNCONFIRMED value: short against Tari's two-minute target block
 // time, and one wallet call per waiting payment per pass.
 const confirmationCheckInterval = 30 * time.Second
+
+// reconcileInterval is how often every open layer-1 invoice is looked up in the
+// wallet (eventwatcher.Watcher.Reconcile), whatever the live event stream says.
+// It bounds how long a payment whose event was missed goes unnoticed, and the
+// expiry sweep only expires a layer-1 invoice after such a pass has completed
+// past its deadline. Two minutes is a PLACEHOLDER, UNCONFIRMED value: one wallet
+// call per open invoice per pass, at roughly Tari's target block time.
+const reconcileInterval = 2 * time.Minute
+
+// closedLookbackInterval and closedLookbackWindow drive the look-back over
+// recently closed layer-1 invoices (eventwatcher.Watcher.ReconcileClosed), which
+// catches late payments and overpayments the live event stream missed: every
+// closedLookbackInterval, and whenever the stream reconnects, every invoice that
+// closed, or whose expiry passed, within closedLookbackWindow is looked up again
+// (an invoice held open by the expiry gate can close long after its expiry). 30 minutes and 24 hours
+// are PLACEHOLDER, UNCONFIRMED values: one wallet call per invoice closed in the
+// last day, per pass.
+const (
+	closedLookbackInterval = 30 * time.Minute
+	closedLookbackWindow   = 24 * time.Hour
+)
+
+// eventWatcherHealthyRun is how long the live event stream must stay open for the
+// reconnect backoff to start again from eventWatcherInitialBackoff, so one long
+// outage does not slow every later reconnect.
+const eventWatcherHealthyRun = time.Minute
 
 // walletRPCTimeout bounds every unary wallet gRPC call this gateway makes (address
 // resolution on POST /invoice, Reconcile's per-invoice history lookup, the admin
@@ -260,16 +287,27 @@ func main() {
 		defer cancel()
 		return wallet.GetCompletedTransactionsByPaymentID(callCtx, paymentID)
 	}
-	// tipHeight is the chain height payments' confirmations are counted against:
-	// the height the wallet has scanned up to.
-	tipHeight := func(ctx context.Context) (uint64, error) {
+	// walletStatus reads the wallet's sync state: the height it has scanned the
+	// chain up to and whether it has a working base-node connection. The expiry
+	// sweep only trusts wallet checks made while the wallet is online and its
+	// height moves at the chain's pace (eventwatcher.WithExpiryGate).
+	walletStatus := func(ctx context.Context) (eventwatcher.WalletStatus, error) {
 		callCtx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
 		defer cancel()
 		state, err := wallet.GetWalletState(callCtx)
 		if err != nil {
-			return 0, fmt.Errorf("wallet GetState: %w", err)
+			return eventwatcher.WalletStatus{}, fmt.Errorf("wallet GetState: %w", err)
 		}
-		return state.GetScannedHeight(), nil
+		return eventwatcher.WalletStatus{
+			ScannedHeight: state.GetScannedHeight(),
+			Online:        state.GetNetwork().GetStatus() == tari_generated.ConnectivityStatus_Online,
+		}, nil
+	}
+	// tipHeight is the chain height payments' confirmations are counted against:
+	// the height the wallet has scanned up to.
+	tipHeight := func(ctx context.Context) (uint64, error) {
+		status, err := walletStatus(ctx)
+		return status.ScannedHeight, err
 	}
 	// identify feeds the admin dashboard. Identify's own PublicAddress is the
 	// wallet's network (peer-to-peer) address, which a wallet that is not
@@ -307,25 +345,6 @@ func main() {
 	}
 
 	invoiceStore := invoice.NewStore(database.Pool, resolveAddress)
-
-	// Ootle (layer 2) invoices are optional: without a wallet daemon URL they are
-	// simply not offered, and a layer-1-only deployment behaves as before.
-	var ootleWallet *ootleWallet
-	if cfg.OotleWalletdURL == "" {
-		log.Printf("gateway: ootle invoices disabled (%s is not set)", "TARIPAY_OOTLE_WALLETD_URL")
-	} else {
-		ootleWallet = newOotleWallet(ootle.NewClient(cfg.OotleWalletdURL, cfg.OotleWalletdAPIKey), cfg.Network, cfg.OotleAccount, cfg.OotleResourceAddress)
-		invoiceStore.WithChainResolver(invoice.ChainOotle, ootleWallet.invoiceAddress)
-		checkCtx, cancelCheck := context.WithTimeout(ctx, ootleCallTimeout)
-		if acct, err := ootleWallet.account(checkCtx); errors.Is(err, config.ErrWrongNetwork) {
-			log.Fatalf("gateway: %v", err)
-		} else if err != nil {
-			log.Printf("gateway: WARNING: ootle wallet daemon not reachable yet, ootle invoices will fail until it is: %v", err)
-		} else {
-			log.Printf("gateway: ootle invoices enabled: network %s, account %s, address %s, resource %s", cfg.Network, acct.ComponentAddress, acct.Address, cfg.OotleResourceAddress)
-		}
-		cancelCheck()
-	}
 	webhookStore := webhook.NewStore(database.Pool)
 	sender := webhook.NewSender(cfg.WebhookHMACSecret)
 
@@ -340,19 +359,27 @@ func main() {
 	watcher := eventwatcher.NewWatcher(invoiceStore, webhookStore, sender, cfg.WebhookCallbackURL, wallet.StreamTransactionEvents).
 		WithSettleGrace(time.Duration(cfg.PaymentSettleGraceMinutes)*time.Minute).
 		WithConfirmationDepth(cfg.ConfirmationDepth, tipHeight, getCompletedByPaymentID).
+		WithExpiryGate(walletStatus, eventwatcher.DefaultWalletCheckMargin, eventwatcher.DefaultWalletStaleAfter, eventwatcher.DefaultWalletRecoveryDelay).
 		WithAsyncDelivery(webhookWorker)
-	go runEventWatcherWithBackoff(ctx, watcher, getCompletedByPaymentID)
-	go runConfirmationLoop(ctx, func(ctx context.Context) (int, error) {
-		return watcher.ConfirmDue(ctx, getCompletedByPaymentID)
-	}, confirmationCheckInterval)
+	startLayer1Checks(ctx, watcher, getCompletedByPaymentID, defaultLayer1Schedule)
 	log.Printf("gateway: layer-1 payments are confirmed at %d confirmation(s)", cfg.ConfirmationDepth)
 
-	// Expiry sweep: closes invoices past their deadline and fires invoice.expired.
-	// The rules (including the settlement grace period) live in
-	// internal/eventwatcher.Watcher.ExpireDue.
-	if ootleWallet != nil {
-		poller := watcher.NewOotlePoller(ootleWallet.listOutputs)
-		go runOotlePollLoop(ctx, poller.Poll, time.Duration(cfg.OotlePollSeconds)*time.Second)
+	// Ootle (layer 2) invoices are optional: without a wallet daemon URL they are
+	// not offered, and a layer-1-only deployment behaves as before, except that
+	// Ootle invoices still open from a run that had Ootle on are held and reported
+	// (ootleOff). Ootle payments are found by polling the wallet daemon. While
+	// polls are not completing, Ootle invoices are neither issued (the gateway
+	// could not see them paid) nor expired, and GET /health reports the daemon as
+	// unavailable (startOotle).
+	var ootleHealth ootleHealthFunc
+	if cfg.OotleWalletdURL == "" {
+		ootleHealth = ootleOff(ctx, invoiceStore.ListNonTerminal)
+	} else {
+		client := ootle.NewClient(cfg.OotleWalletdURL, cfg.OotleWalletdAPIKey)
+		ootleHealth, err = startOotle(ctx, client, cfg, time.Duration(cfg.OotlePollSeconds)*time.Second, eventwatcher.DefaultOotleListLag, invoiceStore, watcher)
+		if err != nil {
+			log.Fatalf("gateway: %v", err)
+		}
 	}
 
 	go runTTLSweepLoop(ctx, watcher.ExpireDue, ttlSweepTickerInterval)
@@ -362,7 +389,7 @@ func main() {
 		log.Fatalf("gateway: admin: %v", err)
 	}
 
-	handler := newHandler(invoiceStore, time.Duration(cfg.InvoiceTTLMinutes)*time.Minute, database.Pool, getWalletConnectivity, version, cfg.APIAuthToken, watcher.Cancel)
+	handler := gatewayHandler(invoiceStore, time.Duration(cfg.InvoiceTTLMinutes)*time.Minute, database.Pool, getWalletConnectivity, ootleHealth, watcher, version, cfg.APIAuthToken)
 	if cfg.APIAuthToken == "" {
 		log.Printf("gateway: WARNING: no API auth token configured (TARIPAY_API_AUTH_TOKEN / api_auth_token) — POST /invoice and POST /invoice/{id}/cancel are DISABLED and will answer 503 until one is set")
 	}
@@ -537,69 +564,165 @@ func registerAdminRoutes(mux *http.ServeMux, adminServer *admin.Server, authToke
 	adminServer.RegisterRoutes(mux, authToken)
 }
 
-// runEventWatcherWithBackoff supervises watcher.Run with restart-with-backoff on
-// error: Run's own doc comment explicitly delegates this responsibility to its
-// caller. Backoff resets to eventWatcherInitialBackoff after every restart attempt
-// (whether or not it succeeds) — simplest possible policy for v1; a smarter one (only
-// resetting after a sustained period of successful running) is not worth the
-// complexity here, since a wallet gRPC connection dropping repeatedly in a tight loop
-// is itself a signal worth surfacing loudly via the resulting log spam, not silently
-// smoothing over.
+// layer1Watcher is what startLayer1Checks drives: eventwatcher.Watcher in
+// production, a fake in tests.
+type layer1Watcher interface {
+	Run(ctx context.Context) error
+	Reconcile(ctx context.Context, lookup eventwatcher.GetCompletedByPaymentIDFunc) (int, error)
+	ReconcileClosed(ctx context.Context, lookup eventwatcher.GetCompletedByPaymentIDFunc, since time.Time) (int, error)
+	ConfirmDue(ctx context.Context, lookup eventwatcher.GetCompletedByPaymentIDFunc) (int, error)
+}
+
+// layer1Schedule says how often startLayer1Checks runs each layer-1 check:
+// defaultLayer1Schedule in production, shorter in tests.
+type layer1Schedule struct {
+	reconcileEvery time.Duration // the wallet check of open invoices
+	lookBackEvery  time.Duration // the look-back over recently closed invoices
+	lookBackWindow time.Duration // how far back the look-back reaches
+	confirmEvery   time.Duration // the confirmation loop
+	backoff        eventWatcherBackoff
+}
+
+// defaultLayer1Schedule is the production schedule, made of this file's constants.
+var defaultLayer1Schedule = layer1Schedule{
+	reconcileEvery: reconcileInterval,
+	lookBackEvery:  closedLookbackInterval,
+	lookBackWindow: closedLookbackWindow,
+	confirmEvery:   confirmationCheckInterval,
+	backoff:        defaultEventWatcherBackoff,
+}
+
+// startLayer1Checks starts, until ctx is cancelled, everything that keeps the
+// gateway's view of the layer-1 wallet current: the live event stream, with its
+// catch-up before every (re)connect (runEventWatcherWithBackoff); the wallet check
+// of every open invoice every s.reconcileEvery, which is also what lets the expiry
+// sweep expire a layer-1 invoice at all (eventwatcher.WithExpiryGate), so without
+// it no unpaid layer-1 invoice would ever expire while the stream stays up; the
+// look-back over invoices that closed, or whose deadline passed, within
+// s.lookBackWindow, every s.lookBackEvery;
+// and the confirmation loop. The stream's catch-up and the timers share each
+// check's failureLog. It returns a function that waits for all of them to stop.
+func startLayer1Checks(ctx context.Context, w layer1Watcher, lookup eventwatcher.GetCompletedByPaymentIDFunc, s layer1Schedule) (wait func()) {
+	walletCheck := loggedCheck{
+		run: func(ctx context.Context) (int, error) {
+			return w.Reconcile(ctx, lookup)
+		},
+		log: newFailureLog("gateway: wallet check"),
+	}
+	lookBack := loggedCheck{
+		run: func(ctx context.Context) (int, error) {
+			return w.ReconcileClosed(ctx, lookup, time.Now().Add(-s.lookBackWindow))
+		},
+		log: newFailureLog("gateway: closed-invoice look-back"),
+	}
+	var wg sync.WaitGroup
+	start := func(loop func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			loop()
+		}()
+	}
+	start(func() { runEventWatcherWithBackoff(ctx, w.Run, walletCheck, lookBack, s.backoff) })
+	start(func() {
+		runConfirmationLoop(ctx, func(ctx context.Context) (int, error) {
+			return w.ConfirmDue(ctx, lookup)
+		}, s.confirmEvery)
+	})
+	start(func() { runPeriodicCheck(ctx, walletCheck, s.reconcileEvery) })
+	start(func() { runPeriodicCheck(ctx, lookBack, s.lookBackEvery) })
+	return wg.Wait
+}
+
+// eventWatcherBackoff is runEventWatcherWithBackoff's reconnect policy:
+// defaultEventWatcherBackoff in production, shorter in tests.
+type eventWatcherBackoff struct {
+	initial    time.Duration // the first wait, and the wait after a healthy run
+	max        time.Duration // the longest wait
+	healthyRun time.Duration // how long a stream must stay open to count as working
+}
+
+// defaultEventWatcherBackoff is the production policy, made of this file's
+// constants.
+var defaultEventWatcherBackoff = eventWatcherBackoff{
+	initial:    eventWatcherInitialBackoff,
+	max:        eventWatcherMaxBackoff,
+	healthyRun: eventWatcherHealthyRun,
+}
+
+// restartWait returns how long to wait before reopening the event stream after a
+// run that lasted ran, given the current backoff, and the backoff for the attempt
+// after that. A run of at least b.healthyRun counted as working, so the wait starts
+// again from b.initial: one long outage must not slow every later reconnect.
+// Otherwise the backoff doubles, up to b.max.
+func (b eventWatcherBackoff) restartWait(backoff, ran time.Duration) (wait, next time.Duration) {
+	if ran >= b.healthyRun {
+		backoff = b.initial
+	}
+	next = backoff * 2
+	if next > b.max {
+		next = b.max
+	}
+	return backoff, next
+}
+
+// runEventWatcherWithBackoff supervises run (eventwatcher.Watcher.Run) with
+// restart-with-backoff on error: Run's own doc comment delegates this to its
+// caller. The backoff doubles from b.initial up to b.max while the stream keeps
+// failing, and starts again from the beginning once a stream has stayed open for
+// b.healthyRun (eventWatcherBackoff.restartWait).
 //
-// Also runs watcher.Reconcile (the reconciliation-after-downtime fix, task brief
-// part 1, S2/I7) before every attempt to (re)open the live stream below — both the
-// very first attempt (gateway startup) and every restart-with-backoff reconnect
-// after a stream error, since that reconnect window is exactly the downtime this
-// closes. Reconcile runs SYNCHRONOUSLY here (blocking, before watcher.Run is
-// called) rather than concurrently with the live stream — a deliberate
-// simplification over the task brief's "your call" allowance for a concurrent
-// variant: running it synchronously avoids the double-count/race concern entirely
-// (no live event and no reconciled historical transaction can ever be "in flight"
-// for the same invoice at the same time), rather than relying on the
-// transaction ledger's idempotence to merely make such a race
-// harmless. Reconciling a handful of non-terminal invoices via one gRPC call each
-// is expected to be fast relative to how rarely this runs (gateway startup, and
-// stream-error reconnects), so the added latency before the live stream (re)opens
-// is not a practical concern.
-func runEventWatcherWithBackoff(ctx context.Context, watcher *eventwatcher.Watcher, getCompletedByPaymentID eventwatcher.GetCompletedByPaymentIDFunc) {
-	backoff := eventWatcherInitialBackoff
+// Before every attempt to (re)open the stream — at startup and after every
+// failure — it catches up on what the stream may have missed: walletCheck
+// (watcher.Reconcile, for open invoices), then lookBack (the look-back over
+// recently closed invoices) when its run is not nil. These run synchronously,
+// before the stream opens. A payment that lands in the moment between the
+// catch-up and the stream opening is found by the periodic wallet check
+// (runPeriodicCheck with the same walletCheck), and the ledger makes any repeat
+// harmless. Failures go to each check's failureLog, which the periodic checks
+// share, so a wallet that stays down does not add a line per reconnect attempt.
+func runEventWatcherWithBackoff(ctx context.Context, run func(ctx context.Context) error, walletCheck, lookBack loggedCheck, b eventWatcherBackoff) {
+	backoff := b.initial
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 
-		if n, err := watcher.Reconcile(ctx, getCompletedByPaymentID); err != nil {
-			if ctx.Err() != nil {
+		if n, err := walletCheck.do(ctx); ctx.Err() != nil {
+			return
+		} else if err == nil {
+			log.Printf("gateway: eventwatcher: reconcile: checked %d open layer-1 invoice(s) in the wallet", n)
+		}
+		if lookBack.run != nil {
+			if n, err := lookBack.do(ctx); ctx.Err() != nil {
 				return
+			} else if err == nil && n > 0 {
+				log.Printf("gateway: eventwatcher: closed-invoice look-back: checked %d recently closed layer-1 invoice(s) in the wallet", n)
 			}
-			log.Printf("gateway: eventwatcher: reconcile: %v", err)
-		} else {
-			log.Printf("gateway: eventwatcher: reconcile: examined %d non-terminal invoice(s)", n)
 		}
 		if ctx.Err() != nil {
 			return
 		}
 
-		err := watcher.Run(ctx)
+		log.Printf("gateway: eventwatcher: opening the wallet's transaction event stream")
+		opened := time.Now()
+		err := run(ctx)
 		if ctx.Err() != nil {
 			return
 		}
+		wait, next := b.restartWait(backoff, time.Since(opened))
 		if err != nil {
-			log.Printf("gateway: eventwatcher: %v (restarting in %s)", err, backoff)
+			log.Printf("gateway: eventwatcher: %v (restarting in %s)", err, wait)
 		} else {
-			log.Printf("gateway: eventwatcher: stream ended cleanly (restarting in %s)", backoff)
+			log.Printf("gateway: eventwatcher: stream ended cleanly (restarting in %s)", wait)
 		}
 
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		}
-
-		backoff *= 2
-		if backoff > eventWatcherMaxBackoff {
-			backoff = eventWatcherMaxBackoff
-		}
+		backoff = next
 	}
 }
 
@@ -628,10 +751,10 @@ func runTTLSweepLoop(ctx context.Context, expireDue func(ctx context.Context) (i
 	}
 }
 
-// runConfirmationLoop calls confirmDue (eventwatcher.Watcher.ConfirmDue in
-// production) once per interval until ctx is cancelled. Only failures are logged:
-// a pass that finds payments still waiting is the normal case.
-func runConfirmationLoop(ctx context.Context, confirmDue func(ctx context.Context) (int, error), interval time.Duration) {
+// runPeriodicCheck runs check once per interval until ctx is cancelled. Only
+// failures are logged, through the check's failureLog (an incomplete pass names
+// what went wrong).
+func runPeriodicCheck(ctx context.Context, check loggedCheck, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -640,28 +763,73 @@ func runConfirmationLoop(ctx context.Context, confirmDue func(ctx context.Contex
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if _, err := confirmDue(ctx); err != nil && ctx.Err() == nil {
-				log.Printf("gateway: confirmation loop: %v", err)
-			}
+			_, _ = check.do(ctx)
+		}
+	}
+}
+
+// ootleStaleAfter is how long after the last complete Ootle poll finished the
+// poller counts as blind: three poll intervals, plus the longest a poll may take
+// (it lists the wallet's whole output history, bounded by 2*ootleCallTimeout).
+// While the daemon answers, complete polls finish at most one interval plus one
+// poll's duration apart (a poll slower than the interval is followed at once by
+// the next), so a working poller is never counted as blind.
+func ootleStaleAfter(pollInterval time.Duration) time.Duration {
+	return 3*pollInterval + 2*ootleCallTimeout
+}
+
+// ootlePollHealth reports, without calling the wallet daemon, whether the Ootle
+// poller has completed a pass recently enough to be trusted
+// (eventwatcher.Watcher.OotlePollHealth): GET /health uses it (so an
+// unauthenticated probe never triggers daemon calls), and so does Ootle invoice
+// creation (no invoice is issued that the gateway could not see paid).
+func ootlePollHealth(watcher *eventwatcher.Watcher, pollInterval time.Duration, now func() time.Time) ootleHealthFunc {
+	staleAfter := ootleStaleAfter(pollInterval)
+	return func(context.Context) error {
+		return watcher.OotlePollHealth(now(), staleAfter)
+	}
+}
+
+// runConfirmationLoop calls confirmDue (eventwatcher.Watcher.ConfirmDue in
+// production) once per interval until ctx is cancelled. Only failures are logged,
+// through a failureLog (while the wallet is down every pass fails the same way): a
+// pass that finds payments still waiting is the normal case.
+func runConfirmationLoop(ctx context.Context, confirmDue func(ctx context.Context) (int, error), interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	check := loggedCheck{run: confirmDue, log: newFailureLog("gateway: confirmation loop")}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_, _ = check.do(ctx)
 		}
 	}
 }
 
 // runOotlePollLoop looks for payments to Ootle invoices: once at startup, then
-// every interval, until ctx is cancelled.
+// every interval, until ctx is cancelled. Each poll may take up to
+// 2*ootleCallTimeout. Failures go through a failureLog, like the layer-1 wallet
+// checks': a daemon that stays down (or serves the wrong account) is logged when it
+// starts failing, when the failure changes and every failureLogEvery, not on every
+// poll.
 func runOotlePollLoop(ctx context.Context, poll func(ctx context.Context) (int, error), interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	check := loggedCheck{
+		run: func(ctx context.Context) (int, error) {
+			pollCtx, cancel := context.WithTimeout(ctx, 2*ootleCallTimeout)
+			defer cancel()
+			return poll(pollCtx)
+		},
+		log: newFailureLog("gateway: ootle poll loop"),
+	}
 	for {
-		pollCtx, cancel := context.WithTimeout(ctx, 2*ootleCallTimeout)
-		if n, err := poll(pollCtx); err != nil {
-			if ctx.Err() == nil {
-				log.Printf("gateway: ootle poll loop: %v", err)
-			}
-		} else if n > 0 {
-			log.Printf("gateway: ootle poll loop: recorded %d payment update(s)", n)
+		if n, err := check.do(ctx); err == nil && n > 0 {
+			log.Printf("gateway: ootle poll loop: checked %d new or changed output(s) against the ledger", n)
 		}
-		cancel()
 		select {
 		case <-ctx.Done():
 			return
@@ -747,9 +915,24 @@ func toInvoiceResponse(snap *invoice.Snapshot) invoiceResponse {
 // read or cancel that invoice without any other lookup. Both endpoints require the
 // API token, so this exposes nothing a caller could not already read.
 type conflictResponse struct {
-	Error   string          `json:"error"`
+	Error string `json:"error"`
+	// Reason says, for a program, why POST /invoice conflicts (conflictOverdue or
+	// conflictAmountOrChain), so a store plugin need not compare the invoice's
+	// expires_at with its own clock to tell. Left out of the cancel endpoint's 409.
+	Reason  string          `json:"reason,omitempty"`
 	Invoice invoiceResponse `json:"invoice"`
 }
+
+// conflictResponse.Reason values for POST /invoice.
+const (
+	// conflictOverdue: the order's invoice is pending and past its expires_at but
+	// not closed yet (invoice.ErrOrderRefOverdue). It may still close as confirmed
+	// (an on-time payment found late) as well as expired.
+	conflictOverdue = "overdue"
+	// conflictAmountOrChain: the order's open invoice is for another amount or on
+	// another chain (invoice.ErrOrderRefConflict).
+	conflictAmountOrChain = "amount_or_chain"
+)
 
 // errorResponse is the JSON shape returned for any 4xx/5xx error.
 //
@@ -816,7 +999,56 @@ type healthResponse struct {
 	Status          string `json:"status"`
 	WalletConnected bool   `json:"wallet_connected"`
 	DBConnected     bool   `json:"db_connected"`
-	Version         string `json:"version"`
+	// OotleConnected is present only when Ootle invoices are enabled: whether
+	// the gateway has recently completed a poll of the Ootle wallet daemon (which
+	// includes checking that it still serves the account open Ootle invoices
+	// were issued for). It is read from the poller's state, not from a call to
+	// the daemon. With Ootle not configured it is present, and false, while Ootle
+	// invoices from a run that had it are still open (ootleOff).
+	OotleConnected *bool `json:"ootle_connected,omitempty"`
+	// WalletChecked is present when layer-1 expiry waits for the wallet (it
+	// always does in the gateway): false once no layer-1 wallet check has
+	// counted for expiry for 40 minutes, counted from the last that did or, if
+	// none has since the gateway started, from its first check (so it stays true
+	// for the first 40 minutes after a start), because the wallet's scanned
+	// height is not moving, it is catching up or rescanning, or its checks keep
+	// failing.
+	// Layer-1 invoices past their deadline are then held open, and new layer-1
+	// payments may be going unseen. Read from the watcher's state, not from a
+	// call to the wallet.
+	WalletChecked *bool  `json:"wallet_checked,omitempty"`
+	Version       string `json:"version"`
+}
+
+// ootleHealthFunc checks the Ootle wallet daemon for GET /health. Nil means Ootle
+// invoices are not enabled.
+type ootleHealthFunc func(ctx context.Context) error
+
+// walletCheckedFunc reports, for GET /health, why layer-1 wallet checks have
+// stopped counting for expiry, or nil (eventwatcher.Watcher.L1CheckOverdue in
+// production). Nil means expiry does not wait for the wallet.
+type walletCheckedFunc func() error
+
+// healthFailureKind is the failureLog key for a failure of the Ootle or layer-1
+// check GET /health reports. Their text carries an age that changes on every
+// probe, so it cannot be the key, or every probe would be logged; the kind of
+// failure (eventwatcher.HealthError's Kind) is, so a change of reason is logged at
+// once. An error without a kind is keyed on a constant: one reason.
+func healthFailureKind(err error) string {
+	var he *eventwatcher.HealthError
+	if errors.As(err, &he) && he.Kind != "" {
+		return he.Kind
+	}
+	return "unavailable"
+}
+
+// gatewayHandler is the handler main serves: newHandler with GET /health reporting
+// the expiry gate's two signals that invoices are being held, watcher's layer-1
+// checks (wallet_checked, eventwatcher.Watcher.L1CheckOverdue) and ootleHealth
+// (ootle_connected; nil leaves it out), and with cancellation through watcher.
+func gatewayHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Pool, getWalletConnectivity getWalletConnectivityFunc, ootleHealth ootleHealthFunc, watcher *eventwatcher.Watcher, buildVersion, apiAuthToken string) *http.ServeMux {
+	walletChecked := func() error { return watcher.L1CheckOverdue(time.Now()) }
+	return newHandler(store, defaultTTL, pool, getWalletConnectivity, ootleHealth, walletChecked, buildVersion, apiAuthToken, watcher.Cancel)
 }
 
 // healthCheckTimeout bounds how long GET /health's handler will wait on the
@@ -824,10 +1056,13 @@ type healthResponse struct {
 // (I13/I27): a health/readiness probe must itself resolve quickly and
 // deterministically (an orchestrator polling this route on a short interval should
 // never have its probe request itself hang indefinitely on a wedged dependency).
-// 5s is a PLACEHOLDER, UNCONFIRMED value, same caveat as this file's other
-// tunables — a generous-but-bounded guess for a same-host/same-network wallet
-// gRPC daemon and Postgres instance, not load-tested or project-owner-approved.
-const healthCheckTimeout = 5 * time.Second
+// The wallet and database checks run concurrently, each with this budget. 3s is a
+// PLACEHOLDER, UNCONFIRMED value, same caveat as this file's other tunables: short
+// enough that the JSON answer reaches a probe with a 5-second timeout (the image's
+// HEALTHCHECK, cmd/healthcheck), generous for a same-host or same-network wallet
+// and Postgres. A variable only so tests can shorten it; nothing changes it at run
+// time.
+var healthCheckTimeout = 3 * time.Second
 
 // getWalletConnectivityFunc matches walletGRPC.GetWalletConnectivity's exact
 // signature (task brief part 4: "CONFIRMED available in the exact pinned
@@ -849,7 +1084,13 @@ type getWalletConnectivityFunc func() (*tari_generated.CheckConnectivityResponse
 // /health (its DB check then always reports unreachable rather than panicking),
 // and getWalletConnectivity may likewise be nil (its check then always reports
 // unreachable).
-func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Pool, getWalletConnectivity getWalletConnectivityFunc, buildVersion, apiAuthToken string, cancelInvoice cancelInvoiceFunc) *http.ServeMux {
+//
+// ootleHealth, when not nil, adds the Ootle wallet daemon to GET /health: Ootle
+// payments are not detected while it is unreachable, so the gateway is not healthy.
+// walletChecked, when not nil, adds whether layer-1 wallet checks still count for
+// expiry: a wallet that answers but is stuck or will not catch up holds layer-1
+// invoices open indefinitely, which the operator must hear about.
+func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Pool, getWalletConnectivity getWalletConnectivityFunc, ootleHealth ootleHealthFunc, walletChecked walletCheckedFunc, buildVersion, apiAuthToken string, cancelInvoice cancelInvoiceFunc) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// POST /invoice mints an invoice and a wallet address, so it requires the
@@ -915,15 +1156,28 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 		snap, created, err := store.CreateOrGetSnapshot(r.Context(), req.Chain, req.OrderRef, req.AmountUTari, defaultTTL)
 		if err != nil {
 			switch {
+			case errors.Is(err, invoice.ErrOrderRefOverdue):
+				// Not closed yet: the expiry sweep waits for a wallet check,
+				// and a payment made on time may still confirm it. It can close
+				// as confirmed, after which the same POST would create a new
+				// invoice for a paid order, so the store must read it first.
+				writeJSON(w, http.StatusConflict, conflictResponse{
+					Error:   "order_ref's invoice is past its expires_at but not closed yet: a payment made on time may still confirm it. Do not bill the order again, or show the invoice's address again, while it is open. It may close as confirmed as well as expired, and once it is closed this request would create a new invoice, so read it with GET /invoice/{id} first: bill the order again only if it ends expired (or cancelled) with nothing received or seen",
+					Reason:  conflictOverdue,
+					Invoice: toInvoiceResponse(snap),
+				})
 			case errors.Is(err, invoice.ErrOrderRefConflict):
 				// The order's open invoice comes back with the error, so a
 				// store that lost the first response can still find it.
 				writeJSON(w, http.StatusConflict, conflictResponse{
 					Error:   "order_ref already has an open invoice for a different amount or chain",
+					Reason:  conflictAmountOrChain,
 					Invoice: toInvoiceResponse(snap),
 				})
 			case errors.Is(err, invoice.ErrChainUnavailable):
-				writeError(w, http.StatusBadRequest, fmt.Sprintf("chain %q is not enabled on this gateway", req.Chain))
+				// Only when the order has no open invoice: one it has is
+				// answered (200 or 409) even on a chain switched off since.
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("chain %q is not enabled on this gateway, so no new invoice can be created on it", req.Chain))
 			case errors.Is(err, invoice.ErrAddressUnavailable):
 				// 502: the request was well-formed, but the wallet could not
 				// supply an address. The real error (which may contain the
@@ -1031,6 +1285,16 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 		writeJSON(w, http.StatusOK, toInvoiceResponse(snap))
 	})
 
+	// A probe calls GET /health every few seconds, so its failures go through
+	// failureLogs: while a dependency stays down, a line when it starts failing,
+	// when the failure changes and every failureLogEvery, not one per probe.
+	// Every Ootle failure counts as the same one: its text carries the time since
+	// the last poll, which changes on every probe.
+	walletHealthLog := newFailureLog("gateway: health: wallet connectivity check")
+	dbHealthLog := newFailureLog("gateway: health: db ping")
+	ootleHealthLog := newFailureLog("gateway: health: ootle")
+	walletCheckedLog := newFailureLog("gateway: health: layer-1 wallet checks")
+
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		// No auth required (task brief part 4, I13/I27): this is an
 		// infra-level liveness/readiness probe (e.g. a Docker HEALTHCHECK
@@ -1038,30 +1302,75 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 		// docker/gateway/Dockerfile's HEALTHCHECK, which hits this route via
 		// cmd/healthcheck's tiny standalone binary (distroless has no shell/
 		// curl to do so directly).
-		ctx, cancel := context.WithTimeout(r.Context(), healthCheckTimeout)
-		defer cancel()
-
-		walletConnected := false
+		// The checks run side by side, each with its own budget, so a slow
+		// wallet cannot make the database look down (or the other way round),
+		// and the JSON body arrives before the probe's own deadline.
+		var (
+			wg              sync.WaitGroup
+			walletConnected bool
+			dbConnected     bool
+		)
 		if getWalletConnectivity != nil {
-			if resp, err := getWalletConnectivity(); err != nil {
-				log.Printf("gateway: health: wallet connectivity check: %v", err)
-			} else {
-				walletConnected = resp.GetStatus() == tari_generated.CheckConnectivityResponse_Online
-			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				// getWalletConnectivity bounds its own call by healthCheckTimeout.
+				if resp, err := getWalletConnectivity(); err != nil {
+					walletHealthLog.fail(err.Error(), err.Error())
+				} else {
+					walletHealthLog.ok()
+					walletConnected = resp.GetStatus() == tari_generated.CheckConnectivityResponse_Online
+				}
+			}()
+		}
+		if pool != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(r.Context(), healthCheckTimeout)
+				defer cancel()
+				if err := pool.Ping(ctx); err != nil {
+					dbHealthLog.fail(err.Error(), err.Error())
+				} else {
+					dbHealthLog.ok()
+					dbConnected = true
+				}
+			}()
 		}
 
-		dbConnected := false
-		if pool != nil {
-			if err := pool.Ping(ctx); err != nil {
-				log.Printf("gateway: health: db ping: %v", err)
-			} else {
-				dbConnected = true
+		var ootleConnected *bool
+		if ootleHealth != nil {
+			ok := true
+			err := ootleHealth(r.Context())
+			switch {
+			case errors.Is(err, errOotleNotInUse):
+				// Ootle is off and no Ootle invoice is open: nothing to report.
+				ootleHealthLog.ok()
+			case err != nil:
+				ootleHealthLog.fail(healthFailureKind(err), err.Error())
+				ok = false
+				ootleConnected = &ok
+			default:
+				ootleHealthLog.ok()
+				ootleConnected = &ok
 			}
 		}
+		var l1Checked *bool
+		if walletChecked != nil {
+			ok := true
+			if err := walletChecked(); err != nil {
+				walletCheckedLog.fail(healthFailureKind(err), err.Error())
+				ok = false
+			} else {
+				walletCheckedLog.ok()
+			}
+			l1Checked = &ok
+		}
+		wg.Wait()
 
 		status := http.StatusOK
 		overall := "ok"
-		if !walletConnected || !dbConnected {
+		if !walletConnected || !dbConnected || (ootleConnected != nil && !*ootleConnected) || (l1Checked != nil && !*l1Checked) {
 			// 503, not 200 (task brief part 4's explicit requirement): an
 			// orchestrator's health/readiness probe must actually reflect
 			// readiness, not just "the HTTP listener answered".
@@ -1073,6 +1382,8 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 			Status:          overall,
 			WalletConnected: walletConnected,
 			DBConnected:     dbConnected,
+			OotleConnected:  ootleConnected,
+			WalletChecked:   l1Checked,
 			Version:         buildVersion,
 		})
 	})

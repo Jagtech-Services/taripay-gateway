@@ -68,7 +68,7 @@ func TestMigrate_UpThenDownAgainstRealPostgres(t *testing.T) {
 
 	// Start from a clean slate so this test is repeatable against a persistent
 	// dev/test Postgres instance, not just a throwaway one.
-	if _, err := database.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := database.Pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices, ootle_poll_state CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 
@@ -132,4 +132,124 @@ func TestMigrate_UpThenDownAgainstRealPostgres(t *testing.T) {
 	if err := database.Migrate(ctx); err != nil {
 		t.Fatalf("re-apply Migrate() after down error = %v", err)
 	}
+}
+
+// migrateTo applies the embedded up migrations up to and including version, as an
+// older release of the gateway would have left the database.
+func migrateTo(t *testing.T, ctx context.Context, database *DB, version string) {
+	t.Helper()
+	if _, err := database.Pool.Exec(ctx, `CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	versions, err := upVersions()
+	if err != nil {
+		t.Fatalf("upVersions() error = %v", err)
+	}
+	for _, v := range versions {
+		if v > version {
+			break
+		}
+		sql, err := migrationFS.ReadFile("migrations/" + v + ".up.sql")
+		if err != nil {
+			t.Fatalf("read %s: %v", v, err)
+		}
+		if _, err := database.Pool.Exec(ctx, string(sql)); err != nil {
+			t.Fatalf("apply %s: %v", v, err)
+		}
+		if _, err := database.Pool.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, v); err != nil {
+			t.Fatalf("record %s: %v", v, err)
+		}
+	}
+}
+
+// On a database upgraded from a release that kept the start of the last counted
+// Ootle poll in memory only, migration 0009 stores when the oldest open Ootle
+// invoice was created: no payment to an open Ootle invoice can predate it, so the
+// first poll after the upgrade does not date a payment made during the upgrade
+// downtime, before its invoice's deadline, as late. Closed Ootle invoices and
+// layer-1 invoices do not count. A fresh database, or one with no open Ootle
+// invoice, gets no row.
+func TestMigrate_0009SeedsTheOotlePollStartFromOpenOotleInvoices(t *testing.T) {
+	dsn := testDSN()
+	if dsn == "" {
+		t.Skip("SKIP: TARIPAY_TEST_POSTGRES_DSN not set, no live Postgres to test against")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	database, err := Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("Connect() error = %v", err)
+	}
+	t.Cleanup(database.Close) // after the cleanup below, which uses it
+	reset := func() {
+		t.Helper()
+		if _, err := database.Pool.Exec(context.Background(), `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices, ootle_poll_state CASCADE`); err != nil {
+			t.Fatalf("cleanup: %v", err)
+		}
+	}
+	rows := func() (int, *time.Time) {
+		t.Helper()
+		var n int
+		var at *time.Time
+		if err := database.Pool.QueryRow(ctx, `SELECT count(*), max(last_counted_started_at) FROM ootle_poll_state`).Scan(&n, &at); err != nil {
+			t.Fatalf("read ootle_poll_state: %v", err)
+		}
+		return n, at
+	}
+	insert := func(name, chain, status string, created time.Duration) time.Time {
+		t.Helper()
+		var at time.Time
+		if err := database.Pool.QueryRow(ctx, `
+			INSERT INTO invoices (id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, chain)
+			VALUES (gen_random_uuid(), gen_random_uuid()::text, $1, 1000, 'addr-' || $1, $2, now() + $3::interval, now() + $3::interval + interval '30 minutes', $4)
+			RETURNING created_at`, name, status, created.String(), chain).Scan(&at); err != nil {
+			t.Fatalf("insert %s: %v", name, err)
+		}
+		return at
+	}
+	t.Cleanup(func() {
+		// Leave the schema in place for the other packages' tests.
+		reset()
+		if err := database.Migrate(context.Background()); err != nil {
+			t.Errorf("re-apply Migrate() error = %v", err)
+		}
+	})
+
+	t.Run("upgrade with open Ootle invoices", func(t *testing.T) {
+		reset()
+		migrateTo(t, ctx, database, "0007_invoice_chain")
+		insert("ootle-expired", "ootle", "expired", -3*time.Hour)
+		insert("l1-open", "l1", "pending", -2*time.Hour)
+		insert("ootle-confirmed", "ootle", "confirmed", -90*time.Minute)
+		oldest := insert("ootle-open-old", "ootle", "pending", -20*time.Minute)
+		insert("ootle-seen", "ootle", "seen", -10*time.Minute)
+		if err := database.Migrate(ctx); err != nil {
+			t.Fatalf("Migrate() from 0007 error = %v", err)
+		}
+		n, at := rows()
+		if n != 1 || at == nil || !at.Equal(oldest) {
+			t.Fatalf("ootle_poll_state after the upgrade: %d row(s), %v; want one, %v (the oldest open Ootle invoice's created_at)", n, at, oldest)
+		}
+	})
+	t.Run("upgrade with no open Ootle invoice", func(t *testing.T) {
+		reset()
+		migrateTo(t, ctx, database, "0007_invoice_chain")
+		insert("ootle-expired", "ootle", "expired", -3*time.Hour)
+		insert("l1-open", "l1", "pending", -2*time.Hour)
+		if err := database.Migrate(ctx); err != nil {
+			t.Fatalf("Migrate() from 0007 error = %v", err)
+		}
+		if n, at := rows(); n != 0 {
+			t.Fatalf("ootle_poll_state: %d row(s) (%v), want none", n, at)
+		}
+	})
+	t.Run("fresh database", func(t *testing.T) {
+		reset()
+		if err := database.Migrate(ctx); err != nil {
+			t.Fatalf("Migrate() error = %v", err)
+		}
+		if n, at := rows(); n != 0 {
+			t.Fatalf("ootle_poll_state: %d row(s) (%v), want none", n, at)
+		}
+	})
 }

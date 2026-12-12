@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -191,5 +192,48 @@ func TestClient_Errors(t *testing.T) {
 	defer es.Close()
 	if _, err := NewClient(es.URL, "").GetAccount(ctx, ""); err == nil {
 		t.Error("empty token was accepted")
+	}
+}
+
+// A wallet daemon response is read up to maxResponseBytes, and one byte more is
+// refused with errResponseTooLarge, through the client's own call path. The
+// response is valid JSON-RPC either way, so reading it whole, or truncating it into
+// a decoding error, would both fail here.
+func TestClient_ResponseSizeLimit(t *testing.T) {
+	const prefix = `{"jsonrpc":"2.0","id":1,"result":{"account":{"component_address":"component_ab"},"address":"otl_x"},"pad":"`
+	const suffix = `"}`
+	serve := func(size int) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, prefix)
+			chunk := strings.Repeat("x", 1<<20)
+			for left := size - len(prefix) - len(suffix); left > 0; left -= len(chunk) {
+				if _, err := io.WriteString(w, chunk[:min(left, len(chunk))]); err != nil {
+					return // the client stopped reading
+				}
+			}
+			_, _ = io.WriteString(w, suffix)
+		}))
+	}
+	ctx := context.Background()
+
+	atLimit := serve(maxResponseBytes)
+	defer atLimit.Close()
+	if acct, err := NewClient(atLimit.URL, "k").GetAccount(ctx, ""); err != nil || acct.ComponentAddress != "component_ab" {
+		t.Errorf("response of exactly %d bytes: GetAccount() = %+v, %v; want it read", maxResponseBytes, acct, err)
+	}
+
+	over := serve(maxResponseBytes + 1)
+	defer over.Close()
+	if _, err := NewClient(over.URL, "k").GetAccount(ctx, ""); !errors.Is(err, errResponseTooLarge) {
+		t.Errorf("response of %d bytes: GetAccount() error = %v, want errResponseTooLarge", maxResponseBytes+1, err)
+	}
+}
+
+func TestReadLimited(t *testing.T) {
+	if got, err := readLimited(strings.NewReader("12345"), 5); err != nil || string(got) != "12345" {
+		t.Errorf("readLimited at the limit = %q, %v; want the whole body", got, err)
+	}
+	if _, err := readLimited(strings.NewReader("123456"), 5); !errors.Is(err, errResponseTooLarge) {
+		t.Errorf("readLimited over the limit error = %v, want errResponseTooLarge", err)
 	}
 }

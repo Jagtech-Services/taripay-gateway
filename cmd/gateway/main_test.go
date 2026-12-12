@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"math"
@@ -145,7 +146,7 @@ func setupTestServerWithResolver(t *testing.T, resolveAddress invoice.ResolveAdd
 	t.Cleanup(pool.Close)
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices, ootle_poll_state CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -159,7 +160,7 @@ func setupTestServerWithResolver(t *testing.T, resolveAddress invoice.ResolveAdd
 	// A real watcher (no callback URL, so it queues no webhooks) backs the
 	// cancel endpoint, so these tests exercise the production cancel rules.
 	watcher := eventwatcher.NewWatcher(store, webhook.NewStore(pool), nil, "", nil)
-	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, "test", testAPIToken, watcher.Cancel)
+	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, nil, nil, "test", testAPIToken, watcher.Cancel)
 
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
@@ -597,7 +598,7 @@ func TestGetInvoice_DBErrorDoesNotLeakDetail(t *testing.T) {
 	t.Cleanup(pool.Close)
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices, ootle_poll_state CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -607,7 +608,7 @@ func TestGetInvoice_DBErrorDoesNotLeakDetail(t *testing.T) {
 	store := invoice.NewStore(pool, func(paymentID string) (string, error) {
 		return "fake-address-for-" + paymentID, nil
 	})
-	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, "test", testAPIToken, nil)
+	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, nil, nil, "test", testAPIToken, nil)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -720,7 +721,7 @@ func TestHealth_WalletUnreachableReturns503(t *testing.T) {
 	t.Cleanup(pool.Close)
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices, ootle_poll_state CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -733,7 +734,7 @@ func TestHealth_WalletUnreachableReturns503(t *testing.T) {
 	fakeOffline := func() (*tari_generated.CheckConnectivityResponse, error) {
 		return nil, errors.New("wallet: connection refused")
 	}
-	handler := newHandler(store, 30*time.Minute, pool, fakeOffline, "test", testAPIToken, nil)
+	handler := newHandler(store, 30*time.Minute, pool, fakeOffline, nil, nil, "test", testAPIToken, nil)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -779,7 +780,7 @@ func TestHealth_DBUnreachableReturns503(t *testing.T) {
 	}
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices, ootle_poll_state CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -789,7 +790,7 @@ func TestHealth_DBUnreachableReturns503(t *testing.T) {
 	store := invoice.NewStore(pool, func(paymentID string) (string, error) {
 		return "fake-address-for-" + paymentID, nil
 	})
-	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, "test", testAPIToken, nil)
+	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, nil, nil, "test", testAPIToken, nil)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -820,6 +821,179 @@ func TestHealth_DBUnreachableReturns503(t *testing.T) {
 	}
 }
 
+// The Ootle wallet daemon is part of health when Ootle invoices are enabled, and
+// absent from the response when they are not.
+func TestHealth_OotleWalletCheck(t *testing.T) {
+	dsn := os.Getenv("TARIPAY_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("SKIP: TARIPAY_TEST_POSTGRES_DSN not set, no live Postgres to test against")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	get := func(t *testing.T, ootleHealth ootleHealthFunc) (int, healthResponse, map[string]any) {
+		t.Helper()
+		srv := httptest.NewServer(newHandler(nil, 30*time.Minute, pool, fakeWalletConnectivityOnline, ootleHealth, nil, "test", testAPIToken, nil))
+		defer srv.Close()
+		resp, err := http.Get(srv.URL + "/health")
+		if err != nil {
+			t.Fatalf("GET /health: %v", err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read /health response: %v", err)
+		}
+		var got healthResponse
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("decode /health response: %v", err)
+		}
+		_ = json.Unmarshal(raw, &fields)
+		return resp.StatusCode, got, fields
+	}
+
+	t.Run("ootle disabled", func(t *testing.T) {
+		status, _, fields := get(t, nil)
+		if status != http.StatusOK {
+			t.Errorf("status = %d, want 200", status)
+		}
+		if _, present := fields["ootle_connected"]; present {
+			t.Error("ootle_connected is present although Ootle is not enabled")
+		}
+	})
+	t.Run("ootle reachable", func(t *testing.T) {
+		status, got, _ := get(t, func(context.Context) error { return nil })
+		if status != http.StatusOK || got.OotleConnected == nil || !*got.OotleConnected {
+			t.Errorf("status = %d, ootle_connected = %v; want 200 and true", status, got.OotleConnected)
+		}
+	})
+	t.Run("ootle unreachable", func(t *testing.T) {
+		status, got, _ := get(t, func(context.Context) error { return errors.New("connection refused") })
+		if status != http.StatusServiceUnavailable || got.Status != "unavailable" || got.OotleConnected == nil || *got.OotleConnected {
+			t.Errorf("status = %d (%q), ootle_connected = %v; want 503 unavailable and false", status, got.Status, got.OotleConnected)
+		}
+	})
+}
+
+// Layer-1 wallet checks that have stopped counting for expiry (a stuck or
+// catching-up wallet that still answers) fail GET /health, and the log says why
+// once, not on every probe.
+func TestHealth_Layer1WalletChecks(t *testing.T) {
+	dsn := os.Getenv("TARIPAY_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("SKIP: TARIPAY_TEST_POSTGRES_DSN not set, no live Postgres to test against")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	get := func(t *testing.T, srvURL string) (int, healthResponse, map[string]any) {
+		t.Helper()
+		resp, err := http.Get(srvURL + "/health")
+		if err != nil {
+			t.Fatalf("GET /health: %v", err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read /health response: %v", err)
+		}
+		var got healthResponse
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("decode /health response: %v", err)
+		}
+		_ = json.Unmarshal(raw, &fields)
+		return resp.StatusCode, got, fields
+	}
+	serve := func(t *testing.T, walletChecked walletCheckedFunc) string {
+		srv := httptest.NewServer(newHandler(nil, 30*time.Minute, pool, fakeWalletConnectivityOnline, nil, walletChecked, "test", testAPIToken, nil))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+
+	t.Run("not watched", func(t *testing.T) {
+		status, _, fields := get(t, serve(t, nil))
+		if status != http.StatusOK {
+			t.Errorf("status = %d, want 200", status)
+		}
+		if _, present := fields["wallet_checked"]; present {
+			t.Error("wallet_checked is present although expiry does not wait for the wallet")
+		}
+	})
+	t.Run("checks count", func(t *testing.T) {
+		status, got, _ := get(t, serve(t, func() error { return nil }))
+		if status != http.StatusOK || got.WalletChecked == nil || !*got.WalletChecked {
+			t.Errorf("status = %d, wallet_checked = %v; want 200 and true", status, got.WalletChecked)
+		}
+	})
+	t.Run("checks overdue", func(t *testing.T) {
+		logged := captureLog(t)
+		probes := 0
+		url := serve(t, func() error {
+			probes++
+			return fmt.Errorf("no layer-1 wallet check has counted for expiry since 2026-12-12T10:00:00Z (%dm0s ago): stuck", 40+probes)
+		})
+		for i := 0; i < 3; i++ {
+			status, got, _ := get(t, url)
+			if status != http.StatusServiceUnavailable || got.Status != "unavailable" || got.WalletChecked == nil || *got.WalletChecked {
+				t.Fatalf("status = %d (%q), wallet_checked = %v; want 503 unavailable and false", status, got.Status, got.WalletChecked)
+			}
+		}
+		if n := strings.Count(logged.String(), "layer-1 wallet checks"); n != 1 {
+			t.Errorf("%d log line(s) about layer-1 wallet checks over three probes, want 1:\n%s", n, logged.String())
+		}
+	})
+}
+
+// A database failure while creating an invoice is the gateway's own failure (500),
+// not a wallet failure (502), and the response does not blame the wallet.
+func TestPostInvoice_DatabaseFailureIsNotBlamedOnTheWallet(t *testing.T) {
+	dsn := os.Getenv("TARIPAY_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("SKIP: TARIPAY_TEST_POSTGRES_DSN not set, no live Postgres to test against")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	store := invoice.NewStore(pool, func(paymentID string) (string, error) {
+		return "fake-address-for-" + paymentID, nil
+	})
+	srv := httptest.NewServer(newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, nil, nil, "test", testAPIToken, nil))
+	t.Cleanup(srv.Close)
+	pool.Close()
+
+	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-db-down", AmountUTari: 1000})
+	resp, err := postInvoice(srv.URL, body)
+	if err != nil {
+		t.Fatalf("POST /invoice: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusInternalServerError)
+	}
+	var got errorResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode error response: %v", err)
+	}
+	if strings.Contains(got.Error, "wallet") {
+		t.Errorf("error %q blames the wallet for a database failure", got.Error)
+	}
+}
+
 // ---- registerAdminRoutes tests (S1/I19 admin-auth fix, task brief "fix C2 and add
 // auth", part 2) ----
 
@@ -844,7 +1018,7 @@ func setupAdminServer(t *testing.T) *admin.Server {
 	t.Cleanup(pool.Close)
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices, ootle_poll_state CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -960,7 +1134,7 @@ func TestRunTTLSweepLoop_StopsOnContextCancellation(t *testing.T) {
 	t.Cleanup(pool.Close)
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices, ootle_poll_state CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -1243,7 +1417,7 @@ func TestPostInvoice_RequiresAPIToken(t *testing.T) {
 // With no API token configured, invoice creation is disabled, not left open — even
 // for a request that sends some bearer token.
 func TestPostInvoice_DisabledWhenNoAPITokenConfigured(t *testing.T) {
-	handler := newHandler(nil, 30*time.Minute, nil, nil, "test", "", nil)
+	handler := newHandler(nil, 30*time.Minute, nil, nil, nil, nil, "test", "", nil)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -1272,7 +1446,7 @@ func TestPostInvoice_DisabledWhenNoAPITokenConfigured(t *testing.T) {
 // and a burst is logged as one line rather than one per request. No database is
 // needed: a refused request never reaches the store.
 func TestAPIAuth_FailuresAreLogged(t *testing.T) {
-	srv := httptest.NewServer(newHandler(nil, 30*time.Minute, nil, nil, "test", testAPIToken, nil))
+	srv := httptest.NewServer(newHandler(nil, 30*time.Minute, nil, nil, nil, nil, "test", testAPIToken, nil))
 	t.Cleanup(srv.Close)
 	logBuf := captureLog(t)
 
@@ -1614,6 +1788,9 @@ func TestPostInvoice_ConflictReturnsTheOpenInvoice(t *testing.T) {
 		if got.Error == "" {
 			t.Errorf("%s: error is empty", tc.name)
 		}
+		if got.Reason != conflictAmountOrChain {
+			t.Errorf("%s: reason = %q, want %q", tc.name, got.Reason, conflictAmountOrChain)
+		}
 		inv := got.Invoice
 		if inv.ID != first.ID || inv.Address != first.Address || inv.AmountUTari != 1000 || inv.Chain != invoice.ChainL1 {
 			t.Errorf("%s: invoice = %+v, want the open invoice %s for 1000 on l1", tc.name, inv, first.ID)
@@ -1632,8 +1809,126 @@ func TestPostInvoice_ConflictReturnsTheOpenInvoice(t *testing.T) {
 	}
 }
 
+// A pending invoice past its expires_at is not closed until the expiry sweep marks
+// it expired, which waits for a wallet check: a payment made on time may still
+// confirm it. Until then POST /invoice for its order is a 409 carrying that
+// invoice, whatever the amount or chain, so the store neither bills the order
+// again nor shows the old address; once it is expired, the order can be billed
+// again.
+func TestPostInvoice_OverduePendingInvoiceIsAConflictUntilExpired(t *testing.T) {
+	srv, store := setupTestServerAndStore(t)
+	first := createTestInvoice(t, srv.URL, "order-overdue")
+	if _, err := store.Pool().Exec(context.Background(), `UPDATE invoices SET expires_at = now() - interval '1 minute' WHERE id = $1`, first.ID); err != nil {
+		t.Fatalf("backdate expires_at: %v", err)
+	}
+
+	for _, req := range []createInvoiceRequest{
+		{OrderRef: "order-overdue", AmountUTari: 1000},
+		{OrderRef: "order-overdue", AmountUTari: 1},
+		{OrderRef: "order-overdue", AmountUTari: 1000, Chain: invoice.ChainOotle},
+	} {
+		body, _ := json.Marshal(req)
+		status, respBody := doAPI(t, http.MethodPost, srv.URL+"/invoice", body)
+		if status != http.StatusConflict {
+			t.Errorf("%+v: status = %d, want 409 (body %s)", req, status, respBody)
+			continue
+		}
+		var got conflictResponse
+		if err := json.Unmarshal(respBody, &got); err != nil {
+			t.Fatalf("decode 409 body: %v (body %s)", err, respBody)
+		}
+		if got.Invoice.ID != first.ID || got.Invoice.Status != invoice.StatusPending {
+			t.Errorf("%+v: invoice = %+v, want the overdue invoice %s, pending", req, got.Invoice, first.ID)
+		}
+		if !strings.Contains(got.Error, "expires_at") {
+			t.Errorf("%+v: error = %q, want it to say the invoice is past its expires_at", req, got.Error)
+		}
+		// The invoice may close as confirmed as well as expired: the store must
+		// read it before billing again, not retry until POST succeeds.
+		for _, want := range []string{"confirmed", "GET /invoice/{id}", "nothing received or seen"} {
+			if !strings.Contains(got.Error, want) {
+				t.Errorf("%+v: error = %q, want it to mention %q", req, got.Error, want)
+			}
+		}
+		if got.Reason != conflictOverdue {
+			t.Errorf("%+v: reason = %q, want %q", req, got.Reason, conflictOverdue)
+		}
+	}
+	var rows int
+	if err := store.Pool().QueryRow(context.Background(), `SELECT count(*) FROM invoices WHERE order_ref = 'order-overdue'`).Scan(&rows); err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if rows != 1 {
+		t.Errorf("invoices for the order = %d, want 1", rows)
+	}
+
+	if err := store.UpdateStatus(context.Background(), uuid.MustParse(first.ID), invoice.StatusExpired, nil); err != nil {
+		t.Fatalf("expire the invoice: %v", err)
+	}
+	if again := createTestInvoice(t, srv.URL, "order-overdue"); again.ID == first.ID {
+		t.Error("creating an invoice once the overdue one expired returned it again")
+	}
+}
+
 // A failure of the gateway's own database is a 500, not the wallet's 502, and its
 // detail stays in the log.
+// With Ootle switched off while an Ootle invoice is open, POST /invoice for that
+// invoice's order still answers from the database, as the README documents: 200
+// for the same request, 409 with the invoice for a different amount or once it is
+// overdue. Only an order with no open invoice gets the 400 for a chain the gateway
+// has not enabled.
+func TestPostInvoice_OotleOffStillReturnsTheOrdersOpenOotleInvoice(t *testing.T) {
+	var store *invoice.Store
+	srv := setupTestServerWithStore(t, nil, func(s *invoice.Store) { store = s })
+	ctx := context.Background()
+	// Issued by an earlier run that had Ootle on.
+	earlier := invoice.NewStore(store.Pool(), func(string) (string, error) { return "unused", nil }).
+		WithChainResolver(invoice.ChainOotle, func(paymentID string) (string, error) { return "otl-" + paymentID, nil })
+	open, _, err := earlier.CreateOrGetOn(ctx, invoice.ChainOotle, "order-ootle-off", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create the Ootle invoice: %v", err)
+	}
+
+	post := func(orderRef string, amount uint64) (int, []byte) {
+		t.Helper()
+		body, _ := json.Marshal(createInvoiceRequest{OrderRef: orderRef, AmountUTari: amount, Chain: invoice.ChainOotle})
+		return doAPI(t, http.MethodPost, srv.URL+"/invoice", body)
+	}
+	wantInvoice := func(step string, wantStatus, status int, body []byte) {
+		t.Helper()
+		if status != wantStatus {
+			t.Fatalf("%s: status %d, want %d (body %s)", step, status, wantStatus, body)
+		}
+		var got struct {
+			ID      string          `json:"id"`
+			Invoice invoiceResponse `json:"invoice"`
+		}
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatalf("%s: decode body: %v (%s)", step, err, body)
+		}
+		id := got.ID
+		if wantStatus == http.StatusConflict {
+			id = got.Invoice.ID
+		}
+		if id != open.ID.String() {
+			t.Errorf("%s: invoice %q, want the open Ootle invoice %s (body %s)", step, id, open.ID, body)
+		}
+	}
+
+	status, body := post("order-ootle-off", 1000)
+	wantInvoice("same request", http.StatusOK, status, body)
+	status, body = post("order-ootle-off", 2000)
+	wantInvoice("different amount", http.StatusConflict, status, body)
+	if _, err := store.Pool().Exec(ctx, `UPDATE invoices SET expires_at = now() - interval '1 minute' WHERE id = $1`, open.ID); err != nil {
+		t.Fatalf("backdate expires_at: %v", err)
+	}
+	status, body = post("order-ootle-off", 1000)
+	wantInvoice("overdue", http.StatusConflict, status, body)
+	if status, body := post("order-ootle-new", 1000); status != http.StatusBadRequest {
+		t.Errorf("new order on ootle: status %d, want 400 (body %s)", status, body)
+	}
+}
+
 func TestPostInvoice_DatabaseFailureIs500(t *testing.T) {
 	srv, store := setupTestServerAndStore(t)
 	if _, err := store.Pool().Exec(context.Background(), `DROP TABLE invoices CASCADE`); err != nil {

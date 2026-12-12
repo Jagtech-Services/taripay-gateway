@@ -72,6 +72,11 @@ type Invoice struct {
 	// native Tari resource), Address is the merchant's Ootle address carrying
 	// PaymentID as its destination tag.
 	Chain string
+
+	// OotleResource is the Ootle resource an Ootle invoice is paid in (see
+	// Store.WithOotleResource; migration 0010). It is "" for a layer-1 invoice, and
+	// for an Ootle invoice created before the resource was recorded.
+	OotleResource string
 }
 
 // Chains an invoice can be paid on (the invoices.chain column, migration 0007).
@@ -81,10 +86,10 @@ const (
 )
 
 // invoiceColumns is the column list every query that feeds scanInvoice selects.
-const invoiceColumns = `id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari, chain`
+const invoiceColumns = `id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari, chain, COALESCE(ootle_resource_address, '')`
 
-// ErrChainUnavailable is returned by CreateOrGetOn for a chain the gateway has no
-// wallet configured for.
+// ErrChainUnavailable is returned by CreateOrGetOn when a new invoice is needed on
+// a chain the gateway has no wallet configured for.
 var ErrChainUnavailable = errors.New("invoice: chain not available")
 
 // Status values for the invoices.status column.
@@ -157,6 +162,18 @@ type Store struct {
 	// chainResolvers holds the address resolver of every chain other than layer 1
 	// (see WithChainResolver).
 	chainResolvers map[string]ResolveAddressFunc
+	// ootleResource is the resource new Ootle invoices are paid in
+	// (WithOotleResource); "" records none.
+	ootleResource string
+}
+
+// WithOotleResource records resource as the Ootle resource new Ootle invoices are
+// paid in (Invoice.OotleResource), so a later run of the gateway configured with
+// another resource can tell that payments to them would not be listed. Call it
+// before the Store is used.
+func (s *Store) WithOotleResource(resource string) *Store {
+	s.ootleResource = resource
+	return s
 }
 
 // WithChainResolver makes invoices on chain available, with resolve producing the
@@ -210,13 +227,24 @@ func (s *Store) Create(ctx context.Context, orderRef string, amountUTari uint64,
 }
 
 // ErrOrderRefConflict is returned by CreateOrGet when orderRef already has an open
-// invoice for a DIFFERENT amount. Returning that invoice would hand the caller an
-// address for the wrong amount; creating a second one would leave two open invoices
-// for one order.
+// invoice for a DIFFERENT amount or chain, or one that is past its expires_at but
+// not closed yet (ErrOrderRefOverdue). Returning that invoice would hand the caller
+// an address for the wrong amount; creating a second one would leave two open
+// invoices for one order.
 //
 // The conflicting invoice is returned alongside this error (as the invoice result,
 // not inside the error), so the caller can show it, read it later or cancel it.
 var ErrOrderRefConflict = errors.New("invoice: order_ref has an open invoice for a different amount or chain")
+
+// ErrOrderRefOverdue, an ErrOrderRefConflict, is returned by CreateOrGet when
+// orderRef's open invoice is still "pending" but past its expires_at, whatever
+// amount and chain are asked for. Such an invoice is not closed yet: the expiry
+// sweep waits until the gateway has checked the wallet since the deadline
+// (internal/eventwatcher's expiry gate), and a payment made on time may still
+// confirm it. A new invoice now could bill the order twice, and handing the old
+// address out again would invite a payment that is late. The invoice is returned
+// alongside this error, like any conflict.
+var ErrOrderRefOverdue = fmt.Errorf("%w: its pending invoice is past its expires_at but not closed yet", ErrOrderRefConflict)
 
 // ErrAddressUnavailable (wrapped) means the wallet could not supply an address for a
 // new invoice, so none was created. Any other error from CreateOrGet is a failure of
@@ -267,8 +295,11 @@ func (s *Store) GetSnapshot(ctx context.Context, id uuid.UUID) (*Snapshot, error
 //     as-is, so a retried request gets the same invoice and address.
 //   - An open invoice for orderRef with a different amount is ErrOrderRefConflict,
 //     returned together with that invoice.
-//   - An invoice that is still "pending" but already past its expires_at is about to
-//     be closed by the expiry sweep; it is not reused, and a new invoice is created.
+//   - An invoice that is still "pending" but already past its expires_at is
+//     ErrOrderRefOverdue (an ErrOrderRefConflict), returned together with that
+//     invoice, whatever the amount and chain: it stays open until the expiry sweep
+//     closes it, which waits for a wallet check, and a payment made on time may
+//     still confirm it. Once it is expired, a new invoice is created.
 //
 // See CreateOrGetSnapshot for how concurrent requests and the wallet call are
 // handled.
@@ -278,8 +309,10 @@ func (s *Store) CreateOrGet(ctx context.Context, orderRef string, amountUTari ui
 
 // CreateOrGetOn is CreateOrGet for an invoice on the given chain. An open invoice
 // for the same order on a different chain is a conflict, like a different amount:
-// the customer may already be paying it. ErrChainUnavailable (wrapped) means the
-// gateway has no wallet configured for the chain.
+// the customer may already be paying it. ErrChainUnavailable (wrapped) means a new
+// invoice would be needed but the gateway has no wallet configured for the chain;
+// an order whose open invoice answers the request (or conflicts with it) is
+// answered from the database whether or not the chain is configured.
 func (s *Store) CreateOrGetOn(ctx context.Context, chain, orderRef string, amountUTari uint64, ttl time.Duration) (*Invoice, bool, error) {
 	snap, created, err := s.CreateOrGetSnapshot(ctx, chain, orderRef, amountUTari, ttl)
 	if snap == nil {
@@ -307,16 +340,19 @@ func (s *Store) CreateOrGetOn(ctx context.Context, chain, orderRef string, amoun
 //     is derived from a payment ID that no invoice row, and so no payment, will
 //     ever refer to.
 func (s *Store) CreateOrGetSnapshot(ctx context.Context, chain, orderRef string, amountUTari uint64, ttl time.Duration) (*Snapshot, bool, error) {
+	if existing, err := openInvoiceFor(ctx, s.db, chain, orderRef, amountUTari); existing != nil || err != nil {
+		return existing, false, err
+	}
+
+	// Only now, with a new invoice to create, does the chain need a wallet: an
+	// order whose open invoice is on a chain switched off since (Ootle, while
+	// its invoices are held) is still answered above.
 	resolveAddress := s.resolveAddress
 	if chain != ChainL1 {
 		resolveAddress = s.chainResolvers[chain]
 	}
 	if resolveAddress == nil {
 		return nil, false, fmt.Errorf("%w: %q", ErrChainUnavailable, chain)
-	}
-
-	if existing, err := openInvoiceFor(ctx, s.db, chain, orderRef, amountUTari); existing != nil || err != nil {
-		return existing, false, err
 	}
 
 	id := uuid.New()
@@ -354,11 +390,16 @@ func (s *Store) CreateOrGetSnapshot(ctx context.Context, chain, orderRef string,
 		ExpiresAt:   now.Add(ttl),
 		Chain:       chain,
 	}
+	var resource *string // NULL unless an Ootle invoice's resource is known
+	if chain == ChainOotle && s.ootleResource != "" {
+		inv.OotleResource = s.ootleResource
+		resource = &inv.OotleResource
+	}
 
 	_, err = tx.Exec(ctx, `
-		INSERT INTO invoices (id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, chain)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-	`, inv.ID, inv.PaymentID, inv.OrderRef, int64(inv.AmountUTari), inv.Address, inv.Status, inv.CreatedAt, inv.ExpiresAt, inv.Chain)
+		INSERT INTO invoices (id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, chain, ootle_resource_address)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	`, inv.ID, inv.PaymentID, inv.OrderRef, int64(inv.AmountUTari), inv.Address, inv.Status, inv.CreatedAt, inv.ExpiresAt, inv.Chain, resource)
 	if err != nil {
 		return nil, false, fmt.Errorf("invoice: insert: %w", err)
 	}
@@ -373,10 +414,11 @@ func (s *Store) CreateOrGetSnapshot(ctx context.Context, chain, orderRef string,
 // transaction) and decides what it means for a request for amountUTari on chain:
 //
 //   - (invoice, nil): the request is answered by this invoice;
-//   - (invoice, ErrOrderRefConflict): this invoice conflicts with the request;
-//   - (nil, nil): there is no usable open invoice, so a new one is to be created.
-//     A "pending" invoice already past its expires_at counts as none: the expiry
-//     sweep is about to close it;
+//   - (invoice, ErrOrderRefConflict): this invoice conflicts with the request.
+//     A "pending" invoice already past its expires_at always does
+//     (ErrOrderRefOverdue): it is still open, and may yet be confirmed by a payment
+//     made on time;
+//   - (nil, nil): there is no open invoice, so a new one is to be created;
 //   - (nil, other error): the lookup failed.
 func openInvoiceFor(ctx context.Context, db queryRower, chain, orderRef string, amountUTari uint64) (*Snapshot, error) {
 	existing, err := getActiveSnapshotByOrderRef(ctx, db, orderRef)
@@ -390,7 +432,7 @@ func openInvoiceFor(ctx context.Context, db queryRower, chain, orderRef string, 
 	inv := existing.Invoice
 	switch {
 	case inv.Status == StatusPending && time.Now().After(inv.ExpiresAt):
-		return nil, nil
+		return existing, fmt.Errorf("%w: order_ref %s, invoice %s expired at %s and is waiting to be closed", ErrOrderRefOverdue, orderRef, inv.ID, inv.ExpiresAt.UTC().Format(time.RFC3339))
 	case inv.Chain != chain:
 		return existing, fmt.Errorf("%w: order_ref %s, existing invoice %s is on chain %q, requested %q", ErrOrderRefConflict, orderRef, inv.ID, inv.Chain, chain)
 	case inv.AmountUTari != amountUTari:
@@ -472,10 +514,16 @@ type execer interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 }
 
+// updateStatus also records when the invoice closed: closed_at is set the first
+// time it reaches a terminal status and kept after that, and is NULL while it is
+// open. ListClosedPaymentIDsSince keys on it.
 func updateStatus(ctx context.Context, db execer, id uuid.UUID, status string, confirmedAt *time.Time) error {
 	tag, err := db.Exec(ctx, `
-		UPDATE invoices SET status = $2, confirmed_at = $3 WHERE id = $1
-	`, id, status, confirmedAt)
+		UPDATE invoices
+		SET status = $2, confirmed_at = $3,
+		    closed_at = CASE WHEN $4::boolean THEN COALESCE(closed_at, now()) END
+		WHERE id = $1
+	`, id, status, confirmedAt, TerminalStatuses[status])
 	if err != nil {
 		return fmt.Errorf("invoice: update status: %w", err)
 	}
@@ -809,6 +857,46 @@ func (s *Store) ListUnsettledPaymentIDs(ctx context.Context, chain string) ([]st
 	return out, nil
 }
 
+// ListClosedPaymentIDsSince returns the payment IDs of closed (terminal) invoices
+// on chain that closed, or whose expires_at passed, after since: the later of
+// closed_at and expires_at is after since. Oldest first. It feeds the look-back
+// that catches payments to recently closed invoices that the live event stream
+// missed. closed_at matters because expiry waits for the wallet: an unpaid invoice
+// can be closed long after its expires_at (for as long as the wallet is down,
+// stuck or catching up), and a payment to it from a stale checkout page must
+// still be looked for. expires_at matters for one cancelled or confirmed early,
+// which a customer can still pay until its deadline, and for invoices closed
+// before closed_at was recorded (NULL, which GREATEST ignores).
+func (s *Store) ListClosedPaymentIDsSince(ctx context.Context, chain string, since time.Time) ([]string, error) {
+	terminal := make([]string, 0, len(TerminalStatuses))
+	for status := range TerminalStatuses {
+		terminal = append(terminal, status)
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT payment_id
+		FROM invoices
+		WHERE chain = $1 AND status = ANY($2) AND GREATEST(expires_at, closed_at) > $3
+		ORDER BY GREATEST(expires_at, closed_at) ASC
+	`, chain, terminal, since)
+	if err != nil {
+		return nil, fmt.Errorf("invoice: list closed payment ids: %w", err)
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var paymentID string
+		if err := rows.Scan(&paymentID); err != nil {
+			return nil, fmt.Errorf("invoice: list closed payment ids: scan: %w", err)
+		}
+		out = append(out, paymentID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("invoice: list closed payment ids: rows: %w", err)
+	}
+	return out, nil
+}
+
 // rowScanner is the subset of pgx.Row's interface scanInvoice needs — satisfied by
 // both pgxpool.Pool.QueryRow's return value, letting this helper serve both GetByID
 // and GetByPaymentID above without duplicating the scan logic.
@@ -819,7 +907,7 @@ type rowScanner interface {
 func scanInvoice(row rowScanner) (*Invoice, error) {
 	var inv Invoice
 	var amountUTari, amountReceivedUTari int64
-	err := row.Scan(&inv.ID, &inv.PaymentID, &inv.OrderRef, &amountUTari, &inv.Address, &inv.Status, &inv.CreatedAt, &inv.ExpiresAt, &inv.ConfirmedAt, &amountReceivedUTari, &inv.Chain)
+	err := row.Scan(&inv.ID, &inv.PaymentID, &inv.OrderRef, &amountUTari, &inv.Address, &inv.Status, &inv.CreatedAt, &inv.ExpiresAt, &inv.ConfirmedAt, &amountReceivedUTari, &inv.Chain, &inv.OotleResource)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound

@@ -35,7 +35,7 @@ func setupStore(t *testing.T, resolveAddress ResolveAddressFunc) *Store {
 	t.Cleanup(pool.Close)
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices, ootle_poll_state CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -644,17 +644,30 @@ func TestCreateOrGet(t *testing.T) {
 		t.Errorf("CreateOrGet() with a different amount = %+v, created %v; want the existing invoice %s, not created", conflicting, created, first.ID)
 	}
 
-	// A pending invoice past its expires_at is about to be swept: it must not
-	// be handed back, and a different amount is then not a conflict either.
+	// A pending invoice past its expires_at is not closed yet: the expiry sweep
+	// waits for a wallet check, and a payment made on time may still confirm it.
+	// It is a conflict whatever is asked for, so the order is not billed twice and
+	// its address is not handed out again.
 	if _, err := s.db.Exec(ctx, `UPDATE invoices SET expires_at = now() - interval '1 minute' WHERE id = $1`, first.ID); err != nil {
 		t.Fatalf("backdate expires_at: %v", err)
 	}
-	fresh, created, err := s.CreateOrGet(ctx, "order-cog", 999, time.Hour)
-	if err != nil || !created {
-		t.Fatalf("CreateOrGet() over an overdue pending invoice = created %v, err %v; want created, nil", created, err)
+	for _, amount := range []uint64{1000, 999} {
+		held, created, err := s.CreateOrGet(ctx, "order-cog", amount, time.Hour)
+		if !errors.Is(err, ErrOrderRefOverdue) || !errors.Is(err, ErrOrderRefConflict) {
+			t.Errorf("CreateOrGet(%d) over an overdue pending invoice: error = %v, want ErrOrderRefOverdue (an ErrOrderRefConflict)", amount, err)
+		}
+		if held == nil || held.ID != first.ID || created {
+			t.Errorf("CreateOrGet(%d) over an overdue pending invoice = %+v, created %v; want the overdue invoice %s, not created", amount, held, created, first.ID)
+		}
 	}
-	if fresh.ID == first.ID {
-		t.Error("CreateOrGet() returned the overdue pending invoice, want a new one")
+
+	// Once it is expired, the order can be billed again.
+	if err := s.UpdateStatus(ctx, first.ID, StatusExpired, nil); err != nil {
+		t.Fatalf("UpdateStatus() error = %v", err)
+	}
+	fresh, created, err := s.CreateOrGet(ctx, "order-cog", 999, time.Hour)
+	if err != nil || !created || fresh.ID == first.ID {
+		t.Fatalf("CreateOrGet() after the invoice expired = %+v, created %v, err %v; want a new invoice", fresh, created, err)
 	}
 }
 
@@ -770,6 +783,54 @@ func TestCreateOrGetOn_Chains(t *testing.T) {
 	// The database refuses a chain it does not know.
 	if _, err := s.Pool().Exec(ctx, `UPDATE invoices SET chain = 'bitcoin' WHERE id = $1`, l1.ID); err == nil {
 		t.Error("an unknown chain value was accepted by the database")
+	}
+}
+
+// With Ootle switched off (no resolver for it) while an Ootle invoice is open, a
+// request for that invoice's order is answered from the database like any other:
+// the same request gets the invoice back, a different one a conflict carrying it,
+// and an overdue one ErrOrderRefOverdue. ErrChainUnavailable is only for a request
+// that would need a new invoice on the chain, so a store that lost the first
+// response can still find its invoice by sending the request it sent.
+func TestCreateOrGetOn_ChainOffStillAnswersFromTheOpenInvoice(t *testing.T) {
+	on := setupStore(t, nil)
+	ctx := context.Background()
+	on.WithChainResolver(ChainOotle, func(paymentID string) (string, error) { return "otl-" + paymentID, nil })
+	open, _, err := on.CreateOrGetOn(ctx, ChainOotle, "order-ootle-off", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("CreateOrGetOn(ootle) error = %v", err)
+	}
+	l1, _, err := on.CreateOrGetOn(ctx, ChainL1, "order-l1-open", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("CreateOrGetOn(l1) error = %v", err)
+	}
+	off := NewStore(on.Pool(), func(paymentID string) (string, error) { return "fake-address-for-" + paymentID, nil })
+
+	got, created, err := off.CreateOrGetOn(ctx, ChainOotle, "order-ootle-off", 1000, time.Hour)
+	if err != nil || created || got == nil || got.ID != open.ID {
+		t.Errorf("same request with Ootle off = %v, created %t, error %v; want the open invoice", got, created, err)
+	}
+	got, created, err = off.CreateOrGetOn(ctx, ChainOotle, "order-ootle-off", 2000, time.Hour)
+	if !errors.Is(err, ErrOrderRefConflict) || errors.Is(err, ErrOrderRefOverdue) || created || got == nil || got.ID != open.ID {
+		t.Errorf("different amount with Ootle off = %v, created %t, error %v; want ErrOrderRefConflict with the open invoice", got, created, err)
+	}
+	got, created, err = off.CreateOrGetOn(ctx, ChainOotle, "order-l1-open", 1000, time.Hour)
+	if !errors.Is(err, ErrOrderRefConflict) || created || got == nil || got.ID != l1.ID {
+		t.Errorf("ootle request for an order with an open l1 invoice = %v, created %t, error %v; want ErrOrderRefConflict with that invoice", got, created, err)
+	}
+	if _, err := on.Pool().Exec(ctx, `UPDATE invoices SET expires_at = now() - interval '1 minute' WHERE id = $1`, open.ID); err != nil {
+		t.Fatalf("backdate expires_at: %v", err)
+	}
+	got, created, err = off.CreateOrGetOn(ctx, ChainOotle, "order-ootle-off", 1000, time.Hour)
+	if !errors.Is(err, ErrOrderRefOverdue) || created || got == nil || got.ID != open.ID {
+		t.Errorf("overdue invoice with Ootle off = %v, created %t, error %v; want ErrOrderRefOverdue with the open invoice", got, created, err)
+	}
+	if _, _, err := off.CreateOrGetOn(ctx, ChainOotle, "order-ootle-new", 1000, time.Hour); !errors.Is(err, ErrChainUnavailable) {
+		t.Errorf("new order with Ootle off: error = %v, want ErrChainUnavailable", err)
+	}
+	var rows int
+	if err := on.Pool().QueryRow(ctx, `SELECT count(*) FROM invoices`).Scan(&rows); err != nil || rows != 2 {
+		t.Errorf("invoice rows = %d (%v), want 2: nothing created", rows, err)
 	}
 }
 
@@ -988,4 +1049,219 @@ func TestGetSnapshot_AmountSeen(t *testing.T) {
 		t.Fatalf("reject tx-seen-2: %v", err)
 	}
 	check("the other seen payment rejected", 0, 400)
+}
+
+// closedAt reads an invoice's closed_at; nil while it is NULL.
+func closedAt(t *testing.T, s *Store, id uuid.UUID) *time.Time {
+	t.Helper()
+	var at *time.Time
+	if err := s.db.QueryRow(context.Background(), `SELECT closed_at FROM invoices WHERE id = $1`, id).Scan(&at); err != nil {
+		t.Fatalf("read closed_at: %v", err)
+	}
+	return at
+}
+
+// An invoice records when it closed: the first time it reaches a terminal status,
+// kept after that, and NULL while it is open.
+func TestUpdateStatus_RecordsWhenTheInvoiceClosed(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+	inv, err := s.Create(ctx, "order-closed-at", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if at := closedAt(t, s, inv.ID); at != nil {
+		t.Errorf("a new invoice has closed_at %v, want NULL", *at)
+	}
+	if err := s.UpdateStatus(ctx, inv.ID, StatusSeen, nil); err != nil {
+		t.Fatalf("UpdateStatus(seen) error = %v", err)
+	}
+	if at := closedAt(t, s, inv.ID); at != nil {
+		t.Errorf("a seen invoice has closed_at %v, want NULL", *at)
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if err := s.UpdateStatusTx(ctx, tx, inv.ID, StatusExpired, nil); err != nil {
+		t.Fatalf("UpdateStatusTx(expired) error = %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if at := closedAt(t, s, inv.ID); at == nil {
+		t.Fatal("an expired invoice has no closed_at")
+	}
+
+	// A later write of a terminal status keeps the first close time.
+	if _, err := s.db.Exec(ctx, `UPDATE invoices SET closed_at = now() - interval '2 days' WHERE id = $1`, inv.ID); err != nil {
+		t.Fatalf("backdate closed_at: %v", err)
+	}
+	first := closedAt(t, s, inv.ID)
+	if err := s.UpdateStatus(ctx, inv.ID, StatusExpired, nil); err != nil {
+		t.Fatalf("UpdateStatus(expired again) error = %v", err)
+	}
+	if at := closedAt(t, s, inv.ID); at == nil || !at.Equal(*first) {
+		t.Errorf("closed_at after a second terminal write = %v, want the first close, %v", at, *first)
+	}
+
+	// The column follows the status if an invoice were ever reopened.
+	if err := s.UpdateStatus(ctx, inv.ID, StatusPending, nil); err != nil {
+		t.Fatalf("UpdateStatus(pending) error = %v", err)
+	}
+	if at := closedAt(t, s, inv.ID); at != nil {
+		t.Errorf("a reopened invoice has closed_at %v, want NULL", *at)
+	}
+}
+
+// The look-back lists closed invoices whose close or deadline, whichever is later,
+// falls in the window. An invoice held open long past its deadline and closed just
+// now is in it; one that closed and expired before the window is not; one cancelled
+// before the window but still payable until a deadline inside it is in it; and one
+// closed before closed_at was recorded goes by its deadline, as before.
+func TestListClosedPaymentIDsSince_KeysOnTheLaterOfDeadlineAndClose(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+	now := time.Now()
+	since := now.Add(-24 * time.Hour)
+	at := func(d time.Duration) *time.Time {
+		x := now.Add(d)
+		return &x
+	}
+	invoices := map[string]*Invoice{}
+	mk := func(name, chain, status string, expiresAt time.Time, closed *time.Time) {
+		t.Helper()
+		inv, err := s.Create(ctx, "order-"+name, 1000, time.Hour)
+		if err != nil {
+			t.Fatalf("Create(%s) error = %v", name, err)
+		}
+		if _, err := s.db.Exec(ctx, `UPDATE invoices SET chain = $2, status = $3, expires_at = $4, closed_at = $5 WHERE id = $1`, inv.ID, chain, status, expiresAt, closed); err != nil {
+			t.Fatalf("set up %s: %v", name, err)
+		}
+		invoices[name] = inv
+	}
+	// Hours apart, so neither clock skew nor the test's own run time matters.
+	mk("held-then-expired", ChainL1, StatusExpired, now.Add(-25*time.Hour), at(-time.Minute))
+	mk("expired-long-ago", ChainL1, StatusExpired, now.Add(-26*time.Hour), at(-25*time.Hour))
+	mk("cancelled-early", ChainL1, StatusCancelled, now.Add(-20*time.Hour), at(-26*time.Hour))
+	mk("closed-before-closed-at", ChainL1, StatusConfirmed, now.Add(-2*time.Hour), nil)
+	mk("closed-before-closed-at-long-ago", ChainL1, StatusExpired, now.Add(-30*time.Hour), nil)
+	mk("still-open", ChainL1, StatusPending, now.Add(-25*time.Hour), nil)
+	mk("other-chain", ChainOotle, StatusExpired, now.Add(-25*time.Hour), at(-time.Minute))
+
+	got, err := s.ListClosedPaymentIDsSince(ctx, ChainL1, since)
+	if err != nil {
+		t.Fatalf("ListClosedPaymentIDsSince() error = %v", err)
+	}
+	// Oldest first, by the later of the two times.
+	want := []string{invoices["cancelled-early"].PaymentID, invoices["closed-before-closed-at"].PaymentID, invoices["held-then-expired"].PaymentID}
+	if len(got) != len(want) {
+		t.Fatalf("ListClosedPaymentIDsSince() = %v, want %v (cancelled-early, closed-before-closed-at, held-then-expired)", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ListClosedPaymentIDsSince() = %v, want %v (cancelled-early, closed-before-closed-at, held-then-expired)", got, want)
+		}
+	}
+}
+
+// The start of the last counted Ootle poll is kept across restarts: none until one
+// is stored, then the latest stored, never an earlier one.
+func TestLastCountedOotlePoll(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+	if got, err := s.LastCountedOotlePoll(ctx); err != nil || !got.IsZero() {
+		t.Fatalf("LastCountedOotlePoll() before any is stored = %v, %v; want the zero time", got, err)
+	}
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	for _, at := range []time.Time{t0, t0.Add(time.Minute), t0.Add(30 * time.Second)} {
+		if err := s.SetLastCountedOotlePoll(ctx, at); err != nil {
+			t.Fatalf("SetLastCountedOotlePoll(%v) error = %v", at, err)
+		}
+	}
+	// The last value stored wins, even an earlier one: a counted poll after the
+	// clock was set back replaces a start the wrong clock put in the future.
+	if got, err := s.LastCountedOotlePoll(ctx); err != nil || !got.Equal(t0.Add(30*time.Second)) {
+		t.Errorf("LastCountedOotlePoll() = %v, %v; want %v (the last stored)", got, err, t0.Add(30*time.Second))
+	}
+}
+
+// OldestOpenCreatedAt is the creation of the oldest invoice on the chain that is
+// still open; closed invoices and other chains do not count.
+func TestOldestOpenCreatedAt(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+	s.WithChainResolver(ChainOotle, func(paymentID string) (string, error) { return "otl-address-for-" + paymentID, nil })
+	if got, err := s.OldestOpenCreatedAt(ctx, ChainOotle); err != nil || !got.IsZero() {
+		t.Fatalf("OldestOpenCreatedAt() with no invoice = %v, %v; want the zero time", got, err)
+	}
+	created := map[string]time.Duration{"closed": -3 * time.Hour, "l1": -2 * time.Hour, "oldest": -20 * time.Minute, "newer": -10 * time.Minute}
+	want := time.Time{}
+	for name, age := range created {
+		chain := ChainOotle
+		if name == "l1" {
+			chain = ChainL1
+		}
+		inv, _, err := s.CreateOrGetOn(ctx, chain, "order-oldest-"+name, 1000, time.Hour)
+		if err != nil {
+			t.Fatalf("CreateOrGetOn(%s) error = %v", name, err)
+		}
+		var at time.Time
+		if err := s.Pool().QueryRow(ctx, `UPDATE invoices SET created_at = now() + $2::interval WHERE id = $1 RETURNING created_at`, inv.ID, age.String()).Scan(&at); err != nil {
+			t.Fatalf("backdate %s: %v", name, err)
+		}
+		if name == "closed" {
+			if err := s.UpdateStatus(ctx, inv.ID, StatusExpired, nil); err != nil {
+				t.Fatalf("close %s: %v", name, err)
+			}
+		}
+		if name == "oldest" {
+			want = at
+		}
+	}
+	if got, err := s.OldestOpenCreatedAt(ctx, ChainOotle); err != nil || !got.Equal(want) {
+		t.Errorf("OldestOpenCreatedAt() = %v, %v; want %v", got, err, want)
+	}
+}
+
+// An Ootle invoice records the resource it is paid in, so a later run configured
+// with another resource can tell; a layer-1 invoice records none, and neither does
+// an Ootle invoice created before the resource was recorded (NULL reads as "").
+func TestCreateOrGetOn_RecordsTheOotleResource(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+	const resource = "resource_abababababababababababababababababababababababababababababababab"
+	s.WithChainResolver(ChainOotle, func(paymentID string) (string, error) { return "otl-address-for-" + paymentID, nil }).WithOotleResource(resource)
+
+	ootleInv, _, err := s.CreateOrGetOn(ctx, ChainOotle, "order-resource-ootle", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("CreateOrGetOn(ootle) error = %v", err)
+	}
+	l1Inv, _, err := s.CreateOrGetOn(ctx, ChainL1, "order-resource-l1", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("CreateOrGetOn(l1) error = %v", err)
+	}
+	if ootleInv.OotleResource != resource || l1Inv.OotleResource != "" {
+		t.Errorf("created: ootle resource %q, l1 resource %q; want %q and none", ootleInv.OotleResource, l1Inv.OotleResource, resource)
+	}
+	open, err := s.ListNonTerminal(ctx)
+	if err != nil {
+		t.Fatalf("ListNonTerminal() error = %v", err)
+	}
+	for _, inv := range open {
+		want := ""
+		if inv.ID == ootleInv.ID {
+			want = resource
+		}
+		if inv.OotleResource != want {
+			t.Errorf("read back invoice %s (%s): resource %q, want %q", inv.ID, inv.Chain, inv.OotleResource, want)
+		}
+	}
+
+	if _, err := s.db.Exec(ctx, `UPDATE invoices SET ootle_resource_address = NULL WHERE id = $1`, ootleInv.ID); err != nil {
+		t.Fatalf("clear the resource: %v", err)
+	}
+	if got, err := s.GetByID(ctx, ootleInv.ID); err != nil || got.OotleResource != "" {
+		t.Errorf("Ootle invoice from before the resource was recorded: resource %q, err %v; want none", got.OotleResource, err)
+	}
 }

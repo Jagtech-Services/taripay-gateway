@@ -98,9 +98,9 @@ test suite at a throwaway database.
 | Endpoint | Auth | Purpose |
 |---|---|---|
 | `POST /invoice` | `Authorization: Bearer <API token>` | Create an invoice for an order, or get back the order's open invoice. |
-| `POST /invoice/{id}/cancel` | `Authorization: Bearer <API token>` | Cancel an invoice no payment has been seen for. Cancelling an invoice that is already cancelled succeeds again, so the call is safe to repeat. |
+| `POST /invoice/{id}/cancel` | `Authorization: Bearer <API token>` | Cancel the invoice of an order the customer has abandoned or changed, while no payment has been seen for it. A payment sent in the last few minutes may not be visible yet, and is then reported as `payment.late` on the cancelled invoice, so never cancel as a routine refresh (see [Retries and billing an order again](#retries-and-billing-an-order-again)). Cancelling an invoice that is already cancelled succeeds again, so the call is safe to repeat. |
 | `GET /invoice/{id}` | none (the id is an unguessable UUID) | Read an invoice's status and amounts. |
-| `GET /health` | none | Wallet and database reachability: `200` when both are reachable, otherwise `503`. |
+| `GET /health` | none | `200` when the layer-1 wallet and the database are reachable, a layer-1 wallet check has counted for expiry in the last 40 minutes (counted from the gateway's first check after it starts if none has counted since, so for the first 40 minutes after a restart `wallet_checked` stays true even if no check has counted; the log reports a stuck wallet after 20; see [Expiry waits for the wallet](#invoice-lifecycle-and-webhook-events)) and (if Ootle invoices are enabled) the gateway has recently completed a poll of the Ootle wallet daemon and its polls have not stopped counting, or (if they are not) no Ootle invoice from a run that had them is still open (see [Ootle (layer 2) invoices](#ootle-layer-2-invoices)), otherwise `503`. The body says which: `wallet_connected`, `db_connected`, `wallet_checked`, `ootle_connected`. The wallet and database are checked at the same time, each with a 3-second limit; the layer-1 check and Ootle answers come from the gateway's own last checks, so the probe never waits on them. A `503` for `wallet_checked` alone means the wallet answers but is not seeing new blocks (stuck, catching up, a network without blocks, or for a few minutes a slow network with two long gaps between blocks in a row), or its checks keep failing (see the log), and layer-1 invoices past their deadline are being held open. |
 
 The API token is `TARIPAY_API_AUTH_TOKEN` (or `api_auth_token` in the config file); like
 the other secrets it has no CLI flag. **If it is not set, both `POST` endpoints are disabled and
@@ -129,13 +129,25 @@ request again is safe:
 - the same `order_ref`, `amount_utari` and `chain` return that invoice with `200`, so a
   request whose response was lost can simply be sent again;
 - the same `order_ref` with a different amount, or on a different chain, is
-  `409 Conflict`. The body includes the open invoice, so the store can adopt it, show it,
-  or cancel it with `POST /invoice/{id}/cancel` (possible only while no payment has been
-  seen) before asking for a new one.
+  `409 Conflict` with `"reason": "amount_or_chain"`. The body includes the open invoice,
+  so the store can adopt it, show it, or cancel it with `POST /invoice/{id}/cancel`
+  (possible only while no payment has been seen, and only if the customer has
+  abandoned or changed the order: see the caveat below) before asking for a new one.
+  That does not apply to a `pending` invoice past its `expires_at`, described next.
 
-A `pending` invoice whose `expires_at` has passed counts as closed, even before the
-gateway's periodic expiry check marks it `expired`: a request for its order creates a
-new invoice.
+A `pending` invoice whose `expires_at` has passed is still open until the gateway marks
+it `expired`, and a payment made on time may still confirm it: the gateway only expires
+an invoice once it has checked the wallet since the deadline (see
+[Expiry waits for the wallet](#invoice-lifecycle-and-webhook-events)), which normally
+takes a few minutes and lasts as long as the wallet is down. Until then any request for
+its order, whatever the amount and chain, is `409 Conflict` with that invoice and
+`"reason": "overdue"`. It may close as `confirmed` (the on-time payment found, for
+example once a wallet outage ends) as well as `expired`, so do not treat the `409` as
+"retry until it succeeds": once the invoice closes for any reason, the same request
+creates a new invoice, also for an order that has just been paid. It can still be
+cancelled, but a payment made on time is then reported as `payment.late` on a
+cancelled invoice, as it is for any `pending` invoice cancelled while a payment is on
+its way (see below), so wait for it to close instead.
 
 Once an order's invoice is closed (`confirmed`, `expired` or `cancelled`), the same
 `order_ref` creates a brand-new invoice with a new address. The gateway does this on
@@ -151,12 +163,23 @@ order that already has one, the store must read the invoice it stored with
   above zero, a payment has arrived for it or is on its way, and the merchant has to
   settle that with the customer before billing again;
 - if it is `expired` or `cancelled` with nothing received, it may request a new invoice;
-- if it is still `pending` and its `expires_at` has not passed, it can keep using it, or
-  cancel it and request a new one. A `pending` invoice whose `expires_at` has passed is
-  treated like an `expired` one with nothing received: request a new invoice, and do not
-  show the old invoice's address again. A payment first seen after `expires_at` does not
-  pay the order: the gateway closes the invoice as `expired`, records the payment, and
-  reports it with `payment.late` once it confirms.
+- if it is still `pending` and its `expires_at` has not passed, keep using it: the same
+  `POST /invoice` returns it. Cancel it only when the customer has abandoned or changed
+  the order, never as a routine refresh (for example on a checkout reload, or to
+  restart the timer). A payment sent in the last few minutes may not be visible yet: on
+  layer 1 until it is mined and the wallet has scanned it, on Ootle for up to the wallet
+  daemon's two-minute scan delay plus a poll interval. If such a payment arrives after
+  a cancel, it is recorded on the cancelled invoice and reported as `payment.late`, and
+  a replacement invoice would bill the customer a second time;
+- if it is still `pending` but its `expires_at` has passed, a payment made on time may
+  still confirm it. Do not bill the order again, and do not show the old invoice's
+  address again, while it is open; `POST /invoice` for the order answers `409` until it
+  closes. It may close as `confirmed` (`payment.confirmed`) rather than `expired`
+  (`invoice.expired`): read it again once it has closed and apply the rules above. A
+  payment first seen after `expires_at` does not pay
+  the order: the gateway closes the invoice as `expired` and records the payment in the
+  same step, so the expired invoice already shows it in `amount_seen_utari` (or
+  `amount_received_utari`), and reports it with `payment.late` once it confirms.
 
 ### The invoice object
 
@@ -211,25 +234,36 @@ Every error from the invoice endpoints is a JSON object:
 - `500` and `502` responses add `correlation_id`. Their message never includes internal
   detail; the gateway's log has the full error next to the same id.
 - A `409` adds `invoice`, the invoice the request conflicts with, in the form above.
+  A `409` from `POST /invoice` also adds `reason`: `overdue` when the order's invoice
+  is `pending` and past its `expires_at` but not closed yet, `amount_or_chain` when its
+  open invoice is for a different amount or on a different chain. Act on `reason`, so
+  the store does not have to compare `expires_at` with its own clock.
 
 | Status | `POST /invoice` | `POST /invoice/{id}/cancel` | `GET /invoice/{id}` |
 |---|---|---|---|
 | `200` | The order's open invoice for the same amount and chain, unchanged. | The invoice is now cancelled, or already was. | The invoice. |
 | `201` | A new invoice. | | |
-| `400` | The body is larger than 64 KiB, or is not a single JSON object (including anything but whitespace after the object); `order_ref` is missing or longer than 255 bytes; `amount_utari` is missing, 0 or too large; or `chain` is not `l1` or `ootle`, or names a chain this gateway has not enabled. | The id is not a UUID. | The id is not a UUID. |
+| `400` | The body is larger than 64 KiB, or is not a single JSON object (including anything but whitespace after the object); `order_ref` is missing or longer than 255 bytes; `amount_utari` is missing, 0 or too large; or `chain` is not `l1` or `ootle`, or names a chain this gateway has not enabled and the order has no open invoice (an order whose open invoice is on a chain switched off since still gets `200` or `409` with it). | The id is not a UUID. | The id is not a UUID. |
 | `401` | The API token is missing or wrong. The body is `{"error":"unauthorized"}`. | The same. | |
 | `404` | | No invoice has this id. | No invoice has this id. |
-| `409` | The order already has an open invoice for a different amount or on a different chain. | A payment has been seen for the invoice (`seen` or `underpaid`), or it is closed in another way (`confirmed`, `expired`, or `rejected` on an invoice from an older version). | |
+| `409` | The order already has an open invoice for a different amount or on a different chain (`reason` `amount_or_chain`), or its `pending` invoice is past its `expires_at` but not closed yet (`reason` `overdue`; it may still close as `confirmed` or `expired`). | A payment has been seen for the invoice (`seen` or `underpaid`), or it is closed in another way (`confirmed`, `expired`, or `rejected` on an invoice from an older version). | |
 | `500` | The gateway's own database failed. | The same. | The same. |
-| `502` | The wallet could not supply an address, so no invoice was created. | | |
+| `502` | The wallet could not supply an address, so no invoice was created. On `ootle` this also means the gateway is not issuing Ootle invoices at the moment (see [Ootle invoices](#ootle-layer-2-invoices)), which can last until the operator acts (for example after the receiving account or resource was changed); `GET /health`'s `ootle_connected` tells that apart from a passing failure, and the store can offer layer 1 meanwhile. | | |
 | `503` | No API token is configured, so the endpoint is disabled. | The same. | |
 
 A `400`, `401` or `404` will happen again if the same request is sent unchanged. A `409`
-lasts only as long as the invoice it names stays as it is: `POST /invoice` succeeds once
-that invoice closes (including a `pending` invoice whose `expires_at` has passed), and
-cancelling a `seen` invoice can succeed later if the wallet rejects every payment seen
-for it, which returns it to `pending`. Read the `invoice` in the `409` body to see where it
-stands.
+from `POST /invoice` does not mean that the same request will succeed later: it names
+the invoice the order already has. Read that invoice (the `invoice` in the body, or
+`GET /invoice/{id}` later) and follow
+[Retries and billing an order again](#retries-and-billing-an-order-again). A `pending`
+invoice past its `expires_at` (`reason` `overdue`) can close as `confirmed` (an on-time
+payment found late, for example after a wallet outage) as well as `expired`, and once
+the invoice closes for any reason, `POST /invoice` for the order creates a new invoice.
+So ask again only if the old invoice is `expired` or `cancelled` with
+`amount_received_utari` and `amount_seen_utari` both `0`; if it is `seen`, `underpaid`
+or `confirmed`, the order is paid or being paid. A `409` from the cancel endpoint lasts
+as long as the invoice stays as it is: cancelling a `seen` invoice can succeed later if
+the wallet rejects every payment seen for it, which returns it to `pending`.
 After a `500` or `502`, try again later: a repeated `POST /invoice` returns any invoice
 the failed attempt did create, and cancelling twice is harmless. A path or method the
 gateway does not serve gets Go's plain-text `404` or `405` rather than JSON.
@@ -265,11 +299,98 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
   merchant's address without the tag (or by a wallet that drops it) arrives in the
   wallet but is not attributed to any invoice.
 - A payment only counts towards an invoice on its own chain.
-- The wallet daemon does not report when an output arrived, so a payment that lands
-  while the gateway is down is dated from when the gateway next sees it, and can be
-  reported as late if the invoice expired in between.
+- An output the gateway can never record is logged with `NEEDS MANUAL REVIEW` and
+  skipped: it does not count towards its invoice, and it does not stop polls
+  completing. In practice that is an output whose value, alone or added to what the
+  invoice has already received, is more than 9223372036854775807 of the resource's
+  smallest unit, which only a resource with many decimals allows. A database that is
+  down or refusing writes is different: polls do not complete until it is back.
+- The wallet daemon does not report when an output arrived, and it only finds new
+  outputs with a scan it runs once a minute, so it can list an output a while after it
+  was sent. The gateway allows two minutes for that:
+  - An output first seen by a poll is dated two minutes before the start of the last
+    poll that completed without it, the earliest it can have been sent, so a payment
+    made on time still counts as on time if the daemon had not scanned it yet or
+    polls were failing.
+  - An unpaid Ootle invoice is only expired once a poll that started at least two
+    minutes after its deadline has completed.
+  - After a poll in which the daemon did not answer (it may have been restarted, and
+    a restarted daemon answers before it has finished scanning for what it missed),
+    polls count again only once it has answered for two minutes. Until then invoices
+    past their deadline stay open, and new outputs are dated as above from the last
+    poll before it stopped answering. The log says when this starts and ends.
+  - The same applies when the gateway starts, since the daemon may have started with
+    it: for about two minutes no Ootle invoice is expired. The start of the last poll
+    that counted is kept in the database, so across a restart of the gateway new
+    outputs are dated from the last poll that counted before it went down, exactly
+    as across an outage of the daemon. That start comes from the gateway's clock. One
+    later than the start of the current poll means the clock has been set back since
+    (a fast clock corrected while the gateway ran or across a restart): the gateway
+    logs a `WARNING`, dates new outputs by the current poll instead, and stores the
+    corrected start once a poll counts, so no output is dated after the poll that
+    found it. A payment made while the clock was wrong may still be judged by it.
+
+  This gives the payer the benefit of the doubt for the length of an outage, of the
+  daemon or of the gateway, plus up to about two minutes. The two minutes and the
+  benefit of the doubt are provisional policy choices. When no poll that counted has
+  been kept, new outputs are dated from when the oldest Ootle invoice that is still
+  open was created, the earliest a payment to any of them can have been made. That
+  covers the first start after upgrading from a version that did not keep the start
+  of the last poll (the upgrade stores that date) and a gateway that went down before
+  any of its polls counted. Only when no Ootle invoice is open either (the first
+  start with Ootle on) are outputs dated two minutes before the gateway's first
+  poll.
+- While polls are not completing (the daemon is down, its API key no longer works, or
+  it now serves a different account), an Ootle invoice past its deadline stays open
+  until a poll that started at least two minutes after the deadline completes and
+  counts, as described above; this applies to each invoice from its own deadline.
+  Separately, once the last complete poll finished more than three poll intervals plus
+  one minute ago, and from startup until the first poll completes, the gateway stops
+  issuing Ootle invoices (`POST /invoice` answers `502`) and `GET /health` reports
+  `ootle_connected: false`. It does the same if polls have been completing but none
+  has counted for that long plus two minutes, because the daemon keeps failing before
+  it has answered for two minutes in a row: invoices past their deadline are held open
+  all that time, and that should not look healthy.
+- Changing the receiving account while Ootle invoices are open (a new
+  `TARIPAY_OOTLE_ACCOUNT`, or a recreated daemon with another default account) is
+  treated the same way, because payments to those invoices go to an account the
+  gateway would no longer watch. This is checked before every poll, so it makes no
+  difference whether the change happens while the gateway runs or while it is down.
+  The gateway still starts, and layer-1 invoices carry on, but every Ootle poll fails
+  with an error that names the account served, the invoices issued for another one
+  and what to do: those invoices are held open rather than expired as unpaid, and no
+  Ootle invoices are issued, until the daemon serves their account again. Their
+  payments are then found and the invoices decided as usual, and once none is open
+  the gateway moves to the new account without a restart. To move to another
+  account, wait until no Ootle invoice is open before changing it.
+- Changing `TARIPAY_OOTLE_RESOURCE_ADDRESS` while Ootle invoices are open is treated
+  the same way, because polls list outputs in the configured resource only and would
+  never see payments to invoices issued in the old one. Each Ootle invoice records the
+  resource it is paid in (invoices issued before this was recorded are taken to be in
+  the configured one). Set it back; the error names the old resource. Waiting does not
+  help: while polls are refused, invoices in the old resource never close by
+  themselves. To move to another resource, wait until no Ootle invoice is open before
+  changing it.
+- Switching Ootle off (unsetting `TARIPAY_OOTLE_WALLETD_URL`) while Ootle invoices are
+  open does not expire them unchecked: nothing can show whether they were paid, so
+  they are held open past their deadline. The gateway logs a `WARNING` at startup
+  naming them, and `GET /health` answers `503` with `ootle_connected: false` until
+  Ootle is configured again (their payments are then found and dated as above, and
+  the invoices decided as usual). Once none is open, `ootle_connected` is left out
+  again. To switch Ootle off, wait until no Ootle invoice is open.
+- **In those three cases, restore the setting; do not cancel the invoices to clear
+  the error.** Cancelling them (`POST /invoice/{id}/cancel`) would clear it too, but
+  while nothing can see their payments a cancel always succeeds, even for a customer
+  who has already paid. The store then reads a `cancelled` invoice with nothing
+  received and may bill the order again, and the payment is only reported, as
+  `payment.late` on the cancelled invoice, once the invoices can be checked again
+  (never, if they cannot). Cancel one only if the old setting really cannot be
+  restored (the old daemon or account is lost), and only after checking the Ootle
+  wallet that invoice pays to (its `address`), in the resource it was issued in, for
+  an output carrying its payment ID.
 - Every poll lists all of the account's outputs in the resource; there is no
-  incremental query.
+  incremental query. A response larger than 64 MiB is refused with an error that says
+  so.
 
 ## Invoice lifecycle and webhook events
 
@@ -287,12 +408,91 @@ and can be paid again).
   wallet's chain height, so the wallet's own confirmation setting does not shorten
   it. Until then the payment is `seen`. Waiting payments are re-checked every 30
   seconds.
+- A layer-1 payment whose outputs are **time-locked** (the payer set a maturity or
+  script lock, so the merchant cannot spend them until a later block) stays `seen`
+  until the wallet's chain height reaches that block, and only then counts. Ordinary
+  payments carry no lock. Holding locked payments rather than counting them is a
+  provisional policy choice.
+- Besides following the wallet's live event stream, the gateway looks every open
+  layer-1 invoice up in the wallet every two minutes and whenever the stream
+  reconnects, and every 30 minutes (and on reconnect) looks again at invoices that
+  closed, or whose deadline passed, in the last 24 hours (an invoice held open for the
+  wallet, as described below, can close long after its deadline), so a payment whose
+  event was missed, or could not be recorded because the database was briefly
+  unavailable, is still found. These intervals are provisional. While the wallet's
+  state cannot be read, a check stops at that first failed call instead of asking
+  about every invoice. A failing check, like a failing Ootle poll or `GET /health`
+  dependency, is logged when it starts failing, when the failure changes and every 10
+  minutes while it lasts (with a count of the repeats in between), and once more when
+  it succeeds again; the 10 minutes is provisional. For `wallet_checked` and
+  `ootle_connected`, whose messages say how long the failure has lasted, "changes"
+  means the reason changes (for example from a stuck wallet to one catching up, or
+  from polls failing to polls not counting), not just the time in the message.
 - **On time** means the payment was first *seen* at or before the invoice's
   `expires_at`. It does not have to be confirmed by then.
 - An invoice not paid in full is closed as `expired` once `expires_at` passes. If an
   on-time payment is still waiting to confirm, it stays open for a further grace
   period (`TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES` / `payment_settle_grace_minutes`,
   default 60, `0` to disable).
+- **Expiry waits for the wallet.** An unpaid invoice is only expired once the gateway
+  can tell that a payment made before its deadline would have been found. For Ootle
+  that is a complete poll of the wallet daemon that counts and started at least two
+  minutes after the deadline (the daemon's scan delay; see
+  [Ootle (layer 2) invoices](#ootle-layer-2-invoices)). For layer 1 the wallet can
+  answer every call while seeing nothing new (its base node may be stuck, or it may
+  still be scanning blocks it missed), and it does not report the chain's tip, so the
+  gateway judges it by how its scanned height moves between its checks (every two
+  minutes). A layer-1 invoice is expired once (1) a check that started more than a
+  minute after the deadline read the wallet's height, (2) a later check found the
+  height had gone up, so the wallet was taking in new blocks after the deadline, and
+  (3) a check that started at least a minute after that looked every open invoice up,
+  all while the wallet was online, answered every lookup, and its height neither went
+  down (a rescan or a reorganisation) nor climbed more than 10 blocks faster than one
+  every two minutes (catching up). After the gateway starts, and after any check that
+  failed one of those tests, the wallet must pass them for two minutes before its
+  checks count again.
+
+  In practice, with two-minute blocks an unpaid layer-1 invoice is expired about 6 to
+  12 minutes after its deadline (median 7; slow blocks make it longer, about 1 in 100
+  takes over 15 minutes); an Ootle invoice about 2 to 3 minutes after (the next poll
+  to start two minutes past the deadline, then the expiry sweep, which runs every
+  minute). After the gateway restarts, or once the layer-1 wallet is back to normal
+  after an outage, a stall or a catch-up, layer-1 invoices already past their deadline
+  are expired 6 to 13 minutes later (median 7 to 9). While the wallet is down,
+  offline, stuck, catching up or unreachable, invoices past their deadline stay open
+  however long that lasts, so a customer who paid on time is not reported late because
+  the gateway could not see the payment. The log says when that starts and why (a
+  height that has not moved for 20 minutes is reported as stuck), what held invoices
+  are waiting for, and when expiry resumes; if no layer-1 check has counted for 40
+  minutes (counting from the gateway's first check after a restart, if none has
+  counted since; for example, a stuck base node, a wallet that will not catch up, or a
+  network that makes no blocks), `GET /health` answers `503` with
+  `wallet_checked: false`. A healthy chain's quiet spells can cause this too, for a
+  few minutes until the next check counts: after a gap of over 20 minutes with no
+  block, the block that ends it does not count, so a second long gap soon after (for
+  example 24 minutes, then 18) fails the probe. On mainnet that is rare (about once in
+  30 to 40 years, by simulation); on a test network averaging 4 to 6 minutes between
+  blocks, expect it from about once a week to a couple of times a day. The gateway cannot tell a wallet catching up slower than
+  about 10 blocks per check from one at the tip, nor a base node following a fork that
+  still makes blocks from a healthy one.
+
+  A payment is dated by the block that holds it, so one mined before the deadline is
+  on time however late the wallet finds it; if the gateway cannot read that date when
+  the payment's live event arrives after the invoice's `expires_at`, it waits for its
+  next look at the wallet (within two minutes while the invoice is open) rather than
+  dating the payment from the event, whether the invoice is held or kept open by the
+  settle grace period. A payment first seen after the deadline
+  does not close a held invoice either: it is recorded, and reported as late or as an
+  overpayment, only once the invoice has been decided. If the invoice is then expired
+  (or cancelled), the payment is recorded in the same step, so `invoice.expired`
+  carries any confirmed amount and the closed invoice shows the payment in
+  `amount_seen_utari` or `amount_received_utari` from the moment it closes. The one-minute margin, the two-minute
+  settle time, the 20-minute stuck limit, the 10-block catch-up allowance and the
+  40-minute health limit are provisional. An invoice that is held is still `pending`
+  with an `expires_at` in the past, and a payment made on time may still confirm it: the
+  store must not bill the order again until it is `expired` (`POST /invoice` for the
+  order answers `409` until then; see
+  [Retries and billing an order again](#retries-and-billing-an-order-again)).
 - Money that arrives on a closed invoice never changes its status. It is still added
   to `amount_received_utari` and reported, so the merchant can decide what to do.
 
@@ -320,8 +520,9 @@ does not apply to an event is still present, as an empty string or `0`.
 
 One order can have several invoices over time. Once an order's invoice is closed
 (confirmed, expired or cancelled), `POST /invoice` with the same `order_ref` creates a
-new one, and an unpaid invoice that is already past its `expires_at` is replaced by a
-new one even before the gateway has marked it `expired`. Webhooks about the earlier
+new one. A `pending` invoice past its `expires_at` is not closed: it stays the order's
+invoice, and `POST /invoice` for the order answers `409` with it, until the gateway
+closes it (as `expired`, or as `confirmed` if an on-time payment turns up). Webhooks about the earlier
 invoice can still arrive after the new one exists: any webhook for it that was still
 being retried (including its `payment.confirmed`, if the store's endpoint was down
 when that was first sent), its `invoice.expired`, or a `payment.late` for money sent
@@ -346,9 +547,12 @@ money:
   expiring says nothing about the current one, which may already be paid.
 
 Before calling `POST /invoice` again for an order that already has an invoice (for
-example when the customer reloads the checkout page), the store can read that invoice
-with `GET /invoice/{id}`. If it is `confirmed`, the order is paid and needs no new
-invoice.
+example when the customer reloads the checkout page), the store must read that invoice
+with `GET /invoice/{id}` and follow
+[Retries and billing an order again](#retries-and-billing-an-order-again): do not bill
+the order again if it is `seen`, `underpaid` or `confirmed`, if it is `expired` or
+`cancelled` with money received or seen, or if it is still `pending` past its
+`expires_at`.
 
 ### Delivery
 
