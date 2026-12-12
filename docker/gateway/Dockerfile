@@ -53,9 +53,10 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/healthc
 #
 # The layer-1 wallet's gRPC connection does not use that bundle. It is plaintext
 # unless TARIPAY_WALLET_GRPC_TLS_CA_FILE is set, and then it trusts only that CA
-# file (internal/walletconn), which must be mounted into the container. Without
-# TLS, keep the console wallet on the same host as the gateway or on a private
-# network, never across the internet.
+# file (internal/walletconn), which must be mounted into the container. A wallet
+# in another container or on another host is across a network, so lock it down
+# with credentials, TLS and an allowlist of methods, as README.md's "Securing the
+# wallet connection" and docs/DEPLOYMENT.md's Step 3 describe.
 FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=builder /out/gateway /usr/local/bin/gateway
@@ -74,9 +75,8 @@ USER nonroot:nonroot
 ENV TARIPAY_HTTP_LISTEN_ADDR=:8090
 #
 # TARIPAY_ADMIN_AUTH_TOKEN has no default. Without it the gateway logs a warning
-# at startup and does not register the admin UI's routes at all (/admin,
-# /admin/invoices, /admin/webhooks/*/retry). The invoice API does not depend on
-# it.
+# at startup and does not register the admin UI's routes at all (/admin and
+# every path under it). The invoice API does not depend on it.
 EXPOSE 8090
 
 # Runs cmd/healthcheck, which calls the gateway's GET /health. It uses
