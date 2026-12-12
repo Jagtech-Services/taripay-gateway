@@ -1,10 +1,13 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestLoad_DefaultsApplyWhenNothingSet covers the "no flag, no env, no config file"
@@ -162,6 +165,59 @@ func TestLoad_InvoiceTTLBelowOneRejected(t *testing.T) {
 	cfg, err := Load(Flags{InvoiceTTLMinutes: &one})
 	if err != nil || cfg.InvoiceTTLMinutes != 1 {
 		t.Errorf("flag 1: InvoiceTTLMinutes = %v, error = %v; want 1", cfg, err)
+	}
+}
+
+// TestLoad_DurationsTooLongRejected: the invoice TTL, the settle grace period and
+// the Ootle poll interval become a time.Duration, which wraps around to a negative
+// value past about 292 years. A wrapped TTL would create every invoice already
+// expired and a wrapped grace period would end before the invoice did, so a value
+// that does not fit is refused from every source. The largest value that fits is
+// accepted and converts to a positive duration.
+func TestLoad_DurationsTooLongRejected(t *testing.T) {
+	t.Setenv(envPostgresDSN, "postgres://example/db")
+
+	maxMinutes := int(math.MaxInt64 / time.Minute) // 153722867
+	maxSeconds := int64(math.MaxInt64 / time.Second)
+
+	for _, v := range []int{maxMinutes + 1, 200000000, math.MaxInt32, math.MaxInt} {
+		if _, err := Load(Flags{InvoiceTTLMinutes: &v}); err == nil || !strings.Contains(err.Error(), envInvoiceTTLMinutes) || !strings.Contains(err.Error(), "must be at most") {
+			t.Errorf("TTL flag %d: error = %v, want a must-be-at-most error naming %s", v, err, envInvoiceTTLMinutes)
+		}
+		if _, err := Load(Flags{PaymentSettleGraceMinutes: &v}); err == nil || !strings.Contains(err.Error(), envSettleGraceMinutes) || !strings.Contains(err.Error(), "must be at most") {
+			t.Errorf("grace flag %d: error = %v, want a must-be-at-most error naming %s", v, err, envSettleGraceMinutes)
+		}
+	}
+
+	for _, tc := range []struct{ env, value string }{
+		{envInvoiceTTLMinutes, "200000000"},
+		{envSettleGraceMinutes, "200000000"},
+		{envOotlePollSeconds, strconv.FormatInt(maxSeconds+1, 10)},
+	} {
+		t.Run(tc.env, func(t *testing.T) {
+			t.Setenv(tc.env, tc.value)
+			if _, err := Load(Flags{}); err == nil || !strings.Contains(err.Error(), tc.env) || !strings.Contains(err.Error(), "must be at most") {
+				t.Errorf("%s=%s: error = %v, want a must-be-at-most error naming it", tc.env, tc.value, err)
+			}
+		})
+	}
+
+	for _, contents := range []string{"invoice_ttl_minutes = 200000000\n", "payment_settle_grace_minutes = 200000000\n"} {
+		if _, err := Load(Flags{ConfigFile: writeTempConfig(t, contents)}); err == nil || !strings.Contains(err.Error(), "must be at most") {
+			t.Errorf("config file %q: error = %v, want a must-be-at-most error", contents, err)
+		}
+	}
+
+	// The largest value that fits is accepted, and is still a positive duration,
+	// so an invoice created with it expires in the future.
+	cfg, err := Load(Flags{InvoiceTTLMinutes: &maxMinutes, PaymentSettleGraceMinutes: &maxMinutes})
+	if err != nil {
+		t.Fatalf("Load() with TTL and grace %d: error = %v", maxMinutes, err)
+	}
+	for name, minutes := range map[string]int{"TTL": cfg.InvoiceTTLMinutes, "grace": cfg.PaymentSettleGraceMinutes} {
+		if d := time.Duration(minutes) * time.Minute; d <= 0 || !time.Now().Add(d).After(time.Now()) {
+			t.Errorf("%s %d minutes converts to %v, want a positive duration", name, minutes, d)
+		}
 	}
 }
 

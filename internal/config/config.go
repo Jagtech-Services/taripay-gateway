@@ -22,9 +22,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -52,7 +54,7 @@ const DefaultConfirmationDepth = 10
 // confirmed by the project owner (Alex) on 2026-12-11. Override via
 // TARIPAY_INVOICE_TTL_MINUTES, the -invoice-ttl-minutes flag, or
 // invoice_ttl_minutes in a config file (minimum 1: an invoice must be payable for
-// some time after it is created).
+// some time after it is created; for the maximum see checkFitsDuration).
 const DefaultInvoiceTTLMinutes = 30
 
 // DefaultPaymentSettleGraceMinutes is how long past its expires_at an invoice
@@ -61,7 +63,8 @@ const DefaultInvoiceTTLMinutes = 30
 // covers DefaultConfirmationDepth blocks at Tari's two-minute target block time.
 // Override via TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES or
 // payment_settle_grace_minutes in a config file (no flag). 0 disables the grace
-// period. Config.Warnings flags a grace period too short for the configured depth.
+// period; for the maximum see checkFitsDuration. Config.Warnings flags a grace
+// period too short for the configured depth.
 const DefaultPaymentSettleGraceMinutes = 60
 
 // DefaultOotleResourceAddress is the Ootle network's native Tari resource
@@ -273,6 +276,9 @@ func Load(flags Flags) (*Config, error) {
 	if invoiceTTLMinutes < 1 {
 		return nil, fmt.Errorf("config: %s: must be at least 1, got %d", envInvoiceTTLMinutes, invoiceTTLMinutes)
 	}
+	if err := checkFitsDuration(envInvoiceTTLMinutes, invoiceTTLMinutes, time.Minute, "minutes"); err != nil {
+		return nil, err
+	}
 
 	// WebhookCallbackURL/WebhookHMACSecret: no default, and deliberately NOT
 	// validated as required here (contrast PostgresDSN above) — see this
@@ -285,6 +291,9 @@ func Load(flags Flags) (*Config, error) {
 	}
 	if settleGraceMinutes < 0 {
 		return nil, fmt.Errorf("config: %s: must not be negative, got %d", envSettleGraceMinutes, settleGraceMinutes)
+	}
+	if err := checkFitsDuration(envSettleGraceMinutes, settleGraceMinutes, time.Minute, "minutes"); err != nil {
+		return nil, err
 	}
 
 	webhookCallbackURL := firstNonEmpty(flags.WebhookCallbackURL, os.Getenv(envWebhookCallbackURL), file.WebhookCallbackURL)
@@ -302,6 +311,9 @@ func Load(flags Flags) (*Config, error) {
 	}
 	if ootlePollSeconds < 1 {
 		return nil, fmt.Errorf("config: %s: must be at least 1, got %d", envOotlePollSeconds, ootlePollSeconds)
+	}
+	if err := checkFitsDuration(envOotlePollSeconds, ootlePollSeconds, time.Second, "seconds"); err != nil {
+		return nil, err
 	}
 
 	return &Config{
@@ -340,6 +352,22 @@ func decodeConfigFile(raw []byte, file *fileConfig) error {
 		keys = append(keys, fmt.Sprintf("%q (line %d)", strings.Join(e.Key(), "."), line))
 	}
 	return fmt.Errorf("unknown setting(s) %s: check the spelling against the configuration table in the README", strings.Join(keys, ", "))
+}
+
+// checkFitsDuration returns an error naming env when v units of unit are longer
+// than a Go time.Duration can hold (about 292 years). The gateway turns the
+// invoice TTL, the settle grace period and the Ootle poll interval into a
+// time.Duration, and a larger value would wrap around to a negative one: every
+// invoice would be created already expired, the grace period would end before
+// the invoice did, or the poll loop would panic. This is a technical limit, not a
+// policy choice; a lower, business-sensible maximum is for the project owner to
+// decide.
+func checkFitsDuration(env string, v int, unit time.Duration, unitName string) error {
+	limit := int64(math.MaxInt64 / unit)
+	if int64(v) > limit {
+		return fmt.Errorf("config: %s: must be at most %d %s (about 292 years, the longest time span the gateway can represent), got %d", env, limit, unitName, v)
+	}
+	return nil
 }
 
 // firstNonEmpty returns the first non-empty string in vals, or "" if all are empty.

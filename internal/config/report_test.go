@@ -1,7 +1,9 @@
 package config
 
 import (
+	"math"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -132,6 +134,10 @@ func TestWarnings_SettleGraceTooShortForDepth(t *testing.T) {
 		{30, 60, true}, // about an hour of blocks at the target time
 		{1, 0, true},   // no grace at all
 		{5, 15, false},
+		// A depth whose minutes would overflow saturates instead of wrapping to
+		// a negative figure that even the longest grace period would "cover".
+		{math.MaxInt, 153722867, true},
+		{math.MaxInt / 2, 153722867, true},
 	} {
 		cfg := &Config{ConfirmationDepth: tc.depth, PaymentSettleGraceMinutes: tc.grace}
 		got := cfg.Warnings()
@@ -141,6 +147,9 @@ func TestWarnings_SettleGraceTooShortForDepth(t *testing.T) {
 		}
 		if tc.warn && !strings.Contains(got[0], envSettleGraceMinutes) {
 			t.Errorf("depth %d, grace %d: warning %q does not say what to change", tc.depth, tc.grace, got[0])
+		}
+		if tc.warn && regexp.MustCompile(`-[0-9]`).MatchString(got[0]) {
+			t.Errorf("depth %d, grace %d: warning %q contains a negative figure", tc.depth, tc.grace, got[0])
 		}
 	}
 }
