@@ -234,6 +234,74 @@ func TestStartOotle(t *testing.T) {
 	}
 }
 
+// The gateway issued an Ootle invoice for one account and is restarted against a
+// daemon that serves another. It starts (layer 1 carries on) but says so at once;
+// polls do not count, so the overdue invoice is held open rather than expired as
+// unpaid, and no Ootle invoice is issued. Once the daemon serves the invoice's
+// account again, everything resumes.
+func TestStartOotle_AccountChangedAcrossARestart(t *testing.T) {
+	store, pool := newTestStore(t)
+	watcher := eventwatcher.NewWatcher(store, webhook.NewStore(pool), nil, "", nil).WithExpiryGate(nil, 0, 0, 0)
+	ctx := context.Background()
+
+	// Before the restart: an invoice on account component_ab, now overdue.
+	before := newOotleWallet(&fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}, testOotleNetwork, "", ootle.NativeTariResourceAddress)
+	store.WithChainResolver(invoice.ChainOotle, before.invoiceAddress)
+	inv, _, err := store.CreateOrGetOn(ctx, invoice.ChainOotle, "order-old-account", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE invoices SET expires_at = now() - interval '10 minutes' WHERE id = $1`, inv.ID); err != nil {
+		t.Fatalf("backdate expires_at: %v", err)
+	}
+
+	// After it: the daemon serves component_yy.
+	client := &syncOotleClient{account: ootle.Account{ComponentAddress: "component_yy", Address: testOtherOotleAddress}}
+	logBuf := &syncBuffer{}
+	prevLog := log.Writer()
+	log.SetOutput(logBuf)
+	t.Cleanup(func() { log.SetOutput(prevLog) })
+	pollCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(func() {
+		cancel()
+		time.Sleep(50 * time.Millisecond) // let the poll loop stop before the database closes
+	})
+	cfg := &config.Config{Network: testOotleNetwork, OotleResourceAddress: ootle.NativeTariResourceAddress}
+	health, err := startOotle(pollCtx, client, cfg, 10*time.Millisecond, store, watcher)
+	if err != nil {
+		t.Fatalf("startOotle() error = %v, want the gateway to start", err)
+	}
+	if logs := logBuf.String(); !strings.Contains(logs, "WARNING") || !strings.Contains(logs, inv.ID.String()) {
+		t.Errorf("startup log does not warn about the invoice issued for another account:\n%s", logs)
+	}
+
+	waitFor(t, "three polls", func() bool { n, _ := client.calls(); return n >= 4 })
+	if got := watcher.WalletCheckedAt(invoice.ChainOotle); !got.IsZero() {
+		t.Errorf("WalletCheckedAt = %v, want no counted poll of the wrong account", got)
+	}
+	if n, err := watcher.ExpireDue(ctx); err != nil || n != 0 {
+		t.Errorf("ExpireDue() = %d, %v; want the invoice held", n, err)
+	}
+	if err := health(ctx); err == nil {
+		t.Error("health = nil while the daemon serves the wrong account")
+	}
+	if _, _, err := store.CreateOrGetOn(ctx, invoice.ChainOotle, "order-new", 1000, time.Hour); !errors.Is(err, invoice.ErrAddressUnavailable) {
+		t.Errorf("new Ootle invoice: error = %v, want ErrAddressUnavailable", err)
+	}
+	if _, listed := client.calls(); listed != 0 {
+		t.Errorf("the wrong account's outputs were listed %d time(s)", listed)
+	}
+
+	// The daemon serves the invoice's account again.
+	client.set(func(f *syncOotleClient) {
+		f.account = ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}
+	})
+	waitFor(t, "a complete poll", func() bool { return health(ctx) == nil })
+	if n, err := watcher.ExpireDue(ctx); err != nil || n != 1 {
+		t.Errorf("ExpireDue() = %d, %v; want the unpaid invoice expired once its account is polled", n, err)
+	}
+}
+
 // A wallet daemon on another network stops the gateway before anything is wired.
 func TestStartOotle_WrongNetworkIsFatal(t *testing.T) {
 	client := &syncOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}

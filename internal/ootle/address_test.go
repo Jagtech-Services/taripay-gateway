@@ -121,6 +121,41 @@ func TestAddress_WithDestinationTag(t *testing.T) {
 	}
 }
 
+func TestAddress_SameAccount(t *testing.T) {
+	base, err := ParseAddress(upstreamLocalnetAddress)
+	if err != nil {
+		t.Fatalf("ParseAddress() error = %v", err)
+	}
+	tagged, err := base.WithDestinationTag([]byte("payment-1"))
+	if err != nil {
+		t.Fatalf("WithDestinationTag() error = %v", err)
+	}
+	otherTag, _ := base.WithDestinationTag([]byte("payment-2"))
+	otherAccount := base
+	otherAccount.accountKey[0] ^= 1
+	otherView := base
+	otherView.viewKey[0] ^= 1
+	otherNetwork := base
+	otherNetwork.hrp = "otl_"
+
+	for _, tc := range []struct {
+		name string
+		b    Address
+		want bool
+	}{
+		{"itself", base, true},
+		{"tagged", tagged, true},
+		{"another tag", otherTag, true},
+		{"another account key", otherAccount, false},
+		{"another view key", otherView, false},
+		{"another network", otherNetwork, false},
+	} {
+		if got := tagged.SameAccount(tc.b); got != tc.want {
+			t.Errorf("%s: SameAccount() = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestParseAddress_RejectsBadInput(t *testing.T) {
 	flipped := []byte(upstreamLocalnetAddress)
 	if flipped[20] == 'q' {

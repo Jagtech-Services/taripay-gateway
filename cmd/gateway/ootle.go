@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,6 +36,9 @@ type ootleWallet struct {
 	network         string
 	accountName     string
 	resourceAddress string
+	// openInvoices lists the invoices that are still open (invoice.Store's
+	// ListNonTerminal); nil skips the check it feeds (see account).
+	openInvoices func(ctx context.Context) ([]*invoice.Invoice, error)
 
 	mu      sync.Mutex
 	cached  *ootle.Account
@@ -48,11 +52,31 @@ func newOotleWallet(client ootleWalletClient, network, accountName, resourceAddr
 	return &ootleWallet{client: client, network: network, accountName: accountName, resourceAddress: resourceAddress}
 }
 
+// withOpenInvoices makes the account lookup check the open Ootle invoices listed by
+// list (see account).
+func (o *ootleWallet) withOpenInvoices(list func(ctx context.Context) ([]*invoice.Invoice, error)) *ootleWallet {
+	o.openInvoices = list
+	return o
+}
+
+// errOotleAccountChanged is wrapped by the error account returns when open Ootle
+// invoices were issued for another account than the one the daemon serves.
+var errOotleAccountChanged = errors.New("ootle: the wallet daemon serves a different account from the one open Ootle invoices were issued for")
+
 // account returns the receiving account, asking the wallet daemon if it has not
 // answered successfully before. An account whose address is on another network
 // than the configured one is refused (an error wrapping config.ErrWrongNetwork)
 // and not kept, so every later call asks again and fails the same way until the
 // wallet daemon is fixed.
+//
+// So is an account that open Ootle invoices were not issued for (an error wrapping
+// errOotleAccountChanged): TARIPAY_OOTLE_ACCOUNT changed, or the daemon was
+// recreated with another default account, while the gateway was down. Payments to
+// those invoices go to an account this gateway would not be polling, so polls must
+// not count: the invoices are held open rather than expired as unpaid, no Ootle
+// invoice is issued, every poll logs this error and GET /health reports Ootle down,
+// until the daemon serves that account again or those invoices are cancelled. (A
+// change while the gateway runs is caught by check.)
 func (o *ootleWallet) account(ctx context.Context) (ootle.Account, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -70,8 +94,47 @@ func (o *ootleWallet) account(ctx context.Context) (ootle.Account, error) {
 	if err := config.CheckNetwork("Ootle wallet daemon's account", address.Network(), o.network); err != nil {
 		return ootle.Account{}, fmt.Errorf("ootle: %w", err)
 	}
+	if err := o.checkOpenInvoices(ctx, acct, address); err != nil {
+		return ootle.Account{}, err
+	}
 	o.cached, o.address = &acct, address
 	return acct, nil
+}
+
+// checkOpenInvoices fails if an open Ootle invoice's address is not an address of
+// the account acct (at address). An address that does not parse counts as another
+// account's: nothing shows it is this one's.
+func (o *ootleWallet) checkOpenInvoices(ctx context.Context, acct ootle.Account, address ootle.Address) error {
+	if o.openInvoices == nil {
+		return nil
+	}
+	open, err := o.openInvoices(ctx)
+	if err != nil {
+		return fmt.Errorf("ootle: list open invoices to check the wallet daemon's account against: %w", err)
+	}
+	var stray []*invoice.Invoice
+	for _, inv := range open {
+		if inv.Chain != invoice.ChainOotle {
+			continue
+		}
+		if invAddress, err := ootle.ParseAddress(inv.Address); err != nil || !invAddress.SameAccount(address) {
+			stray = append(stray, inv)
+		}
+	}
+	if len(stray) == 0 {
+		return nil
+	}
+	const listed = 5
+	ids := make([]string, 0, listed)
+	for _, inv := range stray[:min(len(stray), listed)] {
+		ids = append(ids, inv.ID.String())
+	}
+	more := ""
+	if len(stray) > listed {
+		more = fmt.Sprintf(" and %d more", len(stray)-listed)
+	}
+	return fmt.Errorf("%w: it serves account %s (address %s), but %d open Ootle invoice(s) were issued for another account (%s%s; invoice %s pays to %s); payments to them would go to an account this gateway does not watch, so they are held open, not expired, and no Ootle invoices are issued until the daemon serves that account again (check TARIPAY_OOTLE_ACCOUNT and the daemon's default account) or those invoices are cancelled",
+		errOotleAccountChanged, acct.ComponentAddress, acct.Address, len(stray), strings.Join(ids, ", "), more, stray[0].ID, stray[0].Address)
 }
 
 // check runs before every poll (pollOutputs): the wallet daemon must answer, and
@@ -146,19 +209,23 @@ func guardOotleResolver(health ootleHealthFunc, resolve invoice.ResolveAddressFu
 // startOotle turns Ootle (layer 2) invoices on, against the wallet daemon client
 // talks to. It looks the receiving account up once, so the log says which account
 // and address payments go to; a daemon whose account is on another network than
-// cfg.Network is an error, which stops the gateway. A daemon that is not up yet is
-// only logged. It then polls the daemon for payments every pollInterval until ctx
+// cfg.Network is an error, which stops the gateway. A daemon that is not up yet, or
+// that serves another account than the one open Ootle invoices were issued for, is
+// logged, and Ootle invoices are then held open and not issued until it is put
+// right (ootleWallet.account); layer-1 invoices carry on. It then polls the daemon for payments every pollInterval until ctx
 // ends, allowing eventwatcher.DefaultOotleListLag for the daemon to list an output,
 // lets store issue Ootle invoices only while polls are completing, and returns the
 // check GET /health reports as ootle_connected.
 func startOotle(ctx context.Context, client ootleWalletClient, cfg *config.Config, pollInterval time.Duration, store *invoice.Store, watcher *eventwatcher.Watcher) (ootleHealthFunc, error) {
-	wallet := newOotleWallet(client, cfg.Network, cfg.OotleAccount, cfg.OotleResourceAddress)
+	wallet := newOotleWallet(client, cfg.Network, cfg.OotleAccount, cfg.OotleResourceAddress).withOpenInvoices(store.ListNonTerminal)
 	checkCtx, cancel := context.WithTimeout(ctx, ootleCallTimeout)
 	acct, err := wallet.account(checkCtx)
 	cancel()
 	switch {
 	case errors.Is(err, config.ErrWrongNetwork):
 		return nil, err
+	case errors.Is(err, errOotleAccountChanged):
+		log.Printf("gateway: WARNING: %v", err)
 	case err != nil:
 		log.Printf("gateway: WARNING: ootle wallet daemon not reachable yet, ootle invoices will fail until it is: %v", err)
 	default:

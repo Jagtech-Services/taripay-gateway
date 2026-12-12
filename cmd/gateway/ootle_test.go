@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
+
 	"github.com/Jagtech-Services/taripay-gateway/internal/config"
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
 	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
@@ -17,6 +19,10 @@ import (
 // testOotleAddress is the address literal from tari-ootle
 // crates/ootle_address/src/macros.rs.
 const testOotleAddress = "otl_loc_1nsy5c5mfn7jgmg5nm3s3m4vr829tgpeehmymkme6k5wszde6wc7zcfwtyyxwn62tqefqyfyjangalt4zrygzwyf8c6c2jtfqyd8dk0gtwcv5x"
+
+// testOtherOotleAddress is another localnet account's address (account key bytes
+// 0x01-0x20, view key bytes 0x21-0x40).
+const testOtherOotleAddress = "otl_loc_1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwxqergd3c8g7ruszzg3rysjjvfeg9y4zktpd9chnqvfjxv6r2d3h8qun5weu85lr7sqhqhtcx"
 
 // testOotleNetwork is the network testOotleAddress belongs to (its otl_loc_
 // prefix), which these tests configure the wallet for.
@@ -141,6 +147,73 @@ func TestOotleWallet_RefusesAnAccountOnAnotherNetwork(t *testing.T) {
 	none := newOotleWallet(&fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}, "", "", "")
 	if _, err := none.invoiceAddress("pid"); !errors.Is(err, config.ErrWrongNetwork) {
 		t.Errorf("no configured network: error = %v, want ErrWrongNetwork", err)
+	}
+}
+
+// The gateway restarts against a daemon that now serves another account (the
+// configured account name changed, or the daemon was recreated) while Ootle
+// invoices issued for the old account are open. Payments to them go to an account
+// it would not poll, so the new account is refused, with a message that names the
+// invoices and says what to do, until the daemon serves the old account again or
+// those invoices are closed.
+func TestOotleWallet_RefusesAnAccountOpenInvoicesWereNotIssuedFor(t *testing.T) {
+	ctx := context.Background()
+	before := newOotleWallet(&fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}, testOotleNetwork, "", ootle.NativeTariResourceAddress)
+	issued, err := before.invoiceAddress("0d8f7a0e-6f0b-4c53-9d0e-2f1f5f7f1a11")
+	if err != nil {
+		t.Fatalf("invoiceAddress() error = %v", err)
+	}
+	stray := &invoice.Invoice{ID: uuid.New(), Chain: invoice.ChainOotle, Address: issued}
+	open := []*invoice.Invoice{
+		stray,
+		{ID: uuid.New(), Chain: invoice.ChainL1, Address: "a layer-1 address"},
+	}
+	var listErr error
+	listOpen := func(context.Context) ([]*invoice.Invoice, error) { return open, listErr }
+
+	client := &fakeOotleClient{account: ootle.Account{ComponentAddress: "component_yy", Address: testOtherOotleAddress}}
+	after := newOotleWallet(client, testOotleNetwork, "", ootle.NativeTariResourceAddress).withOpenInvoices(listOpen)
+	_, err = after.account(ctx)
+	if !errors.Is(err, errOotleAccountChanged) {
+		t.Fatalf("account() error = %v, want errOotleAccountChanged", err)
+	}
+	for _, want := range []string{stray.ID.String(), "component_yy", issued, "TARIPAY_OOTLE_ACCOUNT", "held open"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+	if _, err := after.pollOutputs(ctx); !errors.Is(err, errOotleAccountChanged) {
+		t.Errorf("pollOutputs() error = %v, want errOotleAccountChanged", err)
+	}
+	if _, err := after.invoiceAddress("pid"); !errors.Is(err, errOotleAccountChanged) {
+		t.Errorf("invoiceAddress() error = %v, want errOotleAccountChanged", err)
+	}
+	if client.listAccount != "" {
+		t.Errorf("outputs of account %q were listed", client.listAccount)
+	}
+	if client.accountCalls != 4 {
+		t.Errorf("GetAccount calls = %d, want 4: a refused account must not be kept", client.accountCalls)
+	}
+
+	// An open invoice whose address cannot be read is not shown to be this
+	// account's either.
+	stray.Address = "not-an-address"
+	if _, err := newOotleWallet(&fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}, testOotleNetwork, "", "").withOpenInvoices(listOpen).account(ctx); !errors.Is(err, errOotleAccountChanged) {
+		t.Errorf("unreadable invoice address: error = %v, want errOotleAccountChanged", err)
+	}
+	stray.Address = issued
+
+	// The open invoices cannot be read: no account is accepted.
+	listErr = errors.New("database down")
+	if _, err := newOotleWallet(&fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}, testOotleNetwork, "", "").withOpenInvoices(listOpen).account(ctx); err == nil {
+		t.Error("account() with the open invoices unreadable: error = nil")
+	}
+	listErr = nil
+
+	// The daemon serves the account the invoices were issued for.
+	same := newOotleWallet(&fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}, testOotleNetwork, "", "").withOpenInvoices(listOpen)
+	if _, err := same.account(ctx); err != nil {
+		t.Errorf("account() for the invoices' own account: error = %v", err)
 	}
 }
 
