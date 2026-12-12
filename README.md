@@ -405,8 +405,10 @@ and can be paid again).
 
   A payment is dated by the block that holds it, so one mined before the deadline is
   on time however late the wallet finds it; if the gateway cannot read that date when
-  the payment's live event arrives, it waits for its next look at the wallet rather
-  than dating the payment from the event. A payment first seen after the deadline
+  the payment's live event arrives after the invoice's `expires_at`, it waits for its
+  next look at the wallet (within two minutes while the invoice is open) rather than
+  dating the payment from the event, whether the invoice is held or kept open by the
+  settle grace period. A payment first seen after the deadline
   does not close a held invoice either: it is recorded, and reported as late or as an
   overpayment, only once the invoice has been decided (for layer 1, at the latest by
   the next look at recently closed invoices). The one-minute margin, the two-minute

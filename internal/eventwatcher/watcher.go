@@ -418,13 +418,21 @@ func (w *Watcher) applyTransaction(ctx context.Context, paymentID, txID, status 
 }
 
 // errHeldForWallet is returned by applyChainTransaction, with nothing recorded,
-// for a transaction first seen after the deadline of an invoice that is still
-// open because expiry is waiting for a wallet check (see walletcheck.go).
-// Recording it would close the invoice before the gateway can know whether it was
-// paid on time. It is not a failure: callers leave the transaction for a later
-// wallet check (a Reconcile pass while the invoice is open, ReconcileClosed or a
-// live event once it is closed, the next Ootle poll) and do not count it against
-// the completeness of the current one, which is what lets the invoice be decided.
+// for a transaction that must wait for a later wallet check:
+//
+//   - one first seen after the deadline of an invoice that is still open because
+//     expiry is waiting for a wallet check (see walletcheck.go). Recording it would
+//     close the invoice before the gateway can know whether it was paid on time;
+//   - with expiry waiting for the wallet, a layer-1 transaction the gateway has no
+//     date for (a live event whose wallet record could not be read) on an open
+//     invoice past its expires_at. Dated now it would count as late for good
+//     (first_seen_at is set once), although it may have been mined before the
+//     deadline; the wallet's record dates it by its block.
+//
+// It is not a failure: callers leave the transaction for a later wallet check (a
+// Reconcile pass while the invoice is open, ReconcileClosed or a live event once it
+// is closed, the next Ootle poll) and do not count it against the completeness of
+// the current one, which is what lets the invoice be decided.
 var errHeldForWallet = errors.New("eventwatcher: invoice is waiting for a wallet check")
 
 // applyChainTransaction is applyTransaction for a payment seen on the given chain,
@@ -433,8 +441,13 @@ var errHeldForWallet = errors.New("eventwatcher: invoice is waiting for a wallet
 // two chains carry different assets, so a payment on one must never settle an
 // invoice issued on the other, even if it quotes that invoice's payment ID.
 //
+// observedAt is when the transaction was first seen (see handleTransaction); zero
+// means the gateway has no date for it but now.
+//
 // A transaction first seen after the deadline of an open invoice that expiry is
-// holding for a wallet check is not recorded: it returns errHeldForWallet.
+// holding for a wallet check is not recorded, nor (with expiry waiting for the
+// wallet) is an undated layer-1 transaction on an open invoice past its
+// expires_at: it returns errHeldForWallet.
 func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, txID, txStatus, status string, amount uint64, observedAt time.Time) ([]*webhook.Delivery, error) {
 	tx, err := w.invoiceStore.Pool().Begin(ctx)
 	if err != nil {
@@ -454,6 +467,15 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 	if inv.Chain != chain {
 		log.Printf("eventwatcher: WRONG CHAIN: a payment on chain %q (tx_id=%s, amount=%d) quotes payment_id %q, which belongs to invoice %s on chain %q — not counted", chain, txID, amount, paymentID, inv.ID, inv.Chain)
 		return nil, nil
+	}
+	if observedAt.IsZero() && chain == invoice.ChainL1 && w.gate.enabled && !isTerminalStatus(inv.Status) && time.Now().After(inv.ExpiresAt) {
+		// Dated now, this transaction would be late for good, whether or not
+		// expiry is holding the invoice (it may be open for the settle grace),
+		// although it may have been mined before the deadline. The next Reconcile
+		// pass, which runs while the invoice is open and which expiry waits for,
+		// records it dated by the wallet's record.
+		log.Printf("eventwatcher: invoice %s is past its expires_at and tx_id=%s has no date from the wallet's records yet; it is left for the next wallet check, which dates it by its block", inv.ID, txID)
+		return nil, errHeldForWallet
 	}
 
 	total, alreadyConfirmed, err := w.invoiceStore.RecordTransactionTx(ctx, tx, inv.ID, txID, amount, txStatus, status, observedAt)
