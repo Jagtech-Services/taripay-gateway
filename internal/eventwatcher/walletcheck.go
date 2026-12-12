@@ -186,6 +186,31 @@ const (
 	problemStuck      = "stuck"
 )
 
+// HealthError is a failure L1CheckOverdue or OotlePollHealth reports for GET
+// /health. Its text says since when and why, with ages and heights that change on
+// every probe; Kind names the reason alone, so a caller that logs repeated failures
+// can tell a new reason (log it at once) from the same one grown older (a repeat).
+type HealthError struct {
+	Kind string
+	Err  error
+}
+
+func (e *HealthError) Error() string { return e.Err.Error() }
+func (e *HealthError) Unwrap() error { return e.Err }
+
+// Kinds of health failure (HealthError.Kind) besides the layer-1 problem kinds
+// above.
+const (
+	healthL1NoCheckYet    = "no check yet"
+	healthL1Settling      = "settling after a problem"
+	healthL1NoCheck       = "waiting for a complete check"
+	healthL1OneMoreCheck  = "waiting for one more check"
+	healthL1NoNewBlock    = "waiting for a new block"
+	healthOotleNoPollYet  = "no complete poll yet"
+	healthOotleStale      = "polls stale"
+	healthOotleNotCounted = "polls not counting"
+)
+
 // walletView records how current the gateway's view of one chain's wallet is.
 type walletView struct {
 	mu sync.Mutex
@@ -209,6 +234,7 @@ type walletView struct {
 	riseSeen     time.Time // ...and the pass that saw it; zero when none is waiting
 	creditedAt   time.Time // start of the pass that last moved checkedAt
 	problem      string    // why the latest pass did not count; "" when it was healthy
+	problemKind  string    // its kind (problemIncomplete and so on)
 	announced    string    // kind of the problem last logged; "" when none is outstanding
 
 	// Ootle only.
@@ -363,7 +389,7 @@ func (w *Watcher) noteL1Pass(start time.Time, status WalletStatus, known bool, p
 		return
 	}
 
-	v.problem = ""
+	v.problem, v.problemKind = "", ""
 	if v.healthySince.IsZero() {
 		v.healthySince = start
 	}
@@ -431,7 +457,7 @@ func catchUpAllowance(elapsed time.Duration) uint64 {
 // and a rise waiting to be confirmed is dropped. It logs the problem when it
 // starts and when its kind changes. Called with v.mu held.
 func (w *Watcher) l1Problem(v *walletView, kind, problem string) {
-	v.problem = problem
+	v.problem, v.problemKind = problem, kind
 	v.healthySince = time.Time{}
 	v.riseSeen = time.Time{}
 	if !w.gate.enabled {
@@ -462,21 +488,22 @@ func (w *Watcher) l1Credit(v *walletView, start, upTo time.Time) {
 }
 
 // l1Waiting says what the layer-1 view is waiting for before its checks count
-// again, for the log and GET /health. Called with v.mu held.
-func (w *Watcher) l1Waiting(v *walletView) string {
+// again, for the log and GET /health, and what kind of wait that is
+// (HealthError.Kind). Called with v.mu held.
+func (w *Watcher) l1Waiting(v *walletView) (waiting, kind string) {
 	switch {
 	case v.problem != "":
-		return v.problem
+		return v.problem, v.problemKind
 	case v.lastPass.IsZero():
-		return "no wallet check has run yet"
+		return "no wallet check has run yet", healthL1NoCheckYet
 	case !v.healthySince.IsZero() && v.lastPass.Before(v.healthySince.Add(w.gate.recoveryDelay)):
-		return fmt.Sprintf("the wallet has looked healthy since %s; its checks count once it has for %s", v.healthySince.UTC().Format(time.RFC3339), w.gate.recoveryDelay)
+		return fmt.Sprintf("the wallet has looked healthy since %s; its checks count once it has for %s", v.healthySince.UTC().Format(time.RFC3339), w.gate.recoveryDelay), healthL1Settling
 	case v.readAt.IsZero() || w.gate.staleAfter <= 0:
-		return "waiting for a complete wallet check"
+		return "waiting for a complete wallet check", healthL1NoCheck
 	case !v.riseSeen.IsZero():
-		return fmt.Sprintf("the wallet took in a new block (it is at block %d); waiting for one more check", v.height)
+		return fmt.Sprintf("the wallet took in a new block (it is at block %d); waiting for one more check", v.height), healthL1OneMoreCheck
 	default:
-		return fmt.Sprintf("waiting for the wallet to take in a new block (it has been at block %d since %s)", v.height, v.heightSince.UTC().Format(time.RFC3339))
+		return fmt.Sprintf("waiting for the wallet to take in a new block (it has been at block %d since %s)", v.height, v.heightSince.UTC().Format(time.RFC3339)), healthL1NoNewBlock
 	}
 }
 
@@ -484,7 +511,8 @@ func (w *Watcher) l1Waiting(v *walletView) string {
 // counted for expiry for longer than walletCheckOverdueFactor times the
 // stuck-height limit, counting from the gateway's first check if none has. While
 // that is so, layer-1 invoices past their deadline are held open and new layer-1
-// payments may be going unseen, and the error says since when and why. It is nil
+// payments may be going unseen, and the error (a *HealthError whose Kind is the
+// reason the checks are not counting) says since when and why. It is nil
 // before the first check, and always when the expiry gate or its height checks
 // are off.
 func (w *Watcher) L1CheckOverdue(now time.Time) error {
@@ -505,7 +533,8 @@ func (w *Watcher) L1CheckOverdue(now time.Time) error {
 	if !v.checkedAt.IsZero() {
 		checked = "the last counted up to " + v.checkedAt.UTC().Format(time.RFC3339)
 	}
-	return fmt.Errorf("no layer-1 wallet check has counted for expiry since %s (%s ago; %s): %s", since.UTC().Format(time.RFC3339), now.Sub(since).Round(time.Second), checked, w.l1Waiting(v))
+	waiting, kind := w.l1Waiting(v)
+	return &HealthError{Kind: kind, Err: fmt.Errorf("no layer-1 wallet check has counted for expiry since %s (%s ago; %s): %s", since.UTC().Format(time.RFC3339), now.Sub(since).Round(time.Second), checked, waiting)}
 }
 
 // WithOotleListLag tells the watcher how long the Ootle wallet daemon may take to
@@ -538,20 +567,21 @@ func (w *Watcher) OotleListLag() time.Duration {
 // And if complete polls have stopped counting because the daemon keeps failing
 // before it has answered for the list lag (WithOotleListLag), they must not have
 // been doing so for longer than staleAfter plus the list lag: overdue Ootle
-// invoices are held open all that time, which must not look healthy.
+// invoices are held open all that time, which must not look healthy. A failure is
+// a *HealthError, whose Kind says which of these it is.
 func (w *Watcher) OotlePollHealth(now time.Time, staleAfter time.Duration) error {
 	v := &w.ootleView
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.completedAt.IsZero() {
-		return errors.New("ootle: no complete poll of the Ootle wallet daemon yet")
+		return &HealthError{Kind: healthOotleNoPollYet, Err: errors.New("ootle: no complete poll of the Ootle wallet daemon yet")}
 	}
 	if age := now.Sub(v.completedAt); age > staleAfter {
-		return fmt.Errorf("ootle: no complete poll of the Ootle wallet daemon since %s (%s ago)", v.completedAt.UTC().Format(time.RFC3339), age.Round(time.Second))
+		return &HealthError{Kind: healthOotleStale, Err: fmt.Errorf("ootle: no complete poll of the Ootle wallet daemon since %s (%s ago)", v.completedAt.UTC().Format(time.RFC3339), age.Round(time.Second))}
 	}
 	if !v.uncountedSince.IsZero() {
 		if age := now.Sub(v.uncountedSince); age > staleAfter+v.listLag {
-			return fmt.Errorf("ootle: Ootle polls have not counted since %s (%s ago): the wallet daemon keeps failing before it has answered for %s in a row, so Ootle invoices past their deadline are held open", v.uncountedSince.UTC().Format(time.RFC3339), age.Round(time.Second), v.listLag)
+			return &HealthError{Kind: healthOotleNotCounted, Err: fmt.Errorf("ootle: Ootle polls have not counted since %s (%s ago): the wallet daemon keeps failing before it has answered for %s in a row, so Ootle invoices past their deadline are held open", v.uncountedSince.UTC().Format(time.RFC3339), age.Round(time.Second), v.listLag)}
 		}
 	}
 	return nil
@@ -591,7 +621,8 @@ func (w *Watcher) waitingFor(chain string) string {
 	v := &w.l1View
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return w.l1Waiting(v)
+	waiting, _ := w.l1Waiting(v)
+	return waiting
 }
 
 // ootleWaiting says what the Ootle view is waiting for before a held invoice can

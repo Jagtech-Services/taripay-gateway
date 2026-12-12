@@ -100,7 +100,7 @@ test suite at a throwaway database.
 | `POST /invoice` | `Authorization: Bearer <API token>` | Create an invoice for an order, or get back the order's open invoice. |
 | `POST /invoice/{id}/cancel` | `Authorization: Bearer <API token>` | Cancel an invoice no payment has been seen for. Cancelling an invoice that is already cancelled succeeds again, so the call is safe to repeat. |
 | `GET /invoice/{id}` | none (the id is an unguessable UUID) | Read an invoice's status and amounts. |
-| `GET /health` | none | `200` when the layer-1 wallet and the database are reachable, a layer-1 wallet check has counted for expiry in the last 40 minutes (see [Expiry waits for the wallet](#invoice-lifecycle-and-webhook-events)) and (if Ootle invoices are enabled) the gateway has recently completed a poll of the Ootle wallet daemon and its polls have not stopped counting, or (if they are not) no Ootle invoice from a run that had them is still open (see [Ootle (layer 2) invoices](#ootle-layer-2-invoices)), otherwise `503`. The body says which: `wallet_connected`, `db_connected`, `wallet_checked`, `ootle_connected`. The wallet and database are checked at the same time, each with a 3-second limit; the layer-1 check and Ootle answers come from the gateway's own last checks, so the probe never waits on them. A `503` for `wallet_checked` alone means the wallet answers but is not seeing new blocks (stuck, catching up, or a network without blocks) and layer-1 invoices past their deadline are being held open. |
+| `GET /health` | none | `200` when the layer-1 wallet and the database are reachable, a layer-1 wallet check has counted for expiry in the last 40 minutes (see [Expiry waits for the wallet](#invoice-lifecycle-and-webhook-events)) and (if Ootle invoices are enabled) the gateway has recently completed a poll of the Ootle wallet daemon and its polls have not stopped counting, or (if they are not) no Ootle invoice from a run that had them is still open (see [Ootle (layer 2) invoices](#ootle-layer-2-invoices)), otherwise `503`. The body says which: `wallet_connected`, `db_connected`, `wallet_checked`, `ootle_connected`. The wallet and database are checked at the same time, each with a 3-second limit; the layer-1 check and Ootle answers come from the gateway's own last checks, so the probe never waits on them. A `503` for `wallet_checked` alone means the wallet answers but is not seeing new blocks (stuck, catching up, or a network without blocks), or its checks keep failing (see the log), and layer-1 invoices past their deadline are being held open. |
 
 The API token is `TARIPAY_API_AUTH_TOKEN` (or `api_auth_token` in the config file); like
 the other secrets it has no CLI flag. **If it is not set, both `POST` endpoints are disabled and
@@ -379,7 +379,10 @@ and can be paid again).
   about every invoice. A failing check, like a failing Ootle poll or `GET /health`
   dependency, is logged when it starts failing, when the failure changes and every 10
   minutes while it lasts (with a count of the repeats in between), and once more when
-  it succeeds again; the 10 minutes is provisional.
+  it succeeds again; the 10 minutes is provisional. For `wallet_checked` and
+  `ootle_connected`, whose messages say how long the failure has lasted, "changes"
+  means the reason changes (for example from a stuck wallet to one catching up, or
+  from polls failing to polls not counting), not just the time in the message.
 - **On time** means the payment was first *seen* at or before the invoice's
   `expires_at`. It does not have to be confirmed by then.
 - An invoice not paid in full is closed as `expired` once `expires_at` passes. If an

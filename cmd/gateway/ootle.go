@@ -214,9 +214,9 @@ func ootleOff(ctx context.Context, listOpen func(ctx context.Context) ([]*invoic
 		open, err := openOotleInvoices(ctx, listOpen)
 		switch {
 		case err != nil:
-			return fmt.Errorf("ootle: %s, and the open invoices could not be listed to check for Ootle ones: %w", disabled, err)
+			return &eventwatcher.HealthError{Kind: "off, open invoices unreadable", Err: fmt.Errorf("ootle: %s, and the open invoices could not be listed to check for Ootle ones: %w", disabled, err)}
 		case len(open) > 0:
-			return ootleOffError(open)
+			return &eventwatcher.HealthError{Kind: "off, Ootle invoices open", Err: ootleOffError(open)}
 		}
 		if closed.CompareAndSwap(false, true) {
 			log.Printf("gateway: no Ootle invoice is open any more; with Ootle not configured, GET /health no longer reports it")

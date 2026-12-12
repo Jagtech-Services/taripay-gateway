@@ -2,7 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"log"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"sync"
@@ -15,9 +19,11 @@ import (
 // fakeLayer1 is the layer-1 watcher as startLayer1Checks drives it: it counts
 // calls, and its event stream stays open until the context ends.
 type fakeLayer1 struct {
-	mu     sync.Mutex
-	calls  map[string]int
-	sinces []time.Time
+	mu    sync.Mutex
+	calls map[string]int
+	// reconcileErr, if set, is what every Reconcile returns.
+	reconcileErr error
+	sinces       []time.Time
 	// atFirstRun is what had been called when the stream was first opened.
 	atFirstRun map[string]int
 }
@@ -54,7 +60,9 @@ func (f *fakeLayer1) Run(ctx context.Context) error {
 
 func (f *fakeLayer1) Reconcile(context.Context, eventwatcher.GetCompletedByPaymentIDFunc) (int, error) {
 	f.note("reconcile")
-	return 0, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return 0, f.reconcileErr
 }
 
 func (f *fakeLayer1) ReconcileClosed(_ context.Context, _ eventwatcher.GetCompletedByPaymentIDFunc, since time.Time) (int, error) {
@@ -133,6 +141,38 @@ func TestStartLayer1Checks_RunsEveryCheckOnItsTimerAndStopsOnCancel(t *testing.T
 		if since.Before(started.Add(-window)) || since.After(stopped.Add(-window)) {
 			t.Errorf("look-back since %v, want the look-back window (%s) before the call", since, window)
 		}
+	}
+}
+
+// The stream's catch-up and the periodic timer run the same wallet check and share
+// its failureLog: a wallet check that keeps failing the same way is logged once
+// between them, not once per caller.
+func TestStartLayer1Checks_WalletCheckFailuresShareOneLog(t *testing.T) {
+	logged := &syncBuffer{}
+	prevLog := log.Writer()
+	log.SetOutput(logged)
+	t.Cleanup(func() { log.SetOutput(prevLog) })
+	f := newFakeLayer1()
+	f.reconcileErr = errors.New("eventwatcher: reconcile incomplete: could not read the wallet's state: connection refused")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	schedule := layer1Schedule{
+		reconcileEvery: 2 * time.Millisecond,
+		lookBackEvery:  time.Hour,
+		lookBackWindow: time.Hour,
+		confirmEvery:   time.Hour,
+		backoff:        eventWatcherBackoff{initial: time.Millisecond, max: time.Millisecond, healthyRun: time.Hour},
+	}
+	wait := startLayer1Checks(ctx, f, nil, schedule)
+	for deadline := time.Now().Add(5 * time.Second); f.counts()["reconcile"] < 4; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("after 5s: calls %v; want the wallet check at least 4 times", f.counts())
+		}
+	}
+	cancel()
+	wait()
+	if n := strings.Count(logged.String(), "gateway: wallet check: "); n != 1 {
+		t.Errorf("%d wallet check line(s) over %d failing checks (catch-up and timer), want 1:\n%s", n, f.counts()["reconcile"], logged)
 	}
 }
 
@@ -238,5 +278,36 @@ func TestEventWatcherBackoff_RestartWait(t *testing.T) {
 	wait, next := b.restartWait(backoff, eventWatcherHealthyRun)
 	if wait != eventWatcherInitialBackoff || next != 2*eventWatcherInitialBackoff {
 		t.Errorf("after a healthy run: wait %s then %s, want %s then %s", wait, next, eventWatcherInitialBackoff, 2*eventWatcherInitialBackoff)
+	}
+}
+
+// The handler main serves reports the expiry gate's two "held" signals in GET
+// /health: wallet_checked (the watcher's layer-1 checks) and ootle_connected (the
+// Ootle health check it is given). A wiring that dropped either would turn /health
+// back to 200 while invoices are held indefinitely.
+func TestGatewayHandler_ReportsTheExpiryGateInHealth(t *testing.T) {
+	captureLog(t)
+	watcher := eventwatcher.NewWatcher(nil, nil, nil, "", nil).
+		WithExpiryGate(nil, eventwatcher.DefaultWalletCheckMargin, eventwatcher.DefaultWalletStaleAfter, eventwatcher.DefaultWalletRecoveryDelay)
+	ootleDown := func(context.Context) error {
+		return errors.New("ootle: no complete poll of the Ootle wallet daemon yet")
+	}
+	srv := httptest.NewServer(gatewayHandler(nil, 30*time.Minute, nil, fakeWalletConnectivityOnline, ootleDown, watcher, "test", testAPIToken))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/health")
+	if err != nil {
+		t.Fatalf("GET /health: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var fields map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&fields); err != nil {
+		t.Fatalf("decode /health: %v", err)
+	}
+	if got, present := fields["wallet_checked"]; !present || got != true {
+		t.Errorf("wallet_checked = %v (present %v), want true: the watcher's layer-1 check is not wired in", got, present)
+	}
+	if got, present := fields["ootle_connected"]; !present || got != false {
+		t.Errorf("ootle_connected = %v (present %v), want false: the Ootle health check is not wired in", got, present)
 	}
 }
