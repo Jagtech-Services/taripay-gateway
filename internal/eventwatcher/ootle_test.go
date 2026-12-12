@@ -1,13 +1,19 @@
 package eventwatcher
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log"
+	"math"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
 	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
@@ -53,6 +59,41 @@ type walletOutputs struct {
 }
 
 func (w *walletOutputs) list(context.Context) ([]ootle.Output, error) { return w.outputs, w.err }
+
+// lockedBuffer is a bytes.Buffer the logger and a test can share.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *lockedBuffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len()
+}
+
+// captureLog sends the standard logger's output to a buffer for the rest of the
+// test.
+func captureLog(t *testing.T) *lockedBuffer {
+	t.Helper()
+	buf := &lockedBuffer{}
+	prev := log.Writer()
+	log.SetOutput(buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return buf
+}
 
 func mustPoll(t *testing.T, p *OotlePoller, wantApplied int) {
 	t.Helper()
@@ -241,6 +282,135 @@ func TestOotlePoll_IgnoresWhatIsNotAnInvoicePayment(t *testing.T) {
 		t.Errorf("Status = %q, received = %d; want pending, 0", got.Status, got.AmountReceivedUTari)
 	}
 	wantWebhooks()
+}
+
+// An output the ledger can never record (here its value, or the invoice's total with
+// it, is beyond the BIGINT column: possible with a high-decimal resource, since
+// Ootle outputs are 64-bit) is logged and skipped. It must not leave every later
+// poll incomplete, which would hold every overdue Ootle invoice open, refuse new
+// ones and report Ootle down for ever.
+func TestOotlePoll_OutputThatCanNeverBeRecordedDoesNotBlockPolls(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		outputs func(paymentID string) []ootle.Output
+	}{
+		{"value beyond BIGINT", func(paymentID string) []ootle.Output {
+			return []ootle.Output{out("utxo-huge", uint64(math.MaxInt64)+1, paymentID, ootle.OutputStatusUnspent, true)}
+		}},
+		{"total beyond BIGINT", func(paymentID string) []ootle.Output {
+			half := uint64(math.MaxInt64)/2 + 1
+			return []ootle.Output{
+				out("utxo-half-1", half, paymentID, ootle.OutputStatusUnspent, true),
+				out("utxo-half-2", half, paymentID, ootle.OutputStatusUnspent, true),
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, w, _ := ootleStores(t)
+			w.WithExpiryGate(nil, 0, 0, 0)
+			target := ootleInvoice(t, store, "order-poison-target", 1000)
+			other := ootleInvoice(t, store, "order-poison-other", 1000)
+			makeOverdue(t, store, other)
+			wallet := &walletOutputs{outputs: tc.outputs(target.PaymentID)}
+			p := w.NewOotlePoller(wallet.list)
+			logBuf := captureLog(t)
+
+			for i := 0; i < 2; i++ {
+				if _, err := p.Poll(context.Background()); err != nil {
+					t.Fatalf("Poll() #%d error = %v, want a complete poll", i+1, err)
+				}
+			}
+			if w.WalletCheckedAt(invoice.ChainOotle).IsZero() {
+				t.Fatalf("the polls did not count as complete")
+			}
+			if !strings.Contains(logBuf.String(), "NEEDS MANUAL REVIEW") || !strings.Contains(logBuf.String(), target.PaymentID) {
+				t.Errorf("log %q does not flag the output for manual review", logBuf.String())
+			}
+			if n := strings.Count(logBuf.String(), "NEEDS MANUAL REVIEW"); n != 1 {
+				t.Errorf("the output was reported %d times over two polls, want once", n)
+			}
+			// Other Ootle invoices are not held because of it.
+			mustExpire(t, w, 1)
+			if got := mustInvoice(t, store, other.ID); got.Status != invoice.StatusExpired {
+				t.Errorf("other invoice status %q, want expired", got.Status)
+			}
+		})
+	}
+}
+
+// A database that refuses a write is not a poisoned output: the poll is incomplete,
+// does not count as a look at the wallet for the expiry sweep, and does not move the
+// date new outputs are given, so the on-time payment confirms once the write works.
+func TestOotlePoll_RecordFailureIsNotACompletePoll(t *testing.T) {
+	store, w, wantWebhooks := ootleStores(t)
+	w.WithExpiryGate(nil, 0, 0, 0)
+	inv := ootleInvoice(t, store, "order-ootle-db-refused", 1000)
+	wallet := &walletOutputs{}
+	p := w.NewOotlePoller(wallet.list)
+	ctx := context.Background()
+
+	mustPoll(t, p, 0) // complete, before the deadline
+	before := w.WalletCheckedAt(invoice.ChainOotle)
+	if before.IsZero() {
+		t.Fatalf("a complete poll was not recorded")
+	}
+	// The deadline falls just after that poll started; the next poll starts after
+	// it. Both times come from this process's clock.
+	setExpiresAt(t, store, inv, before.Add(time.Millisecond))
+	time.Sleep(5 * time.Millisecond)
+
+	pool := store.Pool()
+	if _, err := pool.Exec(ctx, `ALTER TABLE invoice_transactions RENAME TO invoice_transactions_away`); err != nil {
+		t.Fatalf("hide ledger table: %v", err)
+	}
+	restored := false
+	restore := func() {
+		if !restored {
+			restored = true
+			if _, err := pool.Exec(ctx, `ALTER TABLE invoice_transactions_away RENAME TO invoice_transactions`); err != nil {
+				t.Fatalf("restore ledger table: %v", err)
+			}
+		}
+	}
+	t.Cleanup(restore)
+
+	// The customer's on-time payment is listed by a poll that cannot record it.
+	wallet.outputs = []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}
+	if _, err := p.Poll(ctx); err == nil {
+		t.Errorf("Poll() while the ledger is unavailable: error = nil, want an incomplete poll")
+	}
+	if got := w.WalletCheckedAt(invoice.ChainOotle); !got.Equal(before) {
+		t.Errorf("WalletCheckedAt = %v after a poll that could not record an output, want %v", got, before)
+	}
+	restore()
+
+	mustExpire(t, w, 0)
+	mustPoll(t, p, 1)
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {
+		t.Errorf("status %q, want confirmed (the payment may have been on time)", got.Status)
+	}
+	wantWebhooks(EventPaymentConfirmed)
+}
+
+func TestNeverRecordable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"invalid transaction", fmt.Errorf("record: %w", invoice.ErrInvalidTransaction), true},
+		{"numeric value out of range", fmt.Errorf("record: %w", &pgconn.PgError{Code: "22003"}), true},
+		{"text the database cannot store", fmt.Errorf("record: %w", &pgconn.PgError{Code: "22021"}), true},
+		{"missing table", fmt.Errorf("record: %w", &pgconn.PgError{Code: "42P01"}), false},
+		{"connection failure", fmt.Errorf("record: %w", &pgconn.PgError{Code: "08006"}), false},
+		{"serialization failure", fmt.Errorf("record: %w", &pgconn.PgError{Code: "40001"}), false},
+		{"timeout", context.DeadlineExceeded, false},
+		{"other", errors.New("begin tx: connection refused"), false},
+	} {
+		if got := neverRecordable(tc.err); got != tc.want {
+			t.Errorf("%s: neverRecordable() = %t, want %t", tc.name, got, tc.want)
+		}
+	}
 }
 
 func TestOotlePoll_ListFailureIsReported(t *testing.T) {

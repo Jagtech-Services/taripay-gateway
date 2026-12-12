@@ -265,6 +265,12 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
   merchant's address without the tag (or by a wallet that drops it) arrives in the
   wallet but is not attributed to any invoice.
 - A payment only counts towards an invoice on its own chain.
+- An output the gateway can never record is logged with `NEEDS MANUAL REVIEW` and
+  skipped: it does not count towards its invoice, and it does not stop polls
+  completing. In practice that is an output whose value, alone or added to what the
+  invoice has already received, is more than 9223372036854775807 of the resource's
+  smallest unit, which only a resource with many decimals allows. A database that is
+  down or refusing writes is different: polls do not complete until it is back.
 - The wallet daemon does not report when an output arrived. An output first seen by a
   poll is dated from the start of the last poll that completed before it, the earliest
   it can have arrived, so a payment made on time while polls were failing still counts
