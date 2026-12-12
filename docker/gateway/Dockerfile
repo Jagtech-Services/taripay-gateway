@@ -46,12 +46,16 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/healthcheck ./cmd/healthcheck
 
 # Runtime image: distroless static, running as the non-root user. The gateway
-# makes outbound HTTPS calls to deliver webhooks, and may reach the Ootle wallet
-# daemon over HTTPS. Verifying those certificates needs the system CA bundle,
-# which the distroless static image includes and "scratch" does not. Wallet gRPC
-# over TLS does not use that bundle: it trusts only the CA file named by
-# TARIPAY_WALLET_GRPC_TLS_CA_FILE (internal/walletconn), which must be mounted
-# into the container.
+# makes outbound HTTPS calls to deliver webhooks, and can use TLS for the Ootle
+# wallet daemon's JSON-RPC (an https:// URL) and for Postgres (the DSN's
+# sslmode). Verifying those certificates needs the system CA bundle, which the
+# distroless static image includes and "scratch" does not.
+#
+# The layer-1 wallet's gRPC connection does not use that bundle. It is plaintext
+# unless TARIPAY_WALLET_GRPC_TLS_CA_FILE is set, and then it trusts only that CA
+# file (internal/walletconn), which must be mounted into the container. Without
+# TLS, keep the console wallet on the same host as the gateway or on a private
+# network, never across the internet.
 FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=builder /out/gateway /usr/local/bin/gateway

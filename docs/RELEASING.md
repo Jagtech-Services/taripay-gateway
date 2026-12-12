@@ -23,9 +23,21 @@ is merged.
 
 ## How a release happens
 
-1. Changes are merged into `main` through pull requests whose titles (and so whose
-   squashed commits) follow Conventional Commits, for example
-   `fix(webhook): retry after a timeout`.
+1. Changes are merged into `main` through pull requests, and every commit that lands on
+   `main` must follow Conventional Commits, for example
+   `fix(webhook): retry after a timeout`. Release Please reads the commits on `main`,
+   not pull request titles, so what counts depends on how the pull request is merged:
+   - With "Rebase and merge", the method this repository normally uses, every commit in
+     the pull request lands on `main` as it is. Each of those commits needs a
+     Conventional Commit message; the pull request's title is not used.
+   - With "Squash and merge", the pull request becomes one commit. The repository's
+     `squash_merge_commit_title` setting is `COMMIT_OR_PR_TITLE`, so GitHub takes that
+     commit's title from the commit itself when the pull request has only one commit,
+     and from the pull request's title when it has more. Check the title in GitHub's
+     merge dialog before confirming the merge.
+
+   A commit whose message does not follow Conventional Commits is skipped without any
+   warning: it does not change the version and does not appear in the changelog.
 2. Every push to `main` runs the Release Please workflow. If there are changes worth
    releasing since the last release, it opens a release pull request, titled for example
    `chore(main): release 0.1.0`, or updates the one that is already open. The pull
@@ -107,13 +119,21 @@ Release-As: 1.0.0
    To change how a merged pull request appears in the changelog, edit that pull
    request's description (not the release pull request's) and add a block like the one
    below. Release Please uses it instead of the commit message the next time it runs.
-   This works for pull requests that were merged with "Squash and merge".
 
    ```text
    BEGIN_COMMIT_OVERRIDE
    fix(webhook): retry a delivery after a timeout
    END_COMMIT_OVERRIDE
    ```
+
+   Use this only on a pull request that was merged with "Squash and merge", which left
+   a single commit on `main`. Release Please applies the override to every commit that
+   belongs to the pull request, so on a pull request merged with "Rebase and merge" it
+   replaces each of its commits with the same entry, and that entry appears in the
+   changelog once per commit. The commits of a rebase-merged pull request cannot be
+   reworded once they are on `main`, so correct their changelog entries by editing
+   `CHANGELOG.md` in an ordinary pull request after the release, and edit the GitHub
+   release's notes to match.
 
 2. **Approve and merge it.** `main` requires one approving review and a linear history,
    so merge with "Squash and merge" or "Rebase and merge". The pull request is opened
@@ -141,8 +161,11 @@ older one.
 ### When publishing fails
 
 The GitHub release and its tag exist as soon as the `release-please` job succeeds, even
-if publishing the image fails afterwards. Fix the cause (often a package permission, see
-below), then publish the image in one of two ways:
+if publishing the image fails afterwards. Publishing also stops, before anything is
+pushed, if GitHub's API fails while the job checks the release and works out whether it
+is the latest one; in that case nothing needs fixing, so just publish again. Otherwise
+fix the cause (often a package permission, see below), then publish the image in one of
+two ways:
 
 - On the failed Release Please run, choose "Re-run failed jobs". This repeats
   `publish-image` for the same tag. GitHub only allows re-runs for 30 days.
