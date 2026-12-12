@@ -99,9 +99,11 @@ The README describes the [invoice API](../README.md#invoice-api) and the
 
 ## Prerequisites
 
-- A Linux server with Docker Engine and the Docker Compose plugin (the `docker compose`
-  command). The example file uses the long form of `env_file`, which needs Docker
-  Compose 2.24 or later. It was checked with Docker Compose v5.3.0.
+- A Linux server with Docker Engine 28.0.1 or later and the Docker Compose plugin (the
+  `docker compose` command). See
+  [Why the Docker Engine version matters](#why-the-docker-engine-version-matters). The
+  example file uses the long form of `env_file`, which needs Docker Compose 2.24 or
+  later. It was checked with Docker Engine 29.6.1 and Docker Compose v5.3.0.
 - A server used for nothing else. Any user or program on the server can reach the
   wallets' ports and read the secrets, so treat the whole server as part of the wallet.
 - Git, to fetch this repository. Building the image downloads base images and Go
@@ -118,6 +120,26 @@ The README describes the [invoice API](../README.md#invoice-api) and the
 The gateway is one program and reads the same settings outside Docker, but this guide
 only covers Docker Compose. The one difference that matters outside Docker is the
 listening address: see [Keep the gateway's port private](#keep-the-gateways-port-private).
+
+### Why the Docker Engine version matters
+
+This guide keeps the wallets private by never publishing their ports. On an older
+engine that is not enough. Docker's announcement of Docker Engine 28.0 says that
+before 28.0, on Linux with iptables, another machine on the same local network could
+reach a container's unpublished ports by routing to the container's address, if the
+server forwarded such traffic (IP forwarding on, and a firewall `FORWARD` policy of
+`ACCEPT`). Engine 28.0 drops that traffic, and Docker recommends 28.0.1 or later.
+On an older engine the layer-1 wallet's unauthenticated gRPC port could be reachable
+by your neighbours on the network, even with every step of this guide followed.
+
+Check the version on the server. It must print 28.0.1 or later:
+
+```sh
+docker version --format '{{.Server.Version}}'
+```
+
+Do not switch this protection off: leave out the daemon option `ip-forward-no-drop`
+and the network option `com.docker.network.bridge.gateway_mode_ipv4=nat-unprotected`.
 
 ## Configuration
 
@@ -181,8 +203,8 @@ Payment rules. None of the three has a command-line flag:
 | Environment variable | Flag | Config-file key | Default | Required? |
 |---|---|---|---|---|
 | `TARIPAY_CONFIRMATION_DEPTH` | - | `confirmation_depth` | `10` | No. Confirmations a layer-1 payment needs. Minimum 1. |
-| `TARIPAY_INVOICE_TTL_MINUTES` | - | `invoice_ttl_minutes` | `30` | No. Minutes a customer has to send a payment. |
-| `TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES` | - | `payment_settle_grace_minutes` | `60` | No. Extra minutes an invoice stays open while an on-time payment waits for confirmations. `0` turns it off. |
+| `TARIPAY_INVOICE_TTL_MINUTES` | - | `invoice_ttl_minutes` | `30` | No. Minutes until a payment must have been seen by the merchant's wallet. That is later than when it was sent: see [When a payment is on time](#when-a-payment-is-on-time). |
+| `TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES` | - | `payment_settle_grace_minutes` | `60` | No. Extra minutes an invoice stays open while a payment seen in time waits for confirmations. `0` turns it off. |
 
 Some of the project's notes mention `-confirmation-depth` and `-invoice-ttl-minutes`
 flags. The gateway does not have them: given either, it prints
@@ -223,6 +245,29 @@ Things to know about the values:
 - The defaults for confirmation depth (10), invoice lifetime (30 minutes), grace period
   (60 minutes) and Ootle poll interval (15 seconds) were set by the project owner on
   2026-12-11. Review them against your own risk before go-live.
+
+### When a payment is on time
+
+The invoice lifetime is the time until a payment must have been **seen**, not the time
+a customer has to send it. A payment the gateway sees after the deadline does not
+count: the invoice is closed as `expired`, and the payment is reported to the store as
+`payment.late`. The README gives the rule under
+[Invoice lifecycle and webhook events](../README.md#invoice-lifecycle-and-webhook-events).
+
+- **Layer 1.** The merchant's wallet sees a payment only once it is mined and the
+  wallet has scanned that block, so usually a block or more after it was sent. Tested
+  on Esmeralda: payments were seen within about 40 seconds of being sent. Mainnet's
+  target block time is two minutes, so expect it to take longer there. In practice the
+  payment has to be mined, and reported by the wallet to the gateway, before the
+  deadline.
+- **Ootle.** A payment is seen at the gateway's first poll after the transfer is
+  committed, every 15 seconds by default. Tested: Ootle payments were confirmed 40 to
+  70 seconds after they were sent.
+
+So a customer who pays in the last minutes can miss the deadline. Tell customers to pay
+well before it, and choose a lifetime that leaves room for that. The grace period does
+not help a payment seen too late. It only gives a payment that was seen in time longer
+to reach its confirmations.
 
 ### Secrets
 
@@ -769,7 +814,8 @@ docker compose ps
 Tested: Postgres, the layer-1 wallet and the Ootle wallet daemon were each stopped and
 restarted while the gateway kept running. Each time the gateway recovered by itself,
 without a restart. During the layer-1 wallet and Postgres outages, `GET /health`
-answered `503`.
+answered `503`. After a Postgres outage, still restart the gateway: see the Postgres
+point below.
 
 - **The layer-1 wallet.** Payments are only as visible as the wallet: while it is down
   or still catching up, nothing is detected. Tested: with the wallet stopped while a
@@ -778,12 +824,23 @@ answered `503`.
   confirmed it at the usual depth. From reading the code: the expiry check does not
   need the wallet, so if an invoice's deadline passes during the outage, the invoice is
   closed as expired, and a payment found afterwards is reported as `payment.late` even
-  if it was sent in time. Keep wallet outages short, and handle such orders by hand.
+  if it was mined before the deadline. Keep wallet outages short, and handle such
+  orders by hand.
 - **The Ootle wallet daemon.** Ootle payments are not seen while it is down, and the
   gateway logs every failed poll. It catches up on the next poll after the daemon is
   back.
 - **Postgres.** The gateway cannot record payments or create invoices while it is down.
   If Postgres is down when the gateway starts, the gateway exits and Docker restarts it.
+  From reading the code: a layer-1 payment that the wallet reports while Postgres is
+  down is not retried. It is recorded only when the wallet reports a further change to
+  that payment, or when the gateway next connects to the wallet: at startup, or after
+  its connection to the wallet dropped. Meanwhile, once Postgres is back, the expiry
+  check closes an invoice whose deadline has passed, because no payment for it is in
+  the ledger. So after any Postgres outage, run `docker compose restart gateway`
+  promptly: at startup the gateway re-reads the payments of every open invoice from
+  the wallet. An invoice that was closed before the restart is not re-read: compare
+  the wallet's transactions during the outage with your orders by hand. Ootle payments
+  are not lost this way: the gateway tries them again at the next poll.
 - **The store's webhook address.** Tested: while the receiver was down, deliveries were
   retried with growing intervals, and once it was back they arrived in order and with
   valid signatures. See [Failed webhooks](#failed-webhooks) for how long retries go on.
@@ -809,7 +866,8 @@ Log lines worth an alert:
 | `eventwatcher: stream error` or `restarting in` | The connection to the layer-1 wallet dropped, or the wallet cannot be reached. The gateway keeps reconnecting by itself, waiting up to 30 seconds between tries, and re-reads open invoices each time. |
 | `health: wallet connectivity check` or `health: db ping` | A health check could not reach the wallet or the database. The line gives the reason. |
 | `poll ootle: list outputs` | The Ootle wallet daemon could not be read. Ootle payments are not seen until this stops. |
-| `confirmation loop`, `confirm due`, `expire due`, `apply transaction`, `webhook: worker`, or `ttl sweep loop` followed by an error | A background task failed, usually because the wallet or the database did not answer. It tries again by itself. |
+| `confirmation loop`, `confirm due`, `expire due`, `webhook: worker`, or `ttl sweep loop` followed by an error | A background task failed, usually because the wallet or the database did not answer. It tries again by itself. |
+| `apply transaction` followed by an error | A layer-1 payment could not be recorded, usually because the database did not answer. A payment already recorded and waiting for confirmations is tried again by the 30-second re-check. A payment not yet recorded is not: restart the gateway once the database answers again. See [When a piece stops](#when-a-piece-stops). |
 | `skipping webhook` | Something happened to an invoice while no webhook address was set. That event is never sent. |
 | `PAYMENT ON CLOSED INVOICE` | Money arrived for an invoice that was already paid, expired or cancelled. The store is told (`payment.overpaid` or `payment.late`); a person has to decide what to do with the money. |
 | `WRONG CHAIN` | A payment on one network quoted the payment ID of an invoice on the other. It was not counted. |
@@ -918,7 +976,16 @@ only for the project's automated tests, which delete and recreate the gateway's 
    git -C src log --oneline HEAD..origin/main
    ```
 
-2. Back up the database. See [Backups](#backups).
+2. Back up the database to a file of its own, named after the commit you run now, so
+   that a scheduled backup cannot overwrite it. [Going back](#going-back) needs this
+   file:
+
+   ```sh
+   docker compose exec -T postgres \
+     pg_dump -U taripay -d taripay --format=custom \
+     > taripay-before-upgrade-$(git -C src rev-parse --short HEAD).dump
+   ```
+
 3. Fetch the new code and rebuild:
 
    ```sh
@@ -959,11 +1026,59 @@ them up first. Rehearse every upgrade on your test deployment.
 
 ### Going back
 
-To return to an older version, check out the older commit in `src` and rebuild. If the
-newer version changed the database, also restore the backup you took before the
-upgrade: the older program does not know the newer layout, and it does not warn you.
-Everything recorded since that backup is then gone from the ledger. See the next
-section for what that means.
+If the newer version changed the database, the older program does not know the newer
+layout, and it does not warn you. Going back then means replacing the database with
+the backup you took before the upgrade. Everything recorded since that backup is gone
+from the ledger afterwards: see [Backups](#backups) for what that means.
+
+Below, `<older commit>` is the commit you ran before the upgrade. It is part of the
+backup's file name from step 2 of [Upgrading](#upgrading).
+
+1. See whether the newer version changed the database. This lists the migration files
+   that differ between the two versions. If it prints nothing, skip to step 4:
+
+   ```sh
+   git -C src diff --name-only <older commit> HEAD -- internal/db/migrations
+   ```
+
+2. Stop the gateway, and keep a copy of the database as it is now, in case you want to
+   return to it:
+
+   ```sh
+   docker compose stop gateway
+   docker compose exec -T postgres \
+     pg_dump -U taripay -d taripay --format=custom > taripay-before-going-back.dump
+   ```
+
+3. Replace the database with the backup from before the upgrade. The backup has to go
+   into an empty database. Restored over the newer layout, it would leave the newer
+   tables in place, and the next upgrade would then fail on them. Depending on those
+   tables, the restore could even keep the newer data and mix it with the backup.
+   These commands delete the database, create it again empty, and restore the backup
+   into it:
+
+   ```sh
+   docker compose exec -T postgres psql -U taripay -d postgres -v ON_ERROR_STOP=1 \
+     -c 'DROP DATABASE taripay' -c 'CREATE DATABASE taripay OWNER taripay'
+   docker compose exec -T postgres \
+     pg_restore -U taripay -d taripay --single-transaction \
+     < taripay-before-upgrade-<older commit>.dump
+   ```
+
+   If the first command fails, nothing was deleted. The usual cause is another program
+   still connected to the database. If the restore reports an error, do not start the
+   gateway: the database is then empty, and the gateway would start a new, empty ledger
+   in it. Find the cause and run both commands again.
+
+4. Check out the older commit and rebuild:
+
+   ```sh
+   git -C src checkout <older commit>
+   APP_VERSION=$(git -C src rev-parse --short HEAD) docker compose up -d --build
+   ```
+
+`git checkout` leaves `src` on that commit rather than on a branch. Before you upgrade
+again, run `git -C src checkout main`.
 
 Each migration has a matching `.down.sql` file in `internal/db/migrations/`. The
 gateway never runs them. Only the project's tests do.
@@ -1011,12 +1126,23 @@ Copy the file off the server. To restore it, stop the gateway first:
 ```sh
 docker compose stop gateway
 docker compose exec -T postgres \
-  pg_restore -U taripay -d taripay --clean --if-exists < taripay-2026-12-12.dump
+  pg_restore -U taripay -d taripay --clean --if-exists --single-transaction \
+  < taripay-2026-12-12.dump
 docker compose start gateway
 ```
 
+`--single-transaction` makes the restore all or nothing. If anything goes wrong,
+`pg_restore` prints the error and the database is left exactly as it was. Without it,
+`pg_restore` carries on past errors and leaves a mixture.
+
+This command is for a backup taken by the version of the gateway you are running now.
+To restore a backup from before an upgrade, follow [Going back](#going-back) instead:
+`--clean` only removes what is in the backup, so over a newer layout this command
+either fails or leaves the newer tables behind.
+
 On a new server, start only the database first with `docker compose up -d postgres`,
-restore into it, and then start the rest.
+wait until `docker compose ps` shows it as `healthy`, restore into it with the
+`pg_restore` command above, and then start the rest with `docker compose up -d`.
 
 A restore takes the ledger back to the moment of the backup. From reading the code,
 expect this afterwards:
@@ -1066,12 +1192,15 @@ Gateway:
       `ootle invoices enabled` if you take Ootle payments.
 - [ ] `GET /health` answers `200` and reports the version you intended to deploy.
 - [ ] You have reviewed the confirmation depth, the invoice lifetime and the grace
-      period. With the defaults a customer has 30 minutes to send a payment, and a
-      payment sent in time has until 60 minutes after that deadline to reach 10
-      confirmations.
+      period. With the defaults a payment must be seen within 30 minutes, and a
+      payment seen in time has until 60 minutes after that deadline to reach 10
+      confirmations. On layer 1 a payment is seen only once it is mined, so the store
+      tells customers to pay well before the deadline.
 
 Network:
 
+- [ ] `docker version --format '{{.Server.Version}}'` prints 28.0.1 or later. See
+      [Why the Docker Engine version matters](#why-the-docker-engine-version-matters).
 - [ ] The reverse proxy has a valid certificate, forwards only `/invoice` and
       `/invoice/*`, and the store and the checkout pages use its `https://` address.
 - [ ] From outside, `https://pay.example.com/admin` and
@@ -1098,7 +1227,9 @@ Operations:
 - [ ] Something alerts you when `GET /health` fails, when a webhook stays `failed`, and
       when the log lines listed under [What to watch](#what-to-watch) appear.
 - [ ] The server's clock is synchronised.
-- [ ] You have rehearsed an upgrade on your test deployment.
+- [ ] Whoever handles an outage knows to restart the gateway after any Postgres outage.
+      See [When a piece stops](#when-a-piece-stops).
+- [ ] You have rehearsed an upgrade, and going back from one, on your test deployment.
 - [ ] Someone is responsible for payments that arrive late, twice or in excess.
       Refunds are made by hand from the wallet.
 
@@ -1114,6 +1245,13 @@ Payments and accounting:
   not handled. The payment stays confirmed in the ledger.
 - Payments are only as visible as the wallet. While a wallet is down or behind, nothing
   is detected, and an invoice whose deadline passes in that time is closed as expired.
+- An invoice's deadline is for a payment to be seen, not sent. On layer 1 that means
+  mined, so a payment sent shortly before the deadline can be reported as
+  `payment.late`. See [When a payment is on time](#when-a-payment-is-on-time).
+- A layer-1 payment that the wallet reports while Postgres is down is not retried. It
+  is recorded only at the wallet's next report for it, or when the gateway next
+  connects to the wallet. Restart the gateway after every Postgres outage. See
+  [When a piece stops](#when-a-piece-stops).
 - A layer-1 payment for an invoice that was already closed (paid, expired or
   cancelled) is only reliably noticed while the gateway is running. If it arrives while
   the gateway is stopped, it is recorded only if the wallet reports a further change to
@@ -1203,7 +1341,14 @@ on that machine. Observed:
   [Failed webhooks](#failed-webhooks) worked.
 - The backup and restore commands under [Backups](#backups) worked: an invoice created
   after the backup was gone after the restore, and the gateway started normally on the
-  restored database.
+  restored database. Restoring on a new, empty database volume worked too.
+- The backup command in [Upgrading](#upgrading) and the steps in
+  [Going back](#going-back) were tried against a newer version simulated by hand: a
+  table that references `invoices`, recorded as an eighth migration, and an invoice
+  added after the backup. The restore command from [Backups](#backups) refused to
+  restore over it and changed nothing. The going-back steps restored the backup
+  exactly: the extra table, its migration record and the later invoice were gone, and
+  the gateway started normally. No real older version of the gateway was involved.
 - `docker compose config` stops with `required variable POSTGRES_PASSWORD is missing a
   value` when there is no `.env`. With both wallet services uncommented, the file still
   passes `docker compose config`.
@@ -1230,3 +1375,10 @@ projects' own documentation and source code as they were on 2026-12-11 (Tari at 
 - What happens to a payment whose invoice expired while the layer-1 wallet was down,
   what happens to payments after an older database backup is restored, and how layer-1
   payments are caught up after the gateway itself was stopped.
+- What happens to a layer-1 payment that the wallet reports while Postgres is down,
+  and when a layer-1 payment sent shortly before an invoice's deadline is reported as
+  late.
+
+What [Why the Docker Engine version matters](#why-the-docker-engine-version-matters)
+says about engines older than 28.0 comes from Docker's own announcement of Docker
+Engine 28.0, and was not tested here.
