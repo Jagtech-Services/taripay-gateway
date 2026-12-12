@@ -79,6 +79,12 @@ func ParseAddress(s string) (Address, error) {
 // "esmeralda", ...).
 func (a Address) Network() string { return hrps[a.hrp] }
 
+// SameAccount reports whether a and b belong to the same account on the same
+// network: the same account and view keys, whatever destination tag either carries.
+func (a Address) SameAccount(b Address) bool {
+	return a.hrp == b.hrp && a.accountKey == b.accountKey && a.viewKey == b.viewKey
+}
+
 // DestinationTag returns the address's destination tag, nil if it has none.
 func (a Address) DestinationTag() []byte { return append([]byte(nil), a.destinationTag...) }
 

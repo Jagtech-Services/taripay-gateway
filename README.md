@@ -302,6 +302,17 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
   has counted for that long plus two minutes, because the daemon keeps failing before
   it has answered for two minutes in a row: invoices past their deadline are held open
   all that time, and that should not look healthy.
+- Changing the receiving account while Ootle invoices are open (a new
+  `TARIPAY_OOTLE_ACCOUNT`, or a recreated daemon with another default account) is
+  treated the same way, because payments to those invoices go to an account the
+  gateway would no longer watch. The gateway still starts, and layer-1 invoices carry
+  on, but every Ootle poll fails with an error that names the account served, the
+  invoices issued for another one and what to do: those invoices are held open rather
+  than expired as unpaid, and no Ootle invoices are issued, until the daemon serves
+  their account again or they are cancelled (`POST /invoice/{id}/cancel`, which only
+  works while no payment has been seen for an invoice; one that has received a payment
+  is only released by serving its account again). To move to another account, wait
+  until no Ootle invoice is open.
 - Every poll lists all of the account's outputs in the resource; there is no
   incremental query. A response larger than 64 MiB is refused with an error that says
   so.
