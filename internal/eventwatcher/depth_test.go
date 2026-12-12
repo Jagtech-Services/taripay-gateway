@@ -131,6 +131,106 @@ func TestDepth_LiveEventHeldThenConfirmedByConfirmDue(t *testing.T) {
 	}
 }
 
+// A payment whose lookup fails is looked up again on the next pass without
+// stopping the others, and is reported once in the pass's error (the number that
+// failed and the first failure), not in a log line of its own on every pass: the
+// gateway passes that error to the confirmation loop's failure log.
+func TestConfirmDue_LookupFailuresAreReturnedNotLoggedOneByOne(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	failing, err := invoiceStore.Create(ctx, "order-confirm-lookup-fails", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	working, err := invoiceStore.Create(ctx, "order-confirm-lookup-works", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	chain := &fakeChain{tip: 102, txns: map[string][]*tari_generated.TransactionInfo{
+		failing.PaymentID: {minedTxn(oneSidedConfirmed, 7, 1000, 100)},
+		working.PaymentID: {minedTxn(oneSidedConfirmed, 8, 1000, 100)},
+	}}
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil).
+		WithConfirmationDepth(10, chain.tipHeight, chain.lookup)
+	w.handleEvent(ctx, inboundEventWithAmount(failing.PaymentID, "One-Sided Confirmed", "7", 1000))
+	w.handleEvent(ctx, inboundEventWithAmount(working.PaymentID, "One-Sided Confirmed", "8", 1000))
+
+	logged := captureLog(t)
+	chain.tip = 109
+	lookup := func(paymentID string) ([]*tari_generated.TransactionInfo, error) {
+		if paymentID == failing.PaymentID {
+			return nil, errors.New("rpc error: code = DeadlineExceeded desc = context deadline exceeded")
+		}
+		return chain.lookup(paymentID)
+	}
+	for i := 0; i < 3; i++ {
+		n, err := w.ConfirmDue(ctx, lookup)
+		want := "1 of 2 payment(s) waiting for confirmations could not be checked and are looked up again on the next pass (first: payment_id " + failing.PaymentID + ": rpc error: code = DeadlineExceeded"
+		if i > 0 {
+			want = "1 of 1 payment(s) waiting for confirmations could not be checked" // the other one is confirmed
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("pass %d: ConfirmDue() = %d, %v; want an error containing %q", i+1, n, err, want)
+		}
+	}
+	if got := mustInvoice(t, invoiceStore, working.ID); got.Status != invoice.StatusConfirmed {
+		t.Errorf("the other payment's invoice is %q, want confirmed", got.Status)
+	}
+	if got := mustInvoice(t, invoiceStore, failing.ID); got.Status != invoice.StatusSeen {
+		t.Errorf("the failing payment's invoice is %q, want still seen", got.Status)
+	}
+	if strings.Contains(logged.String(), failing.PaymentID) {
+		t.Errorf("the failed lookup was logged by the pass itself:\n%s", logged)
+	}
+}
+
+// A transaction a pass cannot record is reported in the pass's error, not in an
+// "apply transaction" line of its own on every pass; a live event that cannot be
+// recorded, which no pass reports, still logs one.
+func TestConfirmDue_RecordFailureIsReturnedNotLogged(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	inv, err := invoiceStore.Create(ctx, "order-confirm-record-fails", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	chain := &fakeChain{tip: 102, txns: map[string][]*tari_generated.TransactionInfo{}}
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil).
+		WithConfirmationDepth(10, chain.tipHeight, chain.lookup)
+	logged := captureLog(t)
+
+	// The live event: the wallet's records do not hold it yet, and recording it
+	// from the event fails. Nothing else reports that, so it is logged.
+	failNextLedgerInsert(t, invoiceStore)
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Confirmed", "7", 1000))
+	if n := strings.Count(logged.String(), "apply transaction (payment_id=\""+inv.PaymentID+"\", tx_id=7"); n != 1 {
+		t.Fatalf("the live event's failure was logged %d time(s), want 1:\n%s", n, logged)
+	}
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Confirmed", "7", 1000))
+	if got := mustInvoice(t, invoiceStore, inv.ID); got.Status != invoice.StatusSeen {
+		t.Fatalf("status %q, want seen", got.Status)
+	}
+
+	chain.tip = 109
+	chain.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{minedTxn(oneSidedConfirmed, 7, 1000, 100)}
+	// failNextLedgerInsert's trigger fails the next insert again.
+	if _, err := invoiceStore.Pool().Exec(ctx, `ALTER SEQUENCE test_fail_once_seq RESTART`); err != nil {
+		t.Fatalf("restart the failure sequence: %v", err)
+	}
+	if _, err := w.ConfirmDue(ctx, chain.lookup); err == nil || !strings.Contains(err.Error(), "record tx_id=7: ") || !strings.Contains(err.Error(), "test: transient ledger failure") {
+		t.Fatalf("ConfirmDue() error = %v; want the failed record", err)
+	}
+	if n := strings.Count(logged.String(), "apply transaction"); n != 1 {
+		t.Errorf("the pass logged its failure itself (%d apply transaction lines, want the live event's 1):\n%s", n, logged)
+	}
+	if _, err := w.ConfirmDue(ctx, chain.lookup); err != nil {
+		t.Fatalf("ConfirmDue() error = %v", err)
+	}
+	if got := mustInvoice(t, invoiceStore, inv.ID); got.Status != invoice.StatusConfirmed {
+		t.Fatalf("status %q, want confirmed", got.Status)
+	}
+}
+
 // A live event for a payment already deep enough confirms at once.
 func TestDepth_LiveEventAlreadyDeepConfirmsImmediately(t *testing.T) {
 	invoiceStore, webhookStore := setupStores(t)
