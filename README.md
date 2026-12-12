@@ -484,6 +484,18 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
   merchant's address without the tag (or by a wallet that drops it) arrives in the
   wallet but is not attributed to any invoice.
 - A payment only counts towards an invoice on its own chain.
+- Only an output the merchant's account alone can spend counts: a **key-path**
+  stealth output (`pay_to` a stealth public key, the wallet daemon's default for a
+  transfer), not frozen, in the configured resource. A payer can instead lock an
+  output with a condition tree (`pay_to` `AccessRule`, `TemplateFunction` or
+  `Conditions`, TIP-0006), alone or next to a key path; whoever the conditions name,
+  for example the payer, can then spend it back after the store has shipped. Such an
+  output, a frozen one, one in another resource, and one whose spend authorization
+  the daemon does not report in a form the gateway knows (an older or newer daemon)
+  never pays an invoice. It is recorded on the invoice as `rejected` and logged once
+  with `PAYMENT NOT COUNTED ... NEEDS MANUAL REVIEW`; settle with the customer outside
+  the gateway. A frozen output is checked again on every poll and counts once it is
+  unfrozen.
 - An output the gateway can never record is logged with `NEEDS MANUAL REVIEW` and
   skipped: it does not count towards its invoice, and it does not stop polls
   completing. In practice that is an output whose value, alone or added to what the

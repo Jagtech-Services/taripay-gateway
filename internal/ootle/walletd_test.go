@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -122,6 +123,85 @@ func TestClient_ListOutputs(t *testing.T) {
 	}
 	if p := fake.requests[1].Params; p["resource_address"] != NativeTariResourceAddress || p["account_address"] != "component_ab" {
 		t.Errorf("list params = %v", p)
+	}
+}
+
+// The spend authorization, frozen flag and resource are decoded from the shapes
+// tari_ootle_walletd's stealth_utxos.list sends (serde's externally tagged
+// SpendAuthorization), and only a key-path output that is not frozen and is in the
+// requested resource is creditable. A Script or KeyAndScript output can be spent
+// back by whoever its conditions name, so it must never pay an invoice.
+func TestClient_ListOutputs_SpendAuthorization(t *testing.T) {
+	key := strings.Repeat("ab", 32)
+	entry := func(id, auth string, frozen bool) string {
+		s := fmt.Sprintf(`{"address":{"resource_address":%q,"id":%q},"value":"1000","status":"Unspent","memo":null,"is_on_chain":true,"is_burnt":false,"is_frozen":%t,"sender_address":null`, NativeTariResourceAddress, id, frozen)
+		if auth != "" {
+			s += `,"auth":` + auth
+		}
+		return s + "}"
+	}
+	list := strings.Join([]string{
+		entry("key", `{"Key":"`+key+`"}`, false),
+		entry("script", `{"Script":"`+key+`"}`, false),
+		entry("key-and-script", `{"KeyAndScript":{"spend_key":"`+key+`","condition_root":"`+key+`"}}`, false),
+		entry("missing", "", false),
+		entry("null", "null", false),
+		entry("unknown-variant", `{"Multisig":"`+key+`"}`, false),
+		entry("two-variants", `{"Key":"`+key+`","Script":"`+key+`"}`, false),
+		entry("short-key", `{"Key":"abcd"}`, false),
+		entry("not-hex-key", `{"Key":"`+strings.Repeat("zz", 32)+`"}`, false),
+		entry("key-as-bytes", `{"Key":[1,2,3]}`, false),
+		entry("frozen", `{"Key":"`+key+`"}`, true),
+		`{"address":{"resource_address":"resource_other","id":"other-resource"},"value":"1000","status":"Unspent","memo":null,"is_on_chain":true,"is_frozen":false,"auth":{"Key":"` + key + `"}}`,
+	}, ",")
+	fake := &fakeWalletd{t: t, results: map[string]string{"stealth_utxos.list": `{"utxos":[` + list + `]}`}}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+
+	outputs, err := NewClient(srv.URL, "k").ListOutputs(context.Background(), NativeTariResourceAddress, "")
+	if err != nil {
+		t.Fatalf("ListOutputs() error = %v", err)
+	}
+	want := map[string]struct {
+		auth       SpendAuth
+		frozen     bool
+		creditable bool
+	}{
+		"key":             {SpendAuthKey, false, true},
+		"script":          {SpendAuthScript, false, false},
+		"key-and-script":  {SpendAuthKeyAndScript, false, false},
+		"missing":         {SpendAuthUnknown, false, false},
+		"null":            {SpendAuthUnknown, false, false},
+		"unknown-variant": {SpendAuthUnknown, false, false},
+		"two-variants":    {SpendAuthUnknown, false, false},
+		"short-key":       {SpendAuthUnknown, false, false},
+		"not-hex-key":     {SpendAuthUnknown, false, false},
+		"key-as-bytes":    {SpendAuthUnknown, false, false},
+		"frozen":          {SpendAuthKey, true, false},
+		"other-resource":  {SpendAuthKey, false, false},
+	}
+	if len(outputs) != len(want) {
+		t.Fatalf("got %d outputs, want %d", len(outputs), len(want))
+	}
+	for _, o := range outputs {
+		w, ok := want[o.ID]
+		if !ok {
+			t.Errorf("unexpected output %q", o.ID)
+			continue
+		}
+		if o.Auth != w.auth || o.Frozen != w.frozen {
+			t.Errorf("%s: Auth = %v, Frozen = %t; want %v, %t", o.ID, o.Auth, o.Frozen, w.auth, w.frozen)
+		}
+		problem := o.CreditProblem(NativeTariResourceAddress)
+		if (problem == "") != w.creditable {
+			t.Errorf("%s: CreditProblem() = %q, want creditable %t", o.ID, problem, w.creditable)
+		}
+	}
+	// Without a resource to check against, only the resource check is skipped.
+	for _, o := range outputs {
+		if o.ID == "other-resource" && o.CreditProblem("") != "" {
+			t.Errorf("other-resource: CreditProblem(\"\") = %q, want none", o.CreditProblem(""))
+		}
 	}
 }
 

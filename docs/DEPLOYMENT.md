@@ -781,6 +781,13 @@ TARIPAY_OOTLE_WALLETD_API_KEY=<the key the daemon showed you>
 - Tested: a payer's transfer needed a fee of about 0.016 tXTM. A payer wallet with a
   lower fee limit had its payment rejected. Nothing reaches the merchant in that case,
   and the invoice simply stays unpaid. Tell payers to allow for the fee.
+- A payment counts only if it is an ordinary stealth transfer the merchant's account
+  alone can spend (the daemon's default). A payer can lock the output with conditions
+  (`pay_to` other than a stealth public key) so that they could spend it back later;
+  the gateway never counts such an output, records it as `rejected` and logs
+  `PAYMENT NOT COUNTED`. See the README for the details. This rule depends on the
+  daemon reporting each output's `auth`, as the tested version does; with a daemon
+  that does not, no Ootle payment counts.
 
 ### Step 5: start it and check
 
@@ -1299,6 +1306,7 @@ Log lines worth an alert:
 | `WRONG CHAIN` | A payment on one network quoted the payment ID of an invoice on the other. It was not counted. |
 | `possible reorg` | The wallet now reports a payment the gateway already confirmed as not confirmed. The gateway keeps it as confirmed. Check it by hand. |
 | `NEEDS MANUAL REVIEW` | A payment could not be recorded and was skipped, or an invoice was closed without one of its transactions. Check it by hand. |
+| `PAYMENT NOT COUNTED` | An Ootle output carries an invoice's payment ID but the merchant's account cannot spend it alone: it is locked by a condition tree (the payer may be able to spend it back), it is frozen, it is in another resource, or the daemon did not say how it may be spent. It is recorded as `rejected` and does not pay the invoice. Do not ship against it; settle with the customer. Logged once per output and state per run of the gateway. |
 | `no invoice found for` | The wallet holds payments whose payment ID has the form this gateway issues for invoices, but no invoice in this database has it (payments without such a payment ID are not logged here). Expect it after a database restore (payments to invoices created after the backup) or with a database other than the one that issued them. On Ootle, every poll goes through all of the wallet's outputs, so the first poll after a restore logs the payments to invoices the restore lost. On layer 1 the periodic wallet checks only look up the payment IDs of invoices in the database, so the line comes only from a live wallet event received while the gateway and its database are up: a payment that reached the wallet before the restart, while the gateway was stopped or while the database was down is not logged unless the wallet sends a new event for it. Each poll or live event that met such payment IDs for the first time since the gateway started logs how many, on which chain, and every one of them, each with a transaction ID (`tx_id`, layer 1) or output ID (`output`, Ootle) and amount. A line names at most 20 (a provisional limit); more take more lines, each marked with the ones it names, such as `(21-40 of 57)`. Each payment ID is logged once per run of the gateway (it remembers the last 10,000, a provisional limit), so a restart logs them again. Check each against the store's orders; to check an order whose invoice is missing, look its payment ID up in the wallet. |
 | `correlation_id` | An internal error. The same ID was returned to the caller. |
 
