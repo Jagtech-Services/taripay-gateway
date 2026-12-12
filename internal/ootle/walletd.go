@@ -91,7 +91,7 @@ func (c *Client) call(ctx context.Context, method string, params any, token stri
 		return fmt.Errorf("ootle: %s: %w", method, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	raw, err := readLimited(resp.Body, maxResponseBytes)
 	if err != nil {
 		return fmt.Errorf("ootle: %s: read response: %w", method, err)
 	}
@@ -111,6 +111,24 @@ func (c *Client) call(ctx context.Context, method string, params any, token stri
 		}
 	}
 	return nil
+}
+
+// errResponseTooLarge is returned when a wallet daemon response is larger than the
+// gateway will read.
+var errResponseTooLarge = errors.New("response is larger than the gateway reads")
+
+// readLimited reads all of r, failing with errResponseTooLarge rather than
+// returning a truncated body when r holds more than limit bytes. A truncated body
+// would otherwise surface as a misleading JSON decoding error.
+func readLimited(r io.Reader, limit int64) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("%w (%d bytes)", errResponseTooLarge, limit)
+	}
+	return raw, nil
 }
 
 // token returns the bearer token for one call: the configured API key, or a
