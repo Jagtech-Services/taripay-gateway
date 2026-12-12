@@ -212,11 +212,12 @@ func guardOotleResolver(health ootleHealthFunc, resolve invoice.ResolveAddressFu
 // cfg.Network is an error, which stops the gateway. A daemon that is not up yet, or
 // that serves another account than the one open Ootle invoices were issued for, is
 // logged, and Ootle invoices are then held open and not issued until it is put
-// right (ootleWallet.account); layer-1 invoices carry on. It then polls the daemon for payments every pollInterval until ctx
-// ends, allowing eventwatcher.DefaultOotleListLag for the daemon to list an output,
-// lets store issue Ootle invoices only while polls are completing, and returns the
-// check GET /health reports as ootle_connected.
-func startOotle(ctx context.Context, client ootleWalletClient, cfg *config.Config, pollInterval time.Duration, store *invoice.Store, watcher *eventwatcher.Watcher) (ootleHealthFunc, error) {
+// right (ootleWallet.account); layer-1 invoices carry on. It then polls the daemon
+// for payments every pollInterval until ctx ends, allowing listLag for the daemon
+// to list an output (main passes eventwatcher.DefaultOotleListLag), lets store
+// issue Ootle invoices only while polls are completing, and returns the check GET
+// /health reports as ootle_connected.
+func startOotle(ctx context.Context, client ootleWalletClient, cfg *config.Config, pollInterval, listLag time.Duration, store *invoice.Store, watcher *eventwatcher.Watcher) (ootleHealthFunc, error) {
 	wallet := newOotleWallet(client, cfg.Network, cfg.OotleAccount, cfg.OotleResourceAddress).withOpenInvoices(store.ListNonTerminal)
 	checkCtx, cancel := context.WithTimeout(ctx, ootleCallTimeout)
 	acct, err := wallet.account(checkCtx)
@@ -232,7 +233,7 @@ func startOotle(ctx context.Context, client ootleWalletClient, cfg *config.Confi
 		log.Printf("gateway: ootle invoices enabled: network %s, account %s, address %s, resource %s", cfg.Network, acct.ComponentAddress, acct.Address, cfg.OotleResourceAddress)
 	}
 
-	poller := watcher.WithOotleListLag(eventwatcher.DefaultOotleListLag).NewOotlePoller(wallet.pollOutputs)
+	poller := watcher.WithOotleListLag(listLag).NewOotlePoller(wallet.pollOutputs)
 	go runOotlePollLoop(ctx, poller.Poll, pollInterval)
 	health := ootlePollHealth(watcher, pollInterval, time.Now)
 	store.WithChainResolver(invoice.ChainOotle, guardOotleResolver(health, wallet.invoiceAddress))
