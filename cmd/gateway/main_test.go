@@ -1060,6 +1060,78 @@ func TestPostInvoice_DisabledWhenNoAPITokenConfigured(t *testing.T) {
 	}
 }
 
+// TestAPIAuth_FailuresAreLogged: a request refused for a missing or wrong API token
+// is logged with its path and remote address, never with the token it presented,
+// and a burst is logged as one line rather than one per request. No database is
+// needed: a refused request never reaches the store.
+func TestAPIAuth_FailuresAreLogged(t *testing.T) {
+	srv := httptest.NewServer(newHandler(nil, 30*time.Minute, nil, nil, "test", testAPIToken, nil))
+	t.Cleanup(srv.Close)
+	logBuf := captureLog(t)
+
+	send := func(path, header string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, srv.URL+path, strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		if header != "" {
+			req.Header.Set("Authorization", header)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("POST %s with %q: status = %d, want 401", path, header, resp.StatusCode)
+		}
+	}
+
+	start := time.Now()
+	send("/invoice", "Bearer guessed-token-1")
+	logged := logBuf.String()
+	for _, want := range []string{"invoice API: authentication failed", `POST "/invoice"`, "wrong credentials", "127.0.0.1:"} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("log %q does not contain %q", logged, want)
+		}
+	}
+
+	// A burst straight after: at most about one line per second, so far fewer
+	// lines than requests (the bound allows for a slow test machine).
+	for range 20 {
+		send("/invoice/"+uuid.NewString()+"/cancel", "")
+	}
+	logged = logBuf.String()
+	maxLines := int(time.Since(start)/time.Second) + 2
+	if lines := strings.Count(logged, "authentication failed"); lines > maxLines {
+		t.Errorf("21 refused requests produced %d log lines, want at most %d (about one per second):\n%s", lines, maxLines, logged)
+	}
+	if strings.Contains(logged, "guessed-token") {
+		t.Errorf("log repeats a presented token:\n%s", logged)
+	}
+}
+
+// TestAPIAuth_AuthorisedRequestsAreNotLoggedAsFailures: the right token passes the
+// middleware without an authentication-failure line.
+func TestAPIAuth_AuthorisedRequestsAreNotLoggedAsFailures(t *testing.T) {
+	srv := setupTestServer(t, nil)
+	logBuf := captureLog(t)
+
+	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-authorised", AmountUTari: 1000})
+	resp, err := postInvoice(srv.URL, body)
+	if err != nil {
+		t.Fatalf("POST /invoice: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", resp.StatusCode)
+	}
+	if strings.Contains(logBuf.String(), "authentication failed") {
+		t.Errorf("an authorised request was logged as a failure: %s", logBuf.String())
+	}
+}
+
 func TestPostInvoice_RetryReturnsSameInvoiceWith200(t *testing.T) {
 	srv := setupTestServer(t, nil)
 	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-retry", AmountUTari: 1000})

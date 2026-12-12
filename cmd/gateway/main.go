@@ -834,8 +834,21 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 		mux.HandleFunc("POST /invoice", disabled)
 		mux.HandleFunc("POST /invoice/{id}/cancel", disabled)
 	} else {
-		mux.Handle("POST /invoice", httpauth.RequireBearer(apiAuthToken, "taripay-api", createInvoice))
-		mux.Handle("POST /invoice/{id}/cancel", httpauth.RequireBearer(apiAuthToken, "taripay-api", cancel))
+		// Every request without the right token is logged with its path and
+		// remote address (at most about one line per second), so guessing at
+		// the token leaves a trace an operator or a log-based blocker can act on.
+		authFailures := admin.NewFailedAuthLog("gateway: invoice API")
+		requireAPIToken := func(next http.Handler) http.Handler {
+			protected := httpauth.RequireBearer(apiAuthToken, "taripay-api", next)
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !httpauth.ValidBearerToken(apiAuthToken, r.Header.Get("Authorization")) {
+					authFailures.Record(r)
+				}
+				protected.ServeHTTP(w, r)
+			})
+		}
+		mux.Handle("POST /invoice", requireAPIToken(createInvoice))
+		mux.Handle("POST /invoice/{id}/cancel", requireAPIToken(cancel))
 	}
 
 	mux.HandleFunc("GET /invoice/{id}", func(w http.ResponseWriter, r *http.Request) {
