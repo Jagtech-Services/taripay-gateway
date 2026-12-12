@@ -363,7 +363,7 @@ func startOotle(ctx context.Context, client ootleWalletClient, cfg *config.Confi
 	}
 
 	store.WithOotleResource(cfg.OotleResourceAddress)
-	poller := watcher.WithOotleListLag(listLag).NewOotlePoller(wallet.pollOutputs)
+	poller := watcher.WithOotleListLag(listLag).NewOotlePoller(wallet.pollOutputs).WithResource(cfg.OotleResourceAddress)
 	go runOotlePollLoop(ctx, poller.Poll, pollInterval)
 	health := ootlePollHealth(watcher, pollInterval, time.Now)
 	store.WithChainResolver(invoice.ChainOotle, guardOotleResolver(health, wallet.invoiceAddress))

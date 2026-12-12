@@ -48,7 +48,7 @@ func out(id string, value uint64, tag, status string, onChain bool) ootle.Output
 	if tag != "" {
 		t = []byte(tag)
 	}
-	return ootle.Output{ID: id, Value: value, Status: status, OnChain: onChain, DestinationTag: t}
+	return ootle.Output{ID: id, Value: value, Status: status, OnChain: onChain, DestinationTag: t, Auth: ootle.SpendAuthKey, Resource: ootle.NativeTariResourceAddress}
 }
 
 // walletOutputs is a ListOotleOutputsFunc over a slice the test edits between
@@ -122,7 +122,7 @@ func TestOotleOutputStatus(t *testing.T) {
 		{ootle.OutputStatusInvalid, false, invoice.StatusRejected},
 		{"SomethingNew", false, invoice.StatusSeen},
 	} {
-		if got := ootleOutputStatus(ootle.Output{Status: tc.status, OnChain: tc.onChain}); got != tc.want {
+		if got := ootleOutputStatus(ootle.Output{Status: tc.status, OnChain: tc.onChain, Auth: ootle.SpendAuthKey}, ""); got != tc.want {
 			t.Errorf("status %q onChain %t -> %q, want %q", tc.status, tc.onChain, got, tc.want)
 		}
 	}
@@ -428,4 +428,84 @@ func TestOotlePoll_ListFailureIsReported(t *testing.T) {
 	if n, err := w.NewOotlePoller(wallet.list).Poll(context.Background()); err == nil || n != 0 {
 		t.Errorf("Poll() = %d, %v; want an error", n, err)
 	}
+}
+
+// A payer can pay an Ootle invoice with an output the merchant cannot spend alone:
+// one locked by a condition tree (TIP-0006 pay_to AccessRule, an HTLC) whose
+// conditions name the payer, or one with a key path and such a tree. The merchant's
+// wallet lists it as Unspent and on chain, and once the payer spends it back, as
+// Spent. Neither must pay the invoice; nor must an output whose authorization is
+// unknown, one that is frozen or one in another resource. Each is recorded as
+// rejected and reported for review once. A key-path output still pays, and a frozen
+// one pays once it is unfrozen.
+func TestOotlePoll_OutputTheMerchantCannotSpendDoesNotPay(t *testing.T) {
+	store, w, wantWebhooks := ootleStores(t)
+	logBuf := captureLog(t)
+	type tc struct {
+		name string
+		edit func(o *ootle.Output)
+	}
+	cases := []tc{
+		{"script", func(o *ootle.Output) { o.Auth = ootle.SpendAuthScript }},
+		{"key-and-script", func(o *ootle.Output) { o.Auth = ootle.SpendAuthKeyAndScript }},
+		{"unknown-auth", func(o *ootle.Output) { o.Auth = ootle.SpendAuthUnknown }},
+		{"frozen", func(o *ootle.Output) { o.Frozen = true }},
+		{"other-resource", func(o *ootle.Output) { o.Resource = "resource_other" }},
+	}
+	wallet := &walletOutputs{}
+	invoices := map[string]*invoice.Invoice{}
+	for _, c := range cases {
+		inv := ootleInvoice(t, store, "order-unspendable-"+c.name, 1000)
+		invoices[c.name] = inv
+		o := out("utxo-"+c.name, 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)
+		c.edit(&o)
+		wallet.outputs = append(wallet.outputs, o)
+	}
+	control := ootleInvoice(t, store, "order-unspendable-control", 1000)
+	wallet.outputs = append(wallet.outputs, out("utxo-control", 1000, control.PaymentID, ootle.OutputStatusUnspent, true))
+	p := w.NewOotlePoller(wallet.list).WithResource(ootle.NativeTariResourceAddress)
+
+	mustPoll(t, p, len(cases)+1)
+	mustPoll(t, p, 0)
+	for _, c := range cases {
+		inv := invoices[c.name]
+		if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending || got.AmountReceivedUTari != 0 {
+			t.Errorf("%s: Status = %q, received = %d; want pending, 0", c.name, got.Status, got.AmountReceivedUTari)
+		}
+		if n := strings.Count(logBuf.String(), "utxo-"+c.name+" "); n != 1 {
+			t.Errorf("%s: logged %d time(s) over two polls, want once: %s", c.name, n, logBuf.String())
+		}
+	}
+	if got := mustInvoice(t, store, control.ID); got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 1000 {
+		t.Errorf("key-path control: Status = %q, received = %d; want confirmed, 1000", got.Status, got.AmountReceivedUTari)
+	}
+	if n := strings.Count(logBuf.String(), "PAYMENT NOT COUNTED"); n != len(cases) {
+		t.Errorf("PAYMENT NOT COUNTED logged %d time(s), want %d: %s", n, len(cases), logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), "NEEDS MANUAL REVIEW") {
+		t.Errorf("log %q does not flag the outputs for review", logBuf.String())
+	}
+	wantWebhooks(EventPaymentConfirmed)
+
+	// The payer spends the condition-tree outputs back: the wallet lists them as
+	// Spent, which is not the merchant having moved them.
+	for i := range wallet.outputs {
+		switch wallet.outputs[i].ID {
+		case "utxo-script", "utxo-key-and-script":
+			wallet.outputs[i].Status, wallet.outputs[i].OnChain = ootle.OutputStatusSpent, false
+		case "utxo-frozen":
+			wallet.outputs[i].Frozen = false
+		}
+	}
+	mustPoll(t, p, 3)
+	for _, name := range []string{"script", "key-and-script"} {
+		if got := mustInvoice(t, store, invoices[name].ID); got.Status != invoice.StatusPending || got.AmountReceivedUTari != 0 {
+			t.Errorf("%s after the payer spent it back: Status = %q, received = %d; want pending, 0", name, got.Status, got.AmountReceivedUTari)
+		}
+	}
+	// Unfrozen, the output is the merchant's again and pays.
+	if got := mustInvoice(t, store, invoices["frozen"].ID); got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 1000 {
+		t.Errorf("unfrozen: Status = %q, received = %d; want confirmed, 1000", got.Status, got.AmountReceivedUTari)
+	}
+	wantWebhooks(EventPaymentConfirmed, EventPaymentConfirmed)
 }

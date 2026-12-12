@@ -190,6 +190,76 @@ func (c *Client) GetAccount(ctx context.Context, name string) (Account, error) {
 	return Account{ComponentAddress: result.Account.ComponentAddress, Address: result.Address}, nil
 }
 
+// SpendAuth is how a stealth output may be spent: the variant of its spend
+// authorization (SpendAuthorization in tari-ootle
+// crates/template_lib_types/src/stealth/unspent_output.rs, which stealth_utxos.list
+// returns as "auth"). A payer chooses it when paying (the pay_to field of the
+// daemon's stealth transfer), and only SpendAuthKey leaves the output to the
+// receiving account alone.
+type SpendAuth int
+
+const (
+	// SpendAuthUnknown is an output whose authorization the daemon did not send, or
+	// sent in a form the gateway does not recognise. It is never counted as paid.
+	SpendAuthUnknown SpendAuth = iota
+	// SpendAuthKey is an output spendable only with the one-time key derived from
+	// the receiving account's keys (the "Key" variant, pay_to StealthPublicKey, the
+	// daemon's default): only the merchant can move it.
+	SpendAuthKey
+	// SpendAuthScript is an output spendable only by satisfying a condition tree
+	// (the "Script" variant, TIP-0006: pay_to AccessRule, TemplateFunction or
+	// Conditions). The merchant's key cannot spend it; whoever the tree names (the
+	// payer's own key, an HTLC refund leaf) can.
+	SpendAuthScript
+	// SpendAuthKeyAndScript is an output spendable through either path (the
+	// "KeyAndScript" variant): whoever satisfies the condition tree can take it back
+	// before the merchant moves it.
+	SpendAuthKeyAndScript
+)
+
+func (a SpendAuth) String() string {
+	switch a {
+	case SpendAuthKey:
+		return "Key"
+	case SpendAuthScript:
+		return "Script"
+	case SpendAuthKeyAndScript:
+		return "KeyAndScript"
+	default:
+		return "unknown"
+	}
+}
+
+// parseSpendAuth classifies an output's "auth" as the daemon serialises it, an
+// externally tagged enum: {"Key":"<64 hex>"}, {"Script":"<hash>"} or
+// {"KeyAndScript":{"spend_key":...,"condition_root":...}}. Only an object with the
+// single member "Key" whose value is a 32-byte key in hex is SpendAuthKey; a missing
+// field (a daemon from before TIP-0006, or a renamed field) or anything else is not.
+func parseSpendAuth(raw json.RawMessage) SpendAuth {
+	var variants map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &variants); err != nil || len(variants) != 1 {
+		return SpendAuthUnknown
+	}
+	for variant, body := range variants {
+		switch variant {
+		case "Key":
+			var key string
+			if err := json.Unmarshal(body, &key); err != nil || len(key) != 2*publicKeyLen {
+				return SpendAuthUnknown
+			}
+			if _, err := hex.DecodeString(key); err != nil {
+				return SpendAuthUnknown
+			}
+			return SpendAuthKey
+		case "Script":
+			return SpendAuthScript
+		case "KeyAndScript":
+			return SpendAuthKeyAndScript
+		}
+	}
+	return SpendAuthUnknown
+}
+
 // Output is one stealth output the wallet has received.
 type Output struct {
 	// ID identifies the output within its resource; it never changes.
@@ -201,6 +271,32 @@ type Output struct {
 	OnChain bool
 	// DestinationTag is the tag carried in the output's memo, nil if none.
 	DestinationTag []byte
+	// Auth is how the output may be spent (see SpendAuth).
+	Auth SpendAuth
+	// Frozen is the wallet's is_frozen flag: the resource's issuer has frozen the
+	// output, and nobody can spend it until it is unfrozen.
+	Frozen bool
+	// Resource is the resource the daemon listed the output in
+	// (address.resource_address).
+	Resource string
+}
+
+// CreditProblem says why o must not be counted as a payment to the merchant, or ""
+// if it may be. resource is the resource payments are accepted in; "" skips that
+// check. An output is counted only if the merchant alone can spend it (SpendAuthKey),
+// it is not frozen, and it is in resource. Anything else is money the merchant may
+// never be able to move: a payer who pays with a condition tree that names their own
+// key can take the output back after the store has shipped.
+func (o Output) CreditProblem(resource string) string {
+	switch {
+	case o.Auth != SpendAuthKey:
+		return fmt.Sprintf("its spend authorization is %s, not Key: the merchant's key alone does not control it, and whoever its conditions name may take it back", o.Auth)
+	case o.Frozen:
+		return "it is frozen: nobody can spend it until the resource's issuer unfreezes it"
+	case resource != "" && o.Resource != resource:
+		return fmt.Sprintf("it is in resource %q, not the resource invoices are paid in (%s)", o.Resource, resource)
+	}
+	return ""
 }
 
 // ListOutputs returns every stealth output of resourceAddress the wallet knows for
@@ -217,11 +313,14 @@ func (c *Client) ListOutputs(ctx context.Context, resourceAddress, accountCompon
 	var result struct {
 		Utxos []struct {
 			Address struct {
-				ID string `json:"id"`
+				ResourceAddress string `json:"resource_address"`
+				ID              string `json:"id"`
 			} `json:"address"`
 			Value     json.RawMessage `json:"value"`
 			Status    string          `json:"status"`
 			Memo      json.RawMessage `json:"memo"`
+			Auth      json.RawMessage `json:"auth"`
+			IsFrozen  bool            `json:"is_frozen"`
 			IsOnChain bool            `json:"is_on_chain"`
 		} `json:"utxos"`
 	}
@@ -243,6 +342,9 @@ func (c *Client) ListOutputs(ctx context.Context, resourceAddress, accountCompon
 			Status:         u.Status,
 			OnChain:        u.IsOnChain,
 			DestinationTag: MemoDestinationTag(u.Memo),
+			Auth:           parseSpendAuth(u.Auth),
+			Frozen:         u.IsFrozen,
+			Resource:       u.Address.ResourceAddress,
 		})
 	}
 	return outputs, nil
