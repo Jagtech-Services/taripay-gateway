@@ -348,14 +348,16 @@ type Output struct {
 // check. An output is counted only if the merchant alone can spend it (SpendAuthKey),
 // it is not frozen, and it is in resource. Anything else is money the merchant may
 // never be able to move: a payer who pays with a condition tree that names their own
-// key can take the output back after the store has shipped.
+// key can take the output back after the store has shipped. The resource is compared
+// as a resource, not as text (SameResource): the gateway's setting may spell it in
+// another form the daemon accepts.
 func (o Output) CreditProblem(resource string) string {
 	switch {
 	case o.Auth != SpendAuthKey:
 		return fmt.Sprintf("its spend authorization is %s, not Key: the merchant's key alone does not control it, and whoever its conditions name may take it back", o.Auth)
 	case o.Frozen:
 		return "it is frozen: nobody can spend it until the resource's issuer unfreezes it"
-	case resource != "" && o.Resource != resource:
+	case resource != "" && !SameResource(o.Resource, resource):
 		return fmt.Sprintf("it is in resource %q, not the resource invoices are paid in (%s)", o.Resource, resource)
 	}
 	return ""
