@@ -105,7 +105,8 @@ const reconcileInterval = 2 * time.Minute
 // recently closed layer-1 invoices (eventwatcher.Watcher.ReconcileClosed), which
 // catches late payments and overpayments the live event stream missed: every
 // closedLookbackInterval, and whenever the stream reconnects, every invoice that
-// expired within closedLookbackWindow is looked up again. 30 minutes and 24 hours
+// closed, or whose expiry passed, within closedLookbackWindow is looked up again
+// (an invoice held open by the expiry gate can close long after its expiry). 30 minutes and 24 hours
 // are PLACEHOLDER, UNCONFIRMED values: one wallet call per invoice closed in the
 // last day, per pass.
 const (

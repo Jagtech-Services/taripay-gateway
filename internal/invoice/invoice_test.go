@@ -989,3 +989,117 @@ func TestGetSnapshot_AmountSeen(t *testing.T) {
 	}
 	check("the other seen payment rejected", 0, 400)
 }
+
+// closedAt reads an invoice's closed_at; nil while it is NULL.
+func closedAt(t *testing.T, s *Store, id uuid.UUID) *time.Time {
+	t.Helper()
+	var at *time.Time
+	if err := s.db.QueryRow(context.Background(), `SELECT closed_at FROM invoices WHERE id = $1`, id).Scan(&at); err != nil {
+		t.Fatalf("read closed_at: %v", err)
+	}
+	return at
+}
+
+// An invoice records when it closed: the first time it reaches a terminal status,
+// kept after that, and NULL while it is open.
+func TestUpdateStatus_RecordsWhenTheInvoiceClosed(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+	inv, err := s.Create(ctx, "order-closed-at", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if at := closedAt(t, s, inv.ID); at != nil {
+		t.Errorf("a new invoice has closed_at %v, want NULL", *at)
+	}
+	if err := s.UpdateStatus(ctx, inv.ID, StatusSeen, nil); err != nil {
+		t.Fatalf("UpdateStatus(seen) error = %v", err)
+	}
+	if at := closedAt(t, s, inv.ID); at != nil {
+		t.Errorf("a seen invoice has closed_at %v, want NULL", *at)
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if err := s.UpdateStatusTx(ctx, tx, inv.ID, StatusExpired, nil); err != nil {
+		t.Fatalf("UpdateStatusTx(expired) error = %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if at := closedAt(t, s, inv.ID); at == nil {
+		t.Fatal("an expired invoice has no closed_at")
+	}
+
+	// A later write of a terminal status keeps the first close time.
+	if _, err := s.db.Exec(ctx, `UPDATE invoices SET closed_at = now() - interval '2 days' WHERE id = $1`, inv.ID); err != nil {
+		t.Fatalf("backdate closed_at: %v", err)
+	}
+	first := closedAt(t, s, inv.ID)
+	if err := s.UpdateStatus(ctx, inv.ID, StatusExpired, nil); err != nil {
+		t.Fatalf("UpdateStatus(expired again) error = %v", err)
+	}
+	if at := closedAt(t, s, inv.ID); at == nil || !at.Equal(*first) {
+		t.Errorf("closed_at after a second terminal write = %v, want the first close, %v", at, *first)
+	}
+
+	// The column follows the status if an invoice were ever reopened.
+	if err := s.UpdateStatus(ctx, inv.ID, StatusPending, nil); err != nil {
+		t.Fatalf("UpdateStatus(pending) error = %v", err)
+	}
+	if at := closedAt(t, s, inv.ID); at != nil {
+		t.Errorf("a reopened invoice has closed_at %v, want NULL", *at)
+	}
+}
+
+// The look-back lists closed invoices whose close or deadline, whichever is later,
+// falls in the window. An invoice held open long past its deadline and closed just
+// now is in it; one that closed and expired before the window is not; one cancelled
+// before the window but still payable until a deadline inside it is in it; and one
+// closed before closed_at was recorded goes by its deadline, as before.
+func TestListClosedPaymentIDsSince_KeysOnTheLaterOfDeadlineAndClose(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+	now := time.Now()
+	since := now.Add(-24 * time.Hour)
+	at := func(d time.Duration) *time.Time {
+		x := now.Add(d)
+		return &x
+	}
+	invoices := map[string]*Invoice{}
+	mk := func(name, chain, status string, expiresAt time.Time, closed *time.Time) {
+		t.Helper()
+		inv, err := s.Create(ctx, "order-"+name, 1000, time.Hour)
+		if err != nil {
+			t.Fatalf("Create(%s) error = %v", name, err)
+		}
+		if _, err := s.db.Exec(ctx, `UPDATE invoices SET chain = $2, status = $3, expires_at = $4, closed_at = $5 WHERE id = $1`, inv.ID, chain, status, expiresAt, closed); err != nil {
+			t.Fatalf("set up %s: %v", name, err)
+		}
+		invoices[name] = inv
+	}
+	// Hours apart, so neither clock skew nor the test's own run time matters.
+	mk("held-then-expired", ChainL1, StatusExpired, now.Add(-25*time.Hour), at(-time.Minute))
+	mk("expired-long-ago", ChainL1, StatusExpired, now.Add(-26*time.Hour), at(-25*time.Hour))
+	mk("cancelled-early", ChainL1, StatusCancelled, now.Add(-20*time.Hour), at(-26*time.Hour))
+	mk("closed-before-closed-at", ChainL1, StatusConfirmed, now.Add(-2*time.Hour), nil)
+	mk("closed-before-closed-at-long-ago", ChainL1, StatusExpired, now.Add(-30*time.Hour), nil)
+	mk("still-open", ChainL1, StatusPending, now.Add(-25*time.Hour), nil)
+	mk("other-chain", ChainOotle, StatusExpired, now.Add(-25*time.Hour), at(-time.Minute))
+
+	got, err := s.ListClosedPaymentIDsSince(ctx, ChainL1, since)
+	if err != nil {
+		t.Fatalf("ListClosedPaymentIDsSince() error = %v", err)
+	}
+	// Oldest first, by the later of the two times.
+	want := []string{invoices["cancelled-early"].PaymentID, invoices["closed-before-closed-at"].PaymentID, invoices["held-then-expired"].PaymentID}
+	if len(got) != len(want) {
+		t.Fatalf("ListClosedPaymentIDsSince() = %v, want %v (cancelled-early, closed-before-closed-at, held-then-expired)", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ListClosedPaymentIDsSince() = %v, want %v (cancelled-early, closed-before-closed-at, held-then-expired)", got, want)
+		}
+	}
+}

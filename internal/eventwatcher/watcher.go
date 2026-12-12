@@ -737,8 +737,9 @@ func (w *Watcher) Reconcile(ctx context.Context, getCompletedByPaymentID GetComp
 }
 
 // ReconcileClosed looks up, in the layer-1 wallet, every layer-1 invoice that has
-// closed (expired, been cancelled or confirmed) and whose expiry is after since,
-// and applies what it finds. It catches payments to recently closed invoices —
+// closed (expired, been cancelled or confirmed) and that closed, or whose expiry
+// passed, after since (invoice.Store.ListClosedPaymentIDsSince), and applies what
+// it finds. It catches payments to recently closed invoices —
 // late payments and overpayments — that the live event stream missed, which
 // Reconcile (open invoices only) and ConfirmDue (payments already recorded) do
 // not. It returns the number of invoices examined.
