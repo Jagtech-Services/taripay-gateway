@@ -978,12 +978,14 @@ server {
     location = /invoice {
         proxy_pass http://127.0.0.1:8090;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
     }
 
     # GET /invoice/{id} and POST /invoice/{id}/cancel
     location /invoice/ {
         proxy_pass http://127.0.0.1:8090;
         proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
     }
 
     # Everything else, including /admin and /health, is not served.
@@ -1008,7 +1010,12 @@ More to consider at the proxy:
 - **Rate limiting.** The gateway has none. Add a limit at the proxy.
 - **The store's address.** If the store's server has a fixed IP address, also restrict
   the two `POST` endpoints to it.
-- **Access logs.** The gateway does not log requests. Use the proxy's access log.
+- **Access logs.** The gateway does not log requests, only refused ones. Use the
+  proxy's access log.
+- **The caller's address.** Behind a proxy, the gateway sees every request coming from
+  the proxy. It logs a refused request with its `X-Forwarded-For` header too, which the
+  example sets to the caller's address. The gateway does not otherwise trust or use
+  that header.
 - **Checkout pages on another site.** The gateway sends no CORS headers. If a page on
   the store's own domain reads `GET /invoice/{id}` from the customer's browser, either
   add the `Access-Control-Allow-Origin` header for the store's site at the proxy, or
@@ -1016,9 +1023,13 @@ More to consider at the proxy:
 
 ### Reaching the admin UI
 
-The admin UI shows the wallet's address and balances, the invoices, and the 20 most
-recent webhook deliveries, and lets you re-send a failed webhook. It exists only when
-`TARIPAY_ADMIN_AUTH_TOKEN` is set.
+The admin UI shows the wallet's address and balances, the most recent invoices and
+webhook deliveries, and the number of abandoned webhooks. Its invoice page
+(`/admin/invoices`) and webhook page (`/admin/webhooks`) list all of them, and the
+webhook page lets you re-send a webhook (see
+[Failed and abandoned webhooks](#failed-and-abandoned-webhooks)). It exists only when
+`TARIPAY_ADMIN_AUTH_TOKEN` is set. Every refused sign-in is logged with
+`admin: authentication failed`.
 
 The browser sends the token with every request, so do not serve the admin UI through
 the public proxy. The simplest safe way is an SSH tunnel to the server:
@@ -1035,20 +1046,30 @@ username and the admin token as the password. Scripts can send
 
 ### The health endpoint
 
-`GET /health` needs no token. It checks two things:
+`GET /health` needs no token. It answers `200` with `"status":"ok"` when every check
+passes, and `503` with `"status":"unavailable"` when any fails. The body names each
+check and gives the gateway's `version`. The README describes it in its
+[invoice API](../README.md#invoice-api) table.
 
-- `wallet_connected`: the layer-1 wallet answers and reports that it is online.
-- `db_connected`: Postgres answers.
+| Field | `false` when |
+|---|---|
+| `wallet_connected` | The layer-1 wallet does not answer within 3 seconds, refuses the gateway, or does not report itself online. |
+| `db_connected` | Postgres does not answer within 3 seconds. |
+| `wallet_checked` | No layer-1 wallet check has counted for 40 minutes: the wallet answers but is not taking in new blocks (stuck, catching up, or on a network that makes none), or its checks keep failing. Layer-1 invoices past their deadline are being held: see [Held invoices](#held-invoices). The 40 minutes count from the last check that counted, or from the gateway's first check after it started, so for the first 40 minutes after a restart this stays `true`. |
+| `ootle_connected` | Present only while Ootle is on, or while Ootle invoices from a run that had it on are still open. `false` from startup until the first complete poll of the wallet daemon; once the last complete poll finished more than three poll intervals plus one minute ago (1 minute 45 seconds at the default 15 seconds); once polls complete but none has counted for that long plus two minutes (3 minutes 45 seconds), because the daemon keeps failing before it has answered for two minutes in a row; and while Ootle is switched off, or the daemon serves another account or resource than open Ootle invoices were issued for. |
 
-If both are true it answers `200` with `"status":"ok"`. If either is false it answers
-`503` with `"status":"unavailable"`. It also reports the gateway's `version`.
+The wallet and the database are asked at the same time, each with its own 3-second
+limit. `wallet_checked` and `ootle_connected` come from the gateway's own recent
+checks, so the probe never waits on them. A `503` for `wallet_checked` alone means the
+wallet answers but layer-1 invoices past their deadline are being held. On a test
+network with long gaps between blocks this can also happen for a few minutes on a
+healthy chain; the README gives the numbers under
+[Invoice lifecycle and webhook events](../README.md#invoice-lifecycle-and-webhook-events).
+The 3 seconds and the 40 minutes are provisional.
 
-It does **not** check the Ootle wallet daemon, the store's webhook address, or whether
-webhooks are being delivered.
-
-Both checks share one five-second limit. If the wallet takes the whole five seconds to
-answer, the database check has no time left and is reported as not connected too,
-whatever its real state. Check the wallet first.
+`GET /health` does not check the store's webhook address or whether webhooks are being
+delivered. Watch for abandoned webhooks instead: see
+[Failed and abandoned webhooks](#failed-and-abandoned-webhooks).
 
 ### The container health check
 
@@ -1063,82 +1084,166 @@ docker compose ps
 
 - Docker Compose shows this state but does not restart a container because it is
   unhealthy. Alert on it instead.
-- The gateway is `unhealthy` whenever the layer-1 wallet is offline, including while a
-  new wallet is still connecting.
+- The gateway is `unhealthy` whenever any field of `GET /health` is `false`: while the
+  layer-1 wallet is offline, including while a new wallet is still connecting, while
+  Postgres is down, after 40 minutes of held layer-1 invoices, and while Ootle polls
+  are not completing.
 - If you change the port in `TARIPAY_HTTP_LISTEN_ADDR`, set `TARIPAY_HEALTHCHECK_URL` to
   match, or the container is reported `unhealthy` although the gateway works.
 
+### Held invoices
+
+The gateway never expires an unpaid invoice while it cannot yet tell whether it was paid
+on time. It holds the invoice open instead. A held invoice is still `pending`, with an
+`expires_at` in the past:
+
+- `POST /invoice` for its order answers `409` with `"reason": "overdue"` and the
+  invoice, whatever the amount. The store must not bill the order again until the
+  invoice has closed. The README explains this under
+  [Retries and billing an order again](../README.md#retries-and-billing-an-order-again).
+- It closes as `confirmed` if a payment made on time turns up, for example once a
+  wallet outage ends, and as `expired` once the gateway has checked and found none.
+
+**How long an unpaid invoice takes to expire** while everything is healthy. The README
+explains the rule under
+[Invoice lifecycle and webhook events](../README.md#invoice-lifecycle-and-webhook-events);
+all its timings are provisional.
+
+- **Layer 1:** about 6 to 12 minutes after `expires_at` with two-minute blocks (median
+  7; slow blocks make it longer, about 1 in 100 takes over 15 minutes). The gateway
+  checks the wallet every two minutes. It expires an invoice once a check that started
+  more than a minute after the deadline has read the wallet's scanned height, a later
+  check has seen that height rise, and a check at least a minute after that has looked
+  up every open invoice, all while the wallet was healthy. After the gateway starts,
+  or the wallet recovers from an outage, a stall or a catch-up, the wallet has to stay
+  healthy for two minutes first; invoices already past their deadline then expire 6 to
+  13 minutes later (median 7 to 9). Tested on Esmeralda: 393 and 449 seconds after the
+  deadline, and 574 seconds after the wallet came back from an outage.
+- **Ootle:** about 2 to 3 minutes after `expires_at`, once a complete poll that started
+  at least two minutes after the deadline has counted. For about two minutes after the
+  gateway starts, or after the daemon comes back, polls do not count yet, so no Ootle
+  invoice is expired.
+
+**What holds invoices without limit.** Each of these holds every invoice of that chain
+that is past its deadline, for as long as it lasts:
+
+| Cause | What you see | What to do |
+|---|---|---|
+| The layer-1 wallet is down, unreachable or refuses the gateway | `"wallet_connected":false`; `layer-1 wallet check incomplete: could not read the wallet's state: ...` | Bring the wallet back, or restore the credentials and method list the log names. |
+| The layer-1 wallet answers but is offline, stuck (its scanned height has not moved for 20 minutes), catching up or rescanning | `layer-1 wallet check incomplete` or `still incomplete, now because ...` with the reason; after 40 minutes `"wallet_checked":false` | Get the wallet back in step with the network: its connection to a base node, or time to catch up. |
+| Postgres is down or refuses writes | `"db_connected":false`; checks and polls do not complete | Bring Postgres back. |
+| The Ootle daemon is down, or its API key no longer works | `"ootle_connected":false`; `POST /invoice` for Ootle answers `502`; `ootle poll loop` errors | Bring the daemon back, or give the gateway a working key. |
+| `TARIPAY_OOTLE_ACCOUNT` or `TARIPAY_OOTLE_RESOURCE_ADDRESS` was changed, or the daemon now serves another default account, while Ootle invoices are open | Every Ootle poll fails with an error that names the account or resource; `"ootle_connected":false`; no new Ootle invoices | Restore the old setting. Change it only once no Ootle invoice is open. |
+| Ootle was switched off (`TARIPAY_OOTLE_WALLETD_URL` unset) while Ootle invoices are open | A `WARNING` at startup naming them; `"ootle_connected":false` | Set it again. Switch Ootle off only once no Ootle invoice is open. |
+
+In every case, **restore what changed; do not cancel the held invoices to clear the
+state.** While nothing can see their payments, a cancel always succeeds, even for a
+customer who has paid. The store then sees a cancelled invoice with nothing received
+and may bill the order again, and the payment is only reported later, as
+`payment.late` on the cancelled invoice. The README says when cancelling one is
+justified, under [Ootle (layer 2) invoices](../README.md#ootle-layer-2-invoices).
+
+The log tells you what is held and why:
+
+- `eventwatcher: expiry: holding 2 l1 invoice(s) open past their deadline until the wallet has been checked again (checked up to: ...; now: ...)`,
+  when the number changes and every 10 minutes while it does not. `now:` says what the
+  gateway is waiting for.
+- `eventwatcher: layer-1 wallet check incomplete: <reason>` when layer-1 checks stop
+  counting, `layer-1 wallet check still incomplete, now because <reason>` when the
+  reason changes, and `layer-1 wallet checks are complete again; expiry of layer-1 invoices resumes`
+  when they count again.
+- `eventwatcher: poll ootle: the wallet daemon answers again, but may still be scanning for outputs it missed: ...`
+  after an Ootle outage, and `the wallet daemon has answered for 2m0s; Ootle polls count`
+  when Ootle polls count again.
+- `eventwatcher: expiry: no invoices are held for a wallet check any more` once the
+  last held invoice is decided.
+
 ### When a piece stops
 
-Tested: Postgres, the layer-1 wallet and the Ootle wallet daemon were each stopped and
-restarted while the gateway kept running. Each time the gateway recovered by itself,
-without a restart. During the layer-1 wallet and Postgres outages, `GET /health`
-answered `503`. After a Postgres outage, still restart the gateway: see the Postgres
-point below.
-
-- **The layer-1 wallet.** Payments are only as visible as the wallet: while it is down
-  or still catching up, nothing is detected. Tested: with the wallet stopped while a
-  payment was mined, the gateway recorded the payment about 70 seconds after the wallet
-  came back, dated it at the time of its block rather than when it was noticed, and
-  confirmed it at the usual depth. From reading the code: the expiry check does not
-  need the wallet, so if an invoice's deadline passes during the outage, the invoice is
-  closed as expired, and a payment found afterwards is reported as `payment.late` even
-  if it was mined before the deadline. Keep wallet outages short, and handle such
-  orders by hand.
-- **The Ootle wallet daemon.** Ootle payments are not seen while it is down, and the
-  gateway logs every failed poll. It catches up on the next poll after the daemon is
-  back.
-- **Postgres.** The gateway cannot record payments or create invoices while it is down.
-  If Postgres is down when the gateway starts, the gateway exits and Docker restarts it.
-  From reading the code: a layer-1 payment that the wallet reports while Postgres is
-  down is not retried. It is recorded only when the wallet reports a further change to
-  that payment, or when the gateway next connects to the wallet: at startup, or after
-  its connection to the wallet dropped. Meanwhile, once Postgres is back, the expiry
-  check closes an invoice whose deadline has passed, because no payment for it is in
-  the ledger. So after any Postgres outage, run `docker compose restart gateway`
-  promptly: at startup the gateway re-reads the payments of every open invoice from
-  the wallet. An invoice that was closed before the restart is not re-read: compare
-  the wallet's transactions during the outage with your orders by hand. Ootle payments
-  are not lost this way: the gateway tries them again at the next poll.
+- **The layer-1 wallet.** Nothing is detected while it is down or still catching up,
+  invoices past their deadline are held, and `GET /health` answers `503`. When it is
+  back, the gateway looks every open invoice up, and invoices that closed or passed
+  their deadline in the last 24 hours, dates each payment by its block and decides the
+  held invoices. Tested twice on Esmeralda, with the wallet stopped while a payment was
+  mined and the invoices' deadline passing during the outage: each time the payment
+  was recorded with its block's time (in the first test about 70 seconds after the
+  wallet came back) and confirmed, no `payment.late` was sent, and the unpaid invoice
+  expired only after the wallet came back.
+- **The Ootle wallet daemon.** Ootle payments are not seen while it is down, and Ootle
+  invoices past their deadline are held. About 1 minute 45 seconds after the last
+  complete poll the gateway stops issuing Ootle invoices and `GET /health` answers
+  `503`. When the daemon is back, new payments are dated from the last poll that
+  counted before the outage. Tested on Esmeralda with a payment sent at the start of
+  an outage that spanned the deadline: the payment was confirmed as on time once the
+  daemon was back, and the unpaid invoice expired within about a minute and a half of
+  that.
+- **Postgres.** The gateway cannot create invoices (`500`) or record payments while it
+  is down, `GET /health` answers `503`, and invoices past their deadline are held,
+  because no check or poll completes. If Postgres is down when the gateway starts, the
+  gateway exits and Docker restarts it. From reading the code: once Postgres is back,
+  the next two-minute wallet check records any layer-1 payment the wallet reported in
+  the meantime, and the next Ootle poll catches up. No restart is needed.
 - **The store's webhook address.** Tested: while the receiver was down, deliveries were
   retried with growing intervals, and once it was back they arrived in order and with
-  valid signatures. See [Failed webhooks](#failed-webhooks) for how long retries go on.
-- **The gateway itself.** See [Upgrading](#upgrading) for what happens to payments that
-  arrive while it is stopped.
+  valid signatures. See [Failed and abandoned webhooks](#failed-and-abandoned-webhooks)
+  for how long retries go on.
+- **The gateway itself.** Tested: a gateway killed while a payment was waiting for
+  confirmations confirmed it after the restart, and the store got exactly one
+  `payment.seen` and one `payment.confirmed` for it. See [Upgrading](#upgrading) for
+  what happens to payments that arrive while it is stopped.
 
 ### What to watch
 
 There is no metrics endpoint. Monitor these instead:
 
 - `GET /health`, requested from the server itself or through a route only your
-  monitoring system can use.
-- Webhook deliveries that stay `failed`. A failed attempt is not written to the log.
-  See [Failed webhooks](#failed-webhooks).
+  monitoring system can use. Alert on any `503`, and say which field was `false`.
+- Abandoned webhooks: the admin dashboard shows their number, and
+  `/admin/webhooks?status=abandoned` lists them. See
+  [Failed and abandoned webhooks](#failed-and-abandoned-webhooks).
 - The gateway's log. It writes plain text lines, each starting with the date and time
   in UTC, which you read with `docker compose logs gateway`.
+
+The log does not repeat a failure on every try. A failing check (`gateway: wallet check`,
+`gateway: closed-invoice look-back`, `gateway: confirmation loop`,
+`gateway: ootle poll loop`, and the `gateway: health: ...` checks) is logged when it
+starts failing, when the failure changes, every 10 minutes while it lasts with a count
+of the repeats in between, and once more with `succeeding again` when it recovers.
+Refused requests to the admin UI and the invoice API are logged at most about once a
+second, with a count of the refusals in between. Two kinds of line are not limited:
+the event-stream reconnects, about three lines per attempt, with the wait between
+attempts growing from 1 to 30 seconds while the wallet stays down, and a failing
+expiry sweep (`ttl sweep loop`), one line a minute. The 10 minutes and the one second
+are provisional.
 
 Log lines worth an alert:
 
 | Text in the line | What it means |
 |---|---|
-| `WARNING` | A setting is missing and a feature is switched off, or the Ootle wallet daemon did not answer. Only at startup. |
-| `eventwatcher: stream error` or `restarting in` | The connection to the layer-1 wallet dropped, or the wallet cannot be reached. The gateway keeps reconnecting by itself, waiting up to 30 seconds between tries, and re-reads open invoices each time. |
-| `health: wallet connectivity check` or `health: db ping` | A health check could not reach the wallet or the database. The line gives the reason. |
-| `poll ootle: list outputs` | The Ootle wallet daemon could not be read. Ootle payments are not seen until this stops. |
-| `confirmation loop`, `confirm due`, `expire due`, `webhook: worker`, or `ttl sweep loop` followed by an error | A background task failed, usually because the wallet or the database did not answer. It tries again by itself. |
-| `apply transaction` followed by an error | A layer-1 payment could not be recorded, usually because the database did not answer. A payment already recorded and waiting for confirmations is tried again by the 30-second re-check. A payment not yet recorded is not: restart the gateway once the database answers again. See [When a piece stops](#when-a-piece-stops). |
+| `WARNING` | At startup: a setting is missing, misspelled or suspicious, a wallet does not answer yet, or Ootle invoices are open while Ootle is off. While running: an abandoned webhook, or a clock set back (Ootle). The rest of the line says what. |
+| `INSECURE` | A secret is shorter than 32 characters, or the wallet is reached across a network without TLS or credentials. Only at startup. |
+| `layer-1 wallet check incomplete` or `expiry: holding` | Invoices past their deadline are held. See [Held invoices](#held-invoices). |
+| `gateway: wallet check`, `closed-invoice look-back`, `confirmation loop` or `ootle poll loop` followed by an error | A background check failed, usually because a wallet or the database did not answer. It tries again by itself. |
+| `health: wallet connectivity check`, `health: db ping`, `health: ootle` or `health: layer-1 wallet checks` | A `GET /health` check failed. The line gives the reason. |
+| `eventwatcher: stream error` or `restarting in` | The connection to the layer-1 wallet's event stream dropped. The gateway reconnects by itself, and the two-minute wallet check covers the gap. |
+| `the wallet refused` | The layer-1 wallet refused the gateway's credentials or a method. The line says which setting to change. |
+| `webhook: ... attempt N failed` | A webhook delivery failed; the line gives the reason and the next retry. |
+| `webhook: WARNING: ABANDONED` or `abandoned webhook deliveries` | The gateway has stopped retrying a webhook the store has not received. |
+| `authentication failed` | A request to the admin UI (`admin:`) or the invoice API (`gateway: invoice API:`) was refused. The line gives the path, the caller's address and its `X-Forwarded-For` header. |
 | `skipping webhook` | Something happened to an invoice while no webhook address was set. That event is never sent. |
 | `PAYMENT ON CLOSED INVOICE` | Money arrived for an invoice that was already paid, expired or cancelled. The store is told (`payment.overpaid` or `payment.late`); a person has to decide what to do with the money. |
 | `WRONG CHAIN` | A payment on one network quoted the payment ID of an invoice on the other. It was not counted. |
 | `possible reorg` | The wallet now reports a payment the gateway already confirmed as not confirmed. The gateway keeps it as confirmed. Check it by hand. |
+| `NEEDS MANUAL REVIEW` | A payment could not be recorded and was skipped, or an invoice was closed without one of its transactions. Check it by hand. |
 | `no invoice found for payment_id` | The wallet received a payment that belongs to no invoice the gateway knows. Normal for payments that are not for an invoice. Expect it after a database restore. |
 | `correlation_id` | An internal error. The same ID was returned to the caller. |
 
 These lines are normal and need no alert:
-`ootle poll loop: recorded ... payment update(s)`,
-`ttl sweep loop: expired ... invoice(s)` and
-`eventwatcher: reconcile: examined ... non-terminal invoice(s)`. The last one is written
-at every reconnection, also when the wallet could not be read.
+`eventwatcher: reconcile: checked ... open layer-1 invoice(s) in the wallet` (at every
+connection of the event stream), `closed-invoice look-back: checked ...`,
+`ootle poll loop: checked ... new or changed output(s) against the ledger`,
+`ttl sweep loop: expired ... invoice(s)`, `webhook: ... delivered on attempt ...` and
+`expiry: no invoices are held for a wallet check any more`.
 
 ## Webhooks
 
@@ -1154,55 +1259,67 @@ What the operator needs to get right:
 
 - **One address.** The gateway sends every webhook to the single address in
   `TARIPAY_WEBHOOK_CALLBACK_URL`. The gateway must be able to reach it.
+- **A full address.** It must be an absolute `https://` (or `http://`) URL with a host
+  name. Anything else, such as `shop.example.com/webhook`, stops the gateway at
+  startup.
 - **HTTPS.** Use an `https://` address. The signature stops forged webhooks, but it does
   not hide their content, which includes order references and amounts.
 - **A valid certificate.** For an `https` address the gateway checks the store's
   certificate against public certificate authorities. It has no option to skip that
   check, so a self-signed certificate makes every delivery fail.
-- **No redirects.** Use the exact, final address. The gateway follows redirects, and a
-  redirected `POST` can arrive as a `GET` without its content and still be recorded as
-  delivered. Check with `curl -i -X POST <address>`: the answer must not be a `3xx`.
+- **No redirects.** Use the exact, final address. The gateway does not follow
+  redirects: a `3xx` answer counts as a failed attempt and is retried, and the log
+  adds `the callback URL redirects; redirects are not followed`. Check with
+  `curl -i -X POST <address>`: the answer must not be a `3xx`.
 - **Answer quickly.** The store must answer with a `2xx` status within 10 seconds, or
   the attempt counts as failed and is retried.
-- **Set it before go-live.** While no address is set, events are not queued. They are
-  not sent later.
-- **Changing the address.** Webhooks already queued keep the address they were queued
-  with, and automatic retries go there. A retry by hand goes to the current address.
+- **Set it before go-live.** While no address is set, events are not queued, and they
+  are not sent later. Webhooks queued before the address was removed are kept, unsent,
+  and their 24 hours keep running.
+- **Changing the address.** Every attempt goes to the address configured at the time of
+  the attempt, including retries of webhooks queued earlier.
 - **Changing the secret.** Change it at the store and in the gateway together. Every
   attempt, including a retry of an old webhook, is signed with the gateway's current
   secret.
 
-### Failed webhooks
+Every attempt is logged with its outcome.
+
+### Failed and abandoned webhooks
 
 A delivery is marked `failed` after its first failed attempt. The gateway keeps
 retrying it by itself, starting 30 seconds later and doubling the wait up to one hour,
-until the delivery is 24 hours old or has been tried 40 times, whichever comes first.
-With these intervals the 24 hours normally run out first. After that it stays `failed`
-until a person re-sends it.
+until the next retry would fall 24 hours or more after the webhook was queued, or it
+has been tried 40 times. With these intervals the 24 hours normally run out first. A
+later webhook for the same invoice stays `pending` until the earlier one is delivered
+or given up on, so webhooks for one invoice arrive in order. These retry values are
+provisional.
 
-The admin UI's dashboard lists the 20 most recent deliveries, with a **Retry** button
-next to each failed one. To see every webhook that has not been delivered, ask the
-database:
+When the gateway gives up, the webhook is **abandoned**: the store has not received it,
+and nothing will send it unless you do. The gateway then:
 
-```sh
-docker compose exec -T postgres psql -U taripay -d taripay -c \
-  "SELECT id, invoice_id, status, attempts, response_code, last_error, created_at
-     FROM webhook_deliveries WHERE status <> 'delivered' ORDER BY created_at"
-```
+- logs `webhook: WARNING: ABANDONED` with the delivery, the invoice, the event and the
+  reason;
+- logs `webhook: WARNING: abandoned webhook deliveries: <number>` at every start while
+  any are left;
+- shows the number on the admin dashboard, with a link to
+  `/admin/webhooks?status=abandoned`.
 
-The gateway still looks after rows that are less than 24 hours old: a `failed` one is
-being retried, and a `pending` one is on its way or waiting behind an earlier webhook
-for the same invoice. A row that is older is not sent again unless you do it.
+The admin UI's webhook page, `/admin/webhooks`, lists every delivery, newest first, 50
+to a page, and can show only those that are `pending`, `failed`, `abandoned` or
+`delivered`. A **Retry** button next to each failed delivery, and next to a pending one
+the gateway will not send by itself any more, sends it once more, at once, to the
+address configured now. Fix the store's endpoint or the address first, then retry the
+abandoned webhooks the store still needs.
 
-To re-send one that is no longer on the dashboard, call the same address the button
-uses. This reads the admin token from `.env` without putting it on a command line:
+Scripts can call the same address the button uses. This reads the admin token from
+`.env` without putting it on a command line:
 
 ```sh
 grep '^TARIPAY_ADMIN_AUTH_TOKEN=' .env | sed 's/^[^=]*=/Authorization: Bearer /' |
   curl -s -X POST -H @- http://127.0.0.1:8090/admin/webhooks/<delivery id>/retry
 ```
 
-The answer is a piece of the dashboard's HTML. It contains a line that says whether the
+The answer is a piece of the page's HTML. It contains a line that says whether the
 retry was delivered.
 
 ## Database migrations and upgrades
@@ -1278,7 +1395,7 @@ up when it starts:
   payment is dated from the restart, and is reported as late if its invoice expired in
   the meantime.
 - **Webhooks** waiting in the queue are sent after the restart, unless they are more
-  than 24 hours old by then. See [Failed webhooks](#failed-webhooks).
+  than 24 hours old by then. See [Failed and abandoned webhooks](#failed-and-abandoned-webhooks).
 
 Upgrade the wallets separately, following their own projects' instructions, and back
 them up first. Rehearse every upgrade on your test deployment.
@@ -1603,7 +1720,7 @@ on that machine. Observed:
 - An invoice written straight into the database with a deadline in the past was closed
   as `expired` by the gateway within a minute. Its webhook to the address where nothing
   listens was marked `failed`. The query and the re-send command under
-  [Failed webhooks](#failed-webhooks) worked.
+  [Failed and abandoned webhooks](#failed-and-abandoned-webhooks) worked.
 - The backup and restore commands under [Backups](#backups) worked: an invoice created
   after the backup was gone after the restore, and the gateway started normally on the
   restored database. Restoring on a new, empty database volume worked too.
