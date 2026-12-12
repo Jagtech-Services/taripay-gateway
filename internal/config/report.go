@@ -3,10 +3,11 @@ package config
 import (
 	"fmt"
 	"math"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/Jagtech-Services/taripay-gateway/internal/safeurl"
 )
 
 // MinSecretLength is the length below which Warnings calls the admin token, the
@@ -81,8 +82,10 @@ func UnknownEnvVars(environ []string) []string {
 // Summary describes the effective configuration on one line, as config-file
 // key=value pairs, for logging at startup. Secrets (the Postgres DSN, the wallet
 // gRPC password, the tokens, the HMAC secret and the Ootle API key) appear only as
-// set or unset, and a password or query value inside a URL is masked (see
-// redactURL).
+// set or unset, and the webhook and Ootle URLs only as their scheme, host and port
+// and a fingerprint (safeurl.Describe): a store or a proxy in front of the wallet
+// daemon can take a credential in the path as easily as in the query or the user
+// information, so no part of either that could hold one is logged.
 func (c *Config) Summary() string {
 	pairs := []struct{ key, value string }{
 		{"config_file", strconv.Quote(c.ConfigFile)},
@@ -97,11 +100,11 @@ func (c *Config) Summary() string {
 		{"confirmation_depth", strconv.Itoa(c.ConfirmationDepth)},
 		{"invoice_ttl_minutes", strconv.Itoa(c.InvoiceTTLMinutes)},
 		{"payment_settle_grace_minutes", strconv.Itoa(c.PaymentSettleGraceMinutes)},
-		{"webhook_callback_url", strconv.Quote(redactURL(c.WebhookCallbackURL))},
+		{"webhook_callback_url", strconv.Quote(safeurl.Describe(c.WebhookCallbackURL))},
 		{"webhook_hmac_secret", secretState(c.WebhookHMACSecret)},
 		{"admin_auth_token", secretState(c.AdminAuthToken)},
 		{"api_auth_token", secretState(c.APIAuthToken)},
-		{"ootle_walletd_url", strconv.Quote(redactURL(c.OotleWalletdURL))},
+		{"ootle_walletd_url", strconv.Quote(safeurl.Describe(c.OotleWalletdURL))},
 		{"ootle_walletd_api_key", secretState(c.OotleWalletdAPIKey)},
 		{"ootle_account", strconv.Quote(c.OotleAccount)},
 		{"ootle_resource_address", strconv.Quote(c.OotleResourceAddress)},
@@ -202,27 +205,4 @@ func secretState(s string) string {
 		return "unset"
 	}
 	return "set"
-}
-
-// redactURL masks the password in a URL's user information and the value of every
-// query parameter (a store's webhook URL may carry a key in its query string),
-// keeping the parameter names, and drops any fragment.
-func redactURL(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		// Never echo a string that could not be parsed: it may hold anything.
-		return "(unparseable URL)"
-	}
-	if u.RawQuery != "" {
-		query := u.Query()
-		for name := range query {
-			query[name] = []string{"xxxxx"}
-		}
-		u.RawQuery = query.Encode()
-	}
-	u.Fragment, u.RawFragment = "", ""
-	return u.Redacted()
 }

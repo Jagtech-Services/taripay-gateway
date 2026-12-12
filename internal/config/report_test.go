@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/Jagtech-Services/taripay-gateway/internal/safeurl"
 )
 
 func TestUnknownEnvVars(t *testing.T) {
@@ -53,17 +55,17 @@ func TestSummary_ShowsSecretsOnlyAsSetOrUnset(t *testing.T) {
 		ConfirmationDepth:         10,
 		InvoiceTTLMinutes:         30,
 		PaymentSettleGraceMinutes: 60,
-		WebhookCallbackURL:        "https://hook-user:hook-password@shop.example/taripay?wc-api=taripay&key=query-secret#frag-secret",
+		WebhookCallbackURL:        "https://hook-user:hook-password@shop.example/taripay/path-secret?wc-api=taripay&key=query-secret",
 		WebhookHMACSecret:         hmacSecret,
 		AdminAuthToken:            adminToken,
-		OotleWalletdURL:           "http://127.0.0.1:5100",
+		OotleWalletdURL:           "http://127.0.0.1:5100/proxy-secret",
 		OotleWalletdAPIKey:        ootleKey,
 		OotleResourceAddress:      DefaultOotleResourceAddress,
 		OotlePollSeconds:          15,
 	}
 	got := cfg.Summary()
 
-	for _, secret := range []string{dsn, "dsn-password", hmacSecret, adminToken, ootleKey, "hook-password", "query-secret", "frag-secret"} {
+	for _, secret := range []string{dsn, "dsn-password", hmacSecret, adminToken, ootleKey, "hook-user", "hook-password", "path-secret", "query-secret", "wc-api", "proxy-secret"} {
 		if strings.Contains(got, secret) {
 			t.Errorf("Summary() reveals %q: %s", secret, got)
 		}
@@ -76,11 +78,11 @@ func TestSummary_ShowsSecretsOnlyAsSetOrUnset(t *testing.T) {
 		"confirmation_depth=10",
 		"invoice_ttl_minutes=30",
 		"payment_settle_grace_minutes=60",
-		`webhook_callback_url="https://hook-user:xxxxx@shop.example/taripay?key=xxxxx&wc-api=xxxxx"`,
+		`webhook_callback_url="https://shop.example (sha256:` + safeurl.Fingerprint(cfg.WebhookCallbackURL) + `)"`,
 		"webhook_hmac_secret=set",
 		"admin_auth_token=set",
 		"api_auth_token=unset",
-		`ootle_walletd_url="http://127.0.0.1:5100"`,
+		`ootle_walletd_url="http://127.0.0.1:5100 (sha256:` + safeurl.Fingerprint(cfg.OotleWalletdURL) + `)"`,
 		"ootle_walletd_api_key=set",
 		`ootle_account=""`,
 		"ootle_poll_seconds=15",
@@ -150,22 +152,6 @@ func TestWarnings_SettleGraceTooShortForDepth(t *testing.T) {
 		}
 		if tc.warn && regexp.MustCompile(`-[0-9]`).MatchString(got[0]) {
 			t.Errorf("depth %d, grace %d: warning %q contains a negative figure", tc.depth, tc.grace, got[0])
-		}
-	}
-}
-
-func TestRedactURL(t *testing.T) {
-	for _, tc := range []struct{ in, want string }{
-		{"", ""},
-		{"http://127.0.0.1:5100", "http://127.0.0.1:5100"},
-		{"https://u:p@shop.example/hook", "https://u:xxxxx@shop.example/hook"},
-		{"https://shop.example/hook?token=abc", "https://shop.example/hook?token=xxxxx"},
-		{"https://shop.example/hook#abc", "https://shop.example/hook"},
-		// Never echoed when it cannot be parsed.
-		{"http://[::1:secret", "(unparseable URL)"},
-	} {
-		if got := redactURL(tc.in); got != tc.want {
-			t.Errorf("redactURL(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }

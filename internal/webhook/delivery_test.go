@@ -21,6 +21,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Jagtech-Services/taripay-gateway/internal/safeurl"
 )
 
 // ---- redirects ----
@@ -297,8 +299,8 @@ func TestAttempt_SendsToTheGivenCallbackURL(t *testing.T) {
 	if !reflect.DeepEqual(spy.urls, []string{currentURL}) {
 		t.Errorf("sent to %v, want [%s]", spy.urls, currentURL)
 	}
-	if got := mustGet(t, s, d.ID); got.CallbackURL != staleURL {
-		t.Errorf("stored CallbackURL = %q, want it unchanged (%q)", got.CallbackURL, staleURL)
+	if got := mustGet(t, s, d.ID); got.CallbackURL != safeurl.Describe(staleURL) {
+		t.Errorf("stored CallbackURL = %q, want it unchanged (%q)", got.CallbackURL, safeurl.Describe(staleURL))
 	}
 }
 
@@ -339,6 +341,8 @@ func TestWorker_DeliverDue_SendsToTheConfiguredCallbackURL(t *testing.T) {
 		t.Fatalf("Create() error = %v", err)
 	}
 
+	stored := map[uuid.UUID]string{failing: mustGet(t, s, failing).CallbackURL, queued.ID: queued.CallbackURL}
+
 	spy := &spySender{statusCode: 200}
 	if n, err := NewWorker(s, spy).WithCallbackURL(currentURL).DeliverDue(ctx); err != nil || n != 2 {
 		t.Fatalf("DeliverDue() = %d, %v; want 2, nil", n, err)
@@ -351,8 +355,8 @@ func TestWorker_DeliverDue_SendsToTheConfiguredCallbackURL(t *testing.T) {
 		if got.Status != StatusDelivered {
 			t.Errorf("delivery %s Status = %q, want %q", id, got.Status, StatusDelivered)
 		}
-		if got.CallbackURL != staleURL {
-			t.Errorf("delivery %s stored CallbackURL = %q, want it unchanged (%q)", id, got.CallbackURL, staleURL)
+		if got.CallbackURL != stored[id] {
+			t.Errorf("delivery %s stored CallbackURL = %q, want it unchanged (%q)", id, got.CallbackURL, stored[id])
 		}
 	}
 }
@@ -398,22 +402,72 @@ func TestWorker_NoCallbackURLSendsNothing(t *testing.T) {
 	}
 }
 
-// A worker that has not been given the configured URL (internal/eventwatcher's
-// built-in one, which sends inline what its watcher has just queued) sends to the URL
-// stored on the row.
-func TestWorker_WithoutCallbackURLSendsToTheStoredURL(t *testing.T) {
+// A worker that has not been given a callback URL sends nothing. It used to send to
+// the URL stored on the row, which the rows no longer hold (see
+// TestStore_StoresOnlyADescriptionOfTheCallbackURL).
+func TestWorker_WithoutCallbackURLSendsNothing(t *testing.T) {
 	s, invoiceID := setupStore(t)
 	ctx := context.Background()
 
-	if _, err := s.Create(ctx, invoiceID, "https://stored.example/webhook", []byte(`{}`)); err != nil {
+	d, err := s.Create(ctx, invoiceID, "https://stored.example/webhook", []byte(`{}`))
+	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
 	spy := &spySender{statusCode: 200}
-	if n, err := NewWorker(s, spy).DeliverDue(ctx); err != nil || n != 1 {
-		t.Fatalf("DeliverDue() = %d, %v; want 1, nil", n, err)
+	if n, err := NewWorker(s, spy).DeliverDue(ctx); err != nil || n != 0 {
+		t.Fatalf("DeliverDue() = %d, %v; want 0, nil", n, err)
 	}
-	if !reflect.DeepEqual(spy.urls, []string{"https://stored.example/webhook"}) {
-		t.Errorf("sent to %v, want the stored URL", spy.urls)
+	if len(spy.urls) != 0 {
+		t.Errorf("sent to %v, want nothing sent", spy.urls)
+	}
+	if got := mustGet(t, s, d.ID); got.Status != StatusPending || got.Attempts != 0 {
+		t.Errorf("Status = %q, Attempts = %d; want pending, 0 (untouched)", got.Status, got.Attempts)
+	}
+}
+
+// The callback URL can carry credentials in its user information, its path or its
+// query. Delivery rows used to store it whole, so the database, its backups and
+// anyone with read access to them held the store's webhook credential. Rows now
+// hold only its scheme, host and port and a fingerprint.
+func TestStore_StoresOnlyADescriptionOfTheCallbackURL(t *testing.T) {
+	s, invoiceID := setupStore(t)
+	ctx := context.Background()
+	const callbackURL = "https://hook-user:hook-pass@shop.example:8443/wc-api/path-token?key=query-token"
+
+	created, err := s.Create(ctx, invoiceID, callbackURL, []byte(`{}`))
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin() error = %v", err)
+	}
+	event, err := s.CreateEventTx(ctx, tx, invoiceID, callbackURL, Payload{Event: "payment.seen"})
+	if err != nil {
+		t.Fatalf("CreateEventTx() error = %v", err)
+	}
+	merged, err := s.MergeOrCreateEventTx(ctx, tx, invoiceID, callbackURL, Payload{Event: "payment.late"})
+	if err != nil {
+		t.Fatalf("MergeOrCreateEventTx() error = %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit() error = %v", err)
+	}
+	want := "https://shop.example:8443 (sha256:" + safeurl.Fingerprint(callbackURL) + ")"
+	for _, d := range []*Delivery{created, event, merged} {
+		if d.CallbackURL != want {
+			t.Errorf("returned CallbackURL = %q, want %q", d.CallbackURL, want)
+		}
+		if got := mustGet(t, s, d.ID); got.CallbackURL != want {
+			t.Errorf("stored CallbackURL = %q, want %q", got.CallbackURL, want)
+		}
+	}
+	var leaked int
+	if err := s.db.QueryRow(ctx, `SELECT count(*) FROM webhook_deliveries WHERE callback_url LIKE '%token%' OR callback_url LIKE '%hook-%' OR callback_url LIKE '%wc-api%'`).Scan(&leaked); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if leaked != 0 {
+		t.Errorf("%d row(s) hold part of the callback URL's path, query or user information", leaked)
 	}
 }
 

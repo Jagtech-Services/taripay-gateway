@@ -5,6 +5,8 @@
 package safeurl
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/url"
 	"strings"
@@ -47,4 +49,30 @@ func ParseHTTP(raw string) (*url.URL, error) {
 		return nil, errors.New("is not a valid URL: it contains an @ after the host (" + encodeHint + ")")
 	}
 	return u, nil
+}
+
+// Fingerprint is the first 8 hex digits of the SHA-256 of raw, exactly as
+// configured: enough to tell whether the URL changed, or to check it against a copy
+// (printf %s "$URL" | sha256sum | cut -c1-8). It reveals nothing useful of a
+// randomly generated credential in the URL, but a short or guessable password could
+// be confirmed against it by trying guesses offline, as against any hash: use long
+// random credentials.
+func Fingerprint(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:4])
+}
+
+// Describe names raw for a log line or a database row: its scheme, host and port
+// and its Fingerprint, never its user information, path, query or fragment, which
+// can all carry credentials. A URL ParseHTTP refuses is described by its fingerprint
+// alone.
+func Describe(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := ParseHTTP(raw)
+	if err != nil {
+		return "(not a valid URL; sha256:" + Fingerprint(raw) + ")"
+	}
+	return u.Scheme + "://" + u.Host + " (sha256:" + Fingerprint(raw) + ")"
 }

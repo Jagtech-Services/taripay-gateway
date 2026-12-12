@@ -52,9 +52,12 @@ const (
 type Delivery struct {
 	ID        uuid.UUID
 	InvoiceID uuid.UUID
-	// CallbackURL is the callback URL that was configured when the webhook was
-	// queued. It is kept as history only: every attempt goes to the callback URL
-	// configured at the time of the attempt (see Worker.WithCallbackURL and
+	// CallbackURL describes the callback URL that was configured when the webhook
+	// was queued: its scheme, host and port and a fingerprint
+	// (safeurl.Describe), never the URL itself, which may carry credentials in
+	// its path, query or user information. Rows queued before migration 0011 hold
+	// a fingerprint alone. It is history only: every attempt goes to the callback
+	// URL configured at the time of the attempt (see Worker.WithCallbackURL and
 	// Attempt).
 	CallbackURL  string
 	Payload      []byte
@@ -315,7 +318,11 @@ func createDelivery(ctx context.Context, db execer, invoiceID uuid.UUID, callbac
 	return d, nil
 }
 
+// insertDelivery stores d, with d.CallbackURL replaced by its description
+// (safeurl.Describe): the database, its backups and anyone who can read them must
+// not get the callback URL's credentials.
 func insertDelivery(ctx context.Context, db execer, d *Delivery) error {
+	d.CallbackURL = safeurl.Describe(d.CallbackURL)
 	_, err := db.Exec(ctx, `
 		INSERT INTO webhook_deliveries (id, invoice_id, callback_url, payload, status, attempts, created_at)
 		VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7)
@@ -813,10 +820,8 @@ type Worker struct {
 	sender SenderInterface
 	nudge  chan struct{}
 
-	// callbackURL is where every delivery is sent, once callbackURLSet; see
-	// WithCallbackURL.
-	callbackURL    string
-	callbackURLSet bool
+	// callbackURL is where every delivery is sent; see WithCallbackURL.
+	callbackURL string
 
 	// passFailed and passOK are told how each of Run's passes ended; see
 	// WithPassReport.
@@ -825,7 +830,7 @@ type Worker struct {
 }
 
 // NewWorker builds a Worker. Call WithCallbackURL on it with the configured callback
-// URL: the gateway always does.
+// URL: until then delivery is off, and the worker sends nothing.
 func NewWorker(store *Store, sender SenderInterface) *Worker {
 	return &Worker{store: store, sender: sender, nudge: make(chan struct{}, 1)}
 }
@@ -842,27 +847,16 @@ func NewWorker(store *Store, sender SenderInterface) *Worker {
 // gets its first attempt, and one with a retry scheduled inside its window still
 // gets that retry, see ClaimNext).
 //
-// A worker built without WithCallbackURL sends each delivery to the URL stored on its
-// row. That fallback exists only for internal/eventwatcher's built-in worker, which
-// sends inline what the same watcher has just queued with its own callback URL; it
-// should go once that worker is given the URL too.
+// There is no fallback to the URL a delivery was queued with: rows hold only a
+// description of it (see Delivery.CallbackURL).
 func (w *Worker) WithCallbackURL(callbackURL string) *Worker {
 	w.callbackURL = callbackURL
-	w.callbackURLSet = true
 	return w
 }
 
-// deliveryOff reports whether the worker has been told there is no callback URL.
+// deliveryOff reports whether the worker has no callback URL to send to.
 func (w *Worker) deliveryOff() bool {
-	return w.callbackURLSet && w.callbackURL == ""
-}
-
-// target is the URL delivery is sent to.
-func (w *Worker) target(delivery *Delivery) string {
-	if w.callbackURLSet {
-		return w.callbackURL
-	}
-	return delivery.CallbackURL
+	return w.callbackURL == ""
 }
 
 // WithPassReport makes Run tell failed (with the error) or succeeded how each of
@@ -968,7 +962,7 @@ func (w *Worker) DeliverDue(ctx context.Context) (int, error) {
 		attempted++
 		// ClaimNext has counted this attempt: delivery.Attempts is its number. Only
 		// retryable deliveries are claimed, so it was not abandoned before.
-		if err := sendAndRecord(ctx, w.store, w.sender, delivery, w.target(delivery), delivery.Attempts, false, ""); err != nil {
+		if err := sendAndRecord(ctx, w.store, w.sender, delivery, w.callbackURL, delivery.Attempts, false, ""); err != nil {
 			log.Printf("webhook: worker: %s: %v", describe(delivery), err)
 		}
 	}

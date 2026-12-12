@@ -22,6 +22,7 @@ import (
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/db"
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
+	"github.com/Jagtech-Services/taripay-gateway/internal/safeurl"
 )
 
 // testCallbackURL is the callback URL the tests configure, and store on the rows
@@ -91,8 +92,8 @@ func TestStore_CreateAndGetByID(t *testing.T) {
 	if got.InvoiceID != invoiceID {
 		t.Errorf("InvoiceID = %v, want %v", got.InvoiceID, invoiceID)
 	}
-	if got.CallbackURL != "https://merchant.example/webhook" {
-		t.Errorf("CallbackURL = %q, want %q", got.CallbackURL, "https://merchant.example/webhook")
+	if want := safeurl.Describe("https://merchant.example/webhook"); got.CallbackURL != want {
+		t.Errorf("CallbackURL = %q, want %q", got.CallbackURL, want)
 	}
 	// Postgres's jsonb column normalizes whitespace on round-trip (e.g. adds a
 	// space after ":"), so compare semantically rather than as exact bytes.

@@ -388,15 +388,16 @@ func TestHandleWebhookRetry_UsesCurrentlyConfiguredCallbackURL(t *testing.T) {
 		t.Errorf("sender received callbackURL = %q, want the CURRENTLY configured URL %q (not the stale stored URL %q)", sender.lastCallbackURL, currentConfiguredURL, staleStoredURL)
 	}
 
-	// The stored row's own CallbackURL column must remain exactly what it was
-	// created with — this fix only changes where the retry attempt's HTTP POST
-	// goes, never what's persisted on the delivery row.
+	// The stored row's own CallbackURL column (a description of the URL the
+	// delivery was queued with) must remain exactly what it was created with —
+	// this fix only changes where the retry attempt's HTTP POST goes, never what's
+	// persisted on the delivery row.
 	got, err := webhookStore.GetByID(ctx, delivery.ID)
 	if err != nil {
 		t.Fatalf("GetByID() error = %v", err)
 	}
-	if got.CallbackURL != staleStoredURL {
-		t.Errorf("stored CallbackURL = %q, want unchanged %q", got.CallbackURL, staleStoredURL)
+	if got.CallbackURL != delivery.CallbackURL || !strings.HasPrefix(got.CallbackURL, "https://old-staging.example (sha256:") {
+		t.Errorf("stored CallbackURL = %q, want unchanged %q", got.CallbackURL, delivery.CallbackURL)
 	}
 }
 

@@ -189,8 +189,10 @@ The README lists every check under
 - **The log shows every setting in use.** A line near the start, after any warnings
   about unknown variables, starts with
   `gateway: version <version>, configuration:` and lists each setting with the value
-  the gateway took. Secrets appear only as `set` or `unset`, and a password or a query
-  value inside a URL is masked. Compare it with what you meant to set.
+  the gateway took. Secrets appear only as `set` or `unset`, and the webhook and Ootle
+  URLs only as their scheme, host and port and a fingerprint (`sha256:` and 8 hex
+  digits). Compare it with what you meant to set; for a URL, compare the fingerprint
+  with `printf %s "$URL" | sha256sum | cut -c1-8`.
 - **Short secrets are logged as `INSECURE`.** The admin token, the API token, the
   webhook HMAC secret and the wallet gRPC password should each be at least 32
   characters. A shorter one is accepted, with a line such as
@@ -816,7 +818,7 @@ gateway: version <version>, configuration: config_file="" network=esmeralda
   wallet_grpc_password=set wallet_grpc_tls_ca_file="/etc/taripay/wallet_ca.pem"
   wallet_grpc_tls_server_name="localhost" http_listen_addr=":8090" postgres_dsn=set
   confirmation_depth=10 invoice_ttl_minutes=30 payment_settle_grace_minutes=60
-  webhook_callback_url="https://shop.example.com/taripay/webhook"
+  webhook_callback_url="https://shop.example.com (sha256:<8 hex digits>)"
   webhook_hmac_secret=set admin_auth_token=set api_auth_token=set
   ootle_walletd_url="" ootle_walletd_api_key=unset ootle_account=""
   ootle_resource_address="resource_0101010101010101010101010101010101010101010101010101010101010101"
@@ -1647,8 +1649,17 @@ with the password it is the wallet.
 ### 2. Postgres holds the ledger and the webhook queue
 
 The database holds every invoice, the payments recorded against each one, and every
-webhook with its delivery state. It holds no keys. Without it the gateway no longer
+webhook with its delivery state. It holds no keys, and of the webhook callback URL
+only its scheme, host and port and a fingerprint. Without it the gateway no longer
 knows which payment belongs to which order.
+
+Releases before migration 0011 stored the whole callback URL on every webhook row,
+and logged its path at startup. Migration 0011 replaces the stored URLs with a
+fingerprint when the gateway is upgraded, but older backups and logs still hold
+them. If the store's callback URL carries a credential (a key in the query or the
+path, or a password), rotate it in the store after upgrading, and prefer a callback
+URL that carries none: the HMAC signature already proves each webhook came from the
+gateway.
 
 Back it up at least daily, and before every upgrade:
 

@@ -63,3 +63,29 @@ func TestParseHTTP_Accepts(t *testing.T) {
 		}
 	}
 }
+
+func TestDescribe(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"", ""},
+		{"http://127.0.0.1:5100", "http://127.0.0.1:5100 (sha256:" + Fingerprint("http://127.0.0.1:5100") + ")"},
+		{"https://u:" + secret + "@shop.example/hook", "https://shop.example (sha256:"},
+		{"https://shop.example:8443/hook/" + secret + "?token=" + secret, "https://shop.example:8443 (sha256:"},
+		{"http://[::1]:8080/" + secret, "http://[::1]:8080 (sha256:"},
+		// Never echoed when it cannot be parsed.
+		{"https://u:" + secret + "/x@shop.example/hook", "(not a valid URL; sha256:"},
+		{"https://shop.example/hook#" + secret, "(not a valid URL; sha256:"},
+	} {
+		got := Describe(tc.in)
+		if !strings.HasPrefix(got, tc.want) || (tc.in != "" && !strings.HasSuffix(got, Fingerprint(tc.in)+")")) {
+			t.Errorf("Describe(%q) = %q, want %q... ending in its fingerprint", tc.in, got, tc.want)
+		}
+		if strings.Contains(got, secret) || strings.Contains(got, "/hook") {
+			t.Errorf("Describe(%q) = %q reveals more than the scheme and host", tc.in, got)
+		}
+	}
+	// The fingerprint is the one sha256sum gives for the exact text (printf %s
+	// "https://shop.example/webhook" | sha256sum | cut -c1-8), as the docs say.
+	if got := Fingerprint("https://shop.example/webhook"); got != "5cca5043" {
+		t.Errorf("Fingerprint() = %q, want 5cca5043", got)
+	}
+}
