@@ -100,7 +100,7 @@ test suite at a throwaway database.
 | `POST /invoice` | `Authorization: Bearer <API token>` | Create an invoice for an order, or get back the order's open invoice. |
 | `POST /invoice/{id}/cancel` | `Authorization: Bearer <API token>` | Cancel an invoice no payment has been seen for. Cancelling an invoice that is already cancelled succeeds again, so the call is safe to repeat. |
 | `GET /invoice/{id}` | none (the id is an unguessable UUID) | Read an invoice's status and amounts. |
-| `GET /health` | none | Wallet and database reachability: `200` when both are reachable, otherwise `503`. |
+| `GET /health` | none | `200` when the layer-1 wallet, the database and (if Ootle invoices are enabled) the Ootle wallet daemon are all reachable, otherwise `503`. The body says which: `wallet_connected`, `db_connected`, `ootle_connected`. |
 
 The API token is `TARIPAY_API_AUTH_TOKEN` (or `api_auth_token` in the config file); like
 the other secrets it has no CLI flag. **If it is not set, both `POST` endpoints are disabled and
