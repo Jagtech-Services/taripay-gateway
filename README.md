@@ -129,18 +129,23 @@ request again is safe:
 - the same `order_ref`, `amount_utari` and `chain` return that invoice with `200`, so a
   request whose response was lost can simply be sent again;
 - the same `order_ref` with a different amount, or on a different chain, is
-  `409 Conflict`. The body includes the open invoice, so the store can adopt it, show it,
-  or cancel it with `POST /invoice/{id}/cancel` (possible only while no payment has been
-  seen) before asking for a new one.
+  `409 Conflict` with `"reason": "amount_or_chain"`. The body includes the open invoice,
+  so the store can adopt it, show it, or cancel it with `POST /invoice/{id}/cancel`
+  (possible only while no payment has been seen) before asking for a new one. That
+  does not apply to a `pending` invoice past its `expires_at`, described next.
 
 A `pending` invoice whose `expires_at` has passed is still open until the gateway marks
 it `expired`, and a payment made on time may still confirm it: the gateway only expires
 an invoice once it has checked the wallet since the deadline (see
 [Expiry waits for the wallet](#invoice-lifecycle-and-webhook-events)), which normally
 takes a few minutes and lasts as long as the wallet is down. Until then any request for
-its order, whatever the amount and chain, is `409 Conflict` with that invoice. It can
-still be cancelled, but a payment made on time is then reported as `payment.late` on a
-cancelled invoice, so wait for `invoice.expired` instead.
+its order, whatever the amount and chain, is `409 Conflict` with that invoice and
+`"reason": "overdue"`. It may close as `confirmed` (the on-time payment found, for
+example once a wallet outage ends) as well as `expired`, so do not treat the `409` as
+"retry until it succeeds": once the invoice closes for any reason, the same request
+creates a new invoice, also for an order that has just been paid. It can still be
+cancelled, but a payment made on time is then reported as `payment.late` on a
+cancelled invoice, so wait for it to close instead.
 
 Once an order's invoice is closed (`confirmed`, `expired` or `cancelled`), the same
 `order_ref` creates a brand-new invoice with a new address. The gateway does this on
@@ -160,8 +165,10 @@ order that already has one, the store must read the invoice it stored with
   cancel it and request a new one;
 - if it is still `pending` but its `expires_at` has passed, a payment made on time may
   still confirm it. Do not bill the order again, and do not show the old invoice's
-  address again, until it is `expired` (`invoice.expired`); `POST /invoice` for the
-  order answers `409` until then. A payment first seen after `expires_at` does not pay
+  address again, while it is open; `POST /invoice` for the order answers `409` until it
+  closes. It may close as `confirmed` (`payment.confirmed`) rather than `expired`
+  (`invoice.expired`): read it again once it has closed and apply the rules above. A
+  payment first seen after `expires_at` does not pay
   the order: the gateway closes the invoice as `expired` and records the payment in the
   same step, so the expired invoice already shows it in `amount_seen_utari` (or
   `amount_received_utari`), and reports it with `payment.late` once it confirms.
@@ -219,6 +226,10 @@ Every error from the invoice endpoints is a JSON object:
 - `500` and `502` responses add `correlation_id`. Their message never includes internal
   detail; the gateway's log has the full error next to the same id.
 - A `409` adds `invoice`, the invoice the request conflicts with, in the form above.
+  A `409` from `POST /invoice` also adds `reason`: `overdue` when the order's invoice
+  is `pending` and past its `expires_at` but not closed yet, `amount_or_chain` when its
+  open invoice is for a different amount or on a different chain. Act on `reason`, so
+  the store does not have to compare `expires_at` with its own clock.
 
 | Status | `POST /invoice` | `POST /invoice/{id}/cancel` | `GET /invoice/{id}` |
 |---|---|---|---|
@@ -227,17 +238,24 @@ Every error from the invoice endpoints is a JSON object:
 | `400` | The body is larger than 64 KiB, or is not a single JSON object (including anything but whitespace after the object); `order_ref` is missing or longer than 255 bytes; `amount_utari` is missing, 0 or too large; or `chain` is not `l1` or `ootle`, or names a chain this gateway has not enabled and the order has no open invoice (an order whose open invoice is on a chain switched off since still gets `200` or `409` with it). | The id is not a UUID. | The id is not a UUID. |
 | `401` | The API token is missing or wrong. The body is `{"error":"unauthorized"}`. | The same. | |
 | `404` | | No invoice has this id. | No invoice has this id. |
-| `409` | The order already has an open invoice for a different amount or on a different chain, or its `pending` invoice is past its `expires_at` but not `expired` yet. | A payment has been seen for the invoice (`seen` or `underpaid`), or it is closed in another way (`confirmed`, `expired`, or `rejected` on an invoice from an older version). | |
+| `409` | The order already has an open invoice for a different amount or on a different chain (`reason` `amount_or_chain`), or its `pending` invoice is past its `expires_at` but not closed yet (`reason` `overdue`; it may still close as `confirmed` or `expired`). | A payment has been seen for the invoice (`seen` or `underpaid`), or it is closed in another way (`confirmed`, `expired`, or `rejected` on an invoice from an older version). | |
 | `500` | The gateway's own database failed. | The same. | The same. |
 | `502` | The wallet could not supply an address, so no invoice was created. On `ootle` this also means the gateway is not issuing Ootle invoices at the moment (see [Ootle invoices](#ootle-layer-2-invoices)), which can last until the operator acts (for example after the receiving account or resource was changed); `GET /health`'s `ootle_connected` tells that apart from a passing failure, and the store can offer layer 1 meanwhile. | | |
 | `503` | No API token is configured, so the endpoint is disabled. | The same. | |
 
 A `400`, `401` or `404` will happen again if the same request is sent unchanged. A `409`
-lasts only as long as the invoice it names stays as it is: `POST /invoice` succeeds once
-that invoice closes (for a `pending` invoice past its `expires_at`, once it is `expired`), and
-cancelling a `seen` invoice can succeed later if the wallet rejects every payment seen
-for it, which returns it to `pending`. Read the `invoice` in the `409` body to see where it
-stands.
+from `POST /invoice` does not mean that the same request will succeed later: it names
+the invoice the order already has. Read that invoice (the `invoice` in the body, or
+`GET /invoice/{id}` later) and follow
+[Retries and billing an order again](#retries-and-billing-an-order-again). A `pending`
+invoice past its `expires_at` (`reason` `overdue`) can close as `confirmed` (an on-time
+payment found late, for example after a wallet outage) as well as `expired`, and once
+the invoice closes for any reason, `POST /invoice` for the order creates a new invoice.
+So ask again only if the old invoice is `expired` or `cancelled` with
+`amount_received_utari` and `amount_seen_utari` both `0`; if it is `seen`, `underpaid`
+or `confirmed`, the order is paid or being paid. A `409` from the cancel endpoint lasts
+as long as the invoice stays as it is: cancelling a `seen` invoice can succeed later if
+the wallet rejects every payment seen for it, which returns it to `pending`.
 After a `500` or `502`, try again later: a repeated `POST /invoice` returns any invoice
 the failed attempt did create, and cancelling twice is harmless. A path or method the
 gateway does not serve gets Go's plain-text `404` or `405` rather than JSON.
