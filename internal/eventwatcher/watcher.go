@@ -20,10 +20,10 @@ import (
 	"github.com/Jagtech-Services/taripay-gateway/internal/webhook"
 )
 
-// EventSourceFunc matches walletGRPC.StreamTransactionEvents' exact signature. Tests
-// inject a fake event source instead of the real function so they never touch a real
-// wallet gRPC connection — same DI pattern Phase 1a used for invoice.Store's
-// ResolveAddressFunc.
+// EventSourceFunc matches (*walletGRPC.Client).StreamTransactionEvents' exact
+// signature, which the gateway passes in as it is. Tests inject a fake event source
+// instead of the real method so they never touch a real wallet gRPC connection —
+// same DI pattern Phase 1a used for invoice.Store's ResolveAddressFunc.
 type EventSourceFunc func(ctx context.Context) (<-chan *tari_generated.TransactionEventResponse, <-chan error)
 
 // transactionEventDirectionInbound is the wire value tari_generated.TransactionEvent.Direction
@@ -778,12 +778,11 @@ func (w *Watcher) closeInvoiceTx(ctx context.Context, tx pgx.Tx, inv *invoice.In
 	return deliveries, nil
 }
 
-// GetCompletedByPaymentIDFunc matches walletGRPC.GetCompletedTransactionsByPaymentID's
-// exact signature — confirmed directly against the real go-tari-lib@def118969dbc
-// dependency this repo pins (see that function's own doc comment in
-// go-tari-lib/walletGRPC/wallet.go). Tests inject a fake instead of the real
-// function, same DI pattern as EventSourceFunc above, so they never touch a real
-// wallet gRPC connection.
+// GetCompletedByPaymentIDFunc looks up a payment ID's completed transactions in the
+// layer-1 wallet: in production the wallet client's
+// (*walletGRPC.Client).GetCompletedTransactionsByPaymentID, each call bounded by
+// cmd/gateway's walletRPCTimeout. Tests inject a fake instead, same DI pattern as
+// EventSourceFunc above, so they never touch a real wallet gRPC connection.
 type GetCompletedByPaymentIDFunc func(paymentID string) ([]*tari_generated.TransactionInfo, error)
 
 // Reconcile catches up on layer-1 payments the live event stream did not deliver:

@@ -150,9 +150,9 @@ var TerminalStatuses = map[string]bool{
 }
 
 // ResolveAddressFunc resolves a payment ID to a wallet payment address. In production
-// this is wired to walletGRPC.GetPaymentIdAddress (see cmd/gateway/main.go); tests
-// inject a fake so they never touch a real wallet gRPC connection or global
-// walletGRPC package state.
+// this is wired to the wallet client's (*walletGRPC.Client).GetPaymentIdAddress,
+// bounded by a timeout (see cmd/gateway/main.go's newL1AddressResolver); tests
+// inject a fake so they never touch a real wallet gRPC connection.
 type ResolveAddressFunc func(paymentID string) (string, error)
 
 // Store wraps a *pgxpool.Pool with this package's invoice persistence operations.

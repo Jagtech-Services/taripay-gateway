@@ -293,9 +293,9 @@ func main() {
 		log.Fatalf("gateway: migrate: %v", err)
 	}
 
-	// Wire the real walletGRPC.GetPaymentIdAddress as invoice.Store's address
-	// resolver; each address it returns must belong to cfg.Network (see
-	// newL1AddressResolver).
+	// Wire the wallet client's GetPaymentIdAddress, bounded by walletRPCTimeout,
+	// as invoice.Store's address resolver; each address it returns must belong
+	// to cfg.Network (see newL1AddressResolver).
 	resolveAddress := newL1AddressResolver(ctx, wallet.GetPaymentIdAddress, cfg.Network)
 	getCompletedByPaymentID := func(paymentID string) ([]*tari_generated.TransactionInfo, error) {
 		callCtx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
@@ -434,7 +434,7 @@ func main() {
 }
 
 // invoiceAddress picks the address an invoice hands to the payer out of
-// walletGRPC.GetPaymentIdAddress's response: the ONE-SIDED base58 address, which has
+// (*walletGRPC.Client).GetPaymentIdAddress's response: the ONE-SIDED base58 address, which has
 // the invoice's payment ID embedded (an integrated address). Project-owner decision
 // (Alex, 2026-12-10): invoices use the one-sided integrated address, not the
 // interactive one this gateway originally handed out. Returns an error rather than
@@ -1144,11 +1144,11 @@ func gatewayHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpoo
 // time.
 var healthCheckTimeout = 3 * time.Second
 
-// getWalletConnectivityFunc matches walletGRPC.GetWalletConnectivity's exact
-// signature (task brief part 4: "CONFIRMED available in the exact pinned
-// go-tari-lib dependency this repo uses"). Tests inject a fake instead of the real
-// function so they never touch a real wallet gRPC connection or global walletGRPC
-// package state — same DI pattern as invoice.ResolveAddressFunc/admin.IdentifyFunc.
+// getWalletConnectivityFunc is GET /health's wallet call: in production the wallet
+// client's (*walletGRPC.Client).GetWalletConnectivity, bounded by
+// healthCheckTimeout (see main). Tests inject a fake instead so they never touch a
+// real wallet gRPC connection — same DI pattern as
+// invoice.ResolveAddressFunc/admin.IdentifyFunc.
 type getWalletConnectivityFunc func() (*tari_generated.CheckConnectivityResponse, error)
 
 // newHandler builds the Phase 1a HTTP surface: POST /invoice (create), GET
