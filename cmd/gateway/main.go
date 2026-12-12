@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc/grpclog"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 
@@ -209,15 +211,59 @@ func parseFlags(fs *flag.FlagSet, args []string) (flags config.Flags, printVersi
 }
 
 // setUpLogging makes every log entry the gateway writes one physical line on
-// stderr: it installs a logline.Writer around stderr as the standard logger's
-// output. Every log line in this code goes through the standard logger, and so do
-// the HTTP server's own errors (newHTTPServer). A log shipper such as journald or
-// Docker's json-file driver takes each physical line as an entry, so an entry with
-// line breaks inside it (pgx's connection error, a recovered handler panic's stack
-// trace) would otherwise be split, its later lines without a timestamp or a
-// "gateway: ..." prefix. main calls this before anything is logged.
+// stderr. It installs one logline.Writer around stderr as the output of both
+// loggers in the process: the standard logger, which every log line in this code
+// and the HTTP server's own errors (newHTTPServer) go through, and gRPC's logger
+// (grpcLogger), which gRPC would otherwise build around os.Stderr itself. A log
+// shipper such as journald or Docker's json-file driver takes each physical line
+// as an entry, so an entry with line breaks inside it (pgx's connection error, a
+// recovered handler panic's stack trace, gRPC's resolver state at info level)
+// would otherwise be split, its later lines without the timestamp and prefix it
+// starts with. main calls this before anything is logged and before any gRPC use,
+// as grpclog.SetLoggerV2 requires.
 func setUpLogging(stderr io.Writer) {
-	log.SetOutput(logline.NewWriter(stderr))
+	w := logline.NewWriter(stderr)
+	log.SetOutput(w)
+	if l, ok := grpcLogger(w, os.Getenv); ok {
+		grpclog.SetLoggerV2(l)
+	}
+}
+
+// grpcLogger returns the logger gRPC should use in place of the one it builds for
+// itself, which writes straight to os.Stderr. It has the same settings, read from
+// the same environment variables in the same way (grpc-go v1.72.0,
+// grpclog/loggerv2.go newLoggerV2), and writes the severities they enable to out
+// and the rest nowhere:
+//   - GRPC_GO_LOG_SEVERITY_LEVEL: unset, empty, ERROR or error logs errors only;
+//     WARNING or warning adds warnings; INFO or info adds information too; any
+//     other value logs nothing (gRPC compares exactly, so "Info" is not info).
+//   - GRPC_GO_LOG_VERBOSITY_LEVEL: an integer, otherwise 0.
+//
+// At info, gRPC logs a channel's resolver state and load-balancer config as
+// indented JSON over many lines, which out (a logline.Writer) keeps as one entry.
+//
+// With GRPC_GO_LOG_FORMATTER=json (in any case) ok is false, and gRPC's own logger
+// should stay: grpclog has no public way to build a logger that formats JSON, and
+// that logger's entries are one line each already, because encoding/json escapes
+// the line breaks in a message.
+func grpcLogger(out io.Writer, getenv func(string) string) (l grpclog.LoggerV2, ok bool) {
+	if strings.EqualFold(getenv("GRPC_GO_LOG_FORMATTER"), "json") {
+		return nil, false
+	}
+	infoW, warningW, errorW := io.Discard, io.Discard, io.Discard
+	switch getenv("GRPC_GO_LOG_SEVERITY_LEVEL") {
+	case "", "ERROR", "error":
+		errorW = out
+	case "WARNING", "warning":
+		warningW = out
+	case "INFO", "info":
+		infoW = out
+	}
+	var verbosity int
+	if v, err := strconv.Atoi(getenv("GRPC_GO_LOG_VERBOSITY_LEVEL")); err == nil {
+		verbosity = v
+	}
+	return grpclog.NewLoggerV2WithVerbosity(infoW, warningW, errorW, verbosity), true
 }
 
 func main() {

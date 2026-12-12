@@ -10,9 +10,9 @@
 // to dozens of lines. On the Esmeralda test rig, with Postgres down, 136 physical
 // lines held about 55 entries in 6 minutes.
 //
-// Writer is the one place this is handled: cmd/gateway installs it as the
-// standard logger's output, which net/http's server errors go through too, and
-// cmd/healthcheck writes its messages through it.
+// Writer is the one place this is handled: cmd/gateway installs one as the output
+// of the standard logger, which net/http's server errors go through too, and of
+// gRPC's logger, and cmd/healthcheck writes its messages through it.
 package logline
 
 import (
