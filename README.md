@@ -308,7 +308,11 @@ and can be paid again).
   reconnects, and every 30 minutes (and on reconnect) looks again at invoices that
   closed in the last 24 hours, so a payment whose event was missed, or could not be
   recorded because the database was briefly unavailable, is still found. These
-  intervals are provisional.
+  intervals are provisional. While the wallet's state cannot be read, a check stops
+  at that first failed call instead of asking about every invoice. A failing check,
+  like a failing `GET /health` dependency, is logged when it starts failing, when the
+  failure changes and every 10 minutes while it lasts (with a count of the repeats
+  in between), and once more when it succeeds again; the 10 minutes is provisional.
 - **On time** means the payment was first *seen* at or before the invoice's
   `expires_at`. It does not have to be confirmed by then.
 - An invoice not paid in full is closed as `expired` once `expires_at` passes. If an
