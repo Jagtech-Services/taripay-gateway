@@ -387,3 +387,52 @@ func TestOotleWallet_PollOutputsChecksFirst(t *testing.T) {
 		t.Errorf("WalletCheckedAt = %v after a failed check, want %v", got, checked)
 	}
 }
+
+// A wallet daemon that keeps failing is logged when the poll loop starts failing
+// and when it recovers, not on every poll (the layer-1 checks' failureLog), and
+// every poll still runs with its own deadline.
+func TestRunOotlePollLoop_LogsARepeatedFailureOnce(t *testing.T) {
+	logged := captureLog(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var mu sync.Mutex
+	calls, noDeadline := 0, 0
+	poll := func(ctx context.Context) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if _, ok := ctx.Deadline(); !ok {
+			noDeadline++
+		}
+		if calls <= 5 {
+			return 0, errors.New("ootle wallet daemon check: connection refused")
+		}
+		return 0, nil
+	}
+	done := make(chan struct{})
+	go func() {
+		runOotlePollLoop(ctx, poll, time.Millisecond)
+		close(done)
+	}()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		mu.Lock()
+		n := calls
+		mu.Unlock()
+		if n >= 7 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the loop polled %d time(s) in 5s", n)
+		}
+	}
+	cancel()
+	<-done
+
+	if noDeadline != 0 {
+		t.Errorf("%d poll(s) ran without a deadline", noDeadline)
+	}
+	lines := strings.Split(strings.TrimSpace(logged.String()), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], "gateway: ootle poll loop: ootle wallet daemon check: connection refused") || !strings.Contains(lines[1], "gateway: ootle poll loop: succeeding again") || !strings.Contains(lines[1], "4 repeat(s) not logged") {
+		t.Errorf("five failures then success logged:\n%s\nwant the first failure and the recovery only", logged.String())
+	}
+}

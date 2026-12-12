@@ -732,20 +732,26 @@ func runConfirmationLoop(ctx context.Context, confirmDue func(ctx context.Contex
 }
 
 // runOotlePollLoop looks for payments to Ootle invoices: once at startup, then
-// every interval, until ctx is cancelled.
+// every interval, until ctx is cancelled. Each poll may take up to
+// 2*ootleCallTimeout. Failures go through a failureLog, like the layer-1 wallet
+// checks': a daemon that stays down (or serves the wrong account) is logged when it
+// starts failing, when the failure changes and every failureLogEvery, not on every
+// poll.
 func runOotlePollLoop(ctx context.Context, poll func(ctx context.Context) (int, error), interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	check := loggedCheck{
+		run: func(ctx context.Context) (int, error) {
+			pollCtx, cancel := context.WithTimeout(ctx, 2*ootleCallTimeout)
+			defer cancel()
+			return poll(pollCtx)
+		},
+		log: newFailureLog("gateway: ootle poll loop"),
+	}
 	for {
-		pollCtx, cancel := context.WithTimeout(ctx, 2*ootleCallTimeout)
-		if n, err := poll(pollCtx); err != nil {
-			if ctx.Err() == nil {
-				log.Printf("gateway: ootle poll loop: %v", err)
-			}
-		} else if n > 0 {
+		if n, err := check.do(ctx); err == nil && n > 0 {
 			log.Printf("gateway: ootle poll loop: checked %d new or changed output(s) against the ledger", n)
 		}
-		cancel()
 		select {
 		case <-ctx.Done():
 			return

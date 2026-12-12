@@ -100,7 +100,7 @@ test suite at a throwaway database.
 | `POST /invoice` | `Authorization: Bearer <API token>` | Create an invoice for an order, or get back the order's open invoice. |
 | `POST /invoice/{id}/cancel` | `Authorization: Bearer <API token>` | Cancel an invoice no payment has been seen for. Cancelling an invoice that is already cancelled succeeds again, so the call is safe to repeat. |
 | `GET /invoice/{id}` | none (the id is an unguessable UUID) | Read an invoice's status and amounts. |
-| `GET /health` | none | `200` when the layer-1 wallet and the database are reachable, a layer-1 wallet check has counted for expiry in the last 40 minutes (see [Expiry waits for the wallet](#invoice-lifecycle-and-webhook-events)) and (if Ootle invoices are enabled) the gateway has recently completed a poll of the Ootle wallet daemon, otherwise `503`. The body says which: `wallet_connected`, `db_connected`, `wallet_checked`, `ootle_connected`. The wallet and database are checked at the same time, each with a 3-second limit; the layer-1 check and Ootle answers come from the gateway's own last checks, so the probe never waits on them. A `503` for `wallet_checked` alone means the wallet answers but is not seeing new blocks (stuck, catching up, or a network without blocks) and layer-1 invoices past their deadline are being held open. |
+| `GET /health` | none | `200` when the layer-1 wallet and the database are reachable, a layer-1 wallet check has counted for expiry in the last 40 minutes (see [Expiry waits for the wallet](#invoice-lifecycle-and-webhook-events)) and (if Ootle invoices are enabled) the gateway has recently completed a poll of the Ootle wallet daemon and its polls have not stopped counting (see [Ootle (layer 2) invoices](#ootle-layer-2-invoices)), otherwise `503`. The body says which: `wallet_connected`, `db_connected`, `wallet_checked`, `ootle_connected`. The wallet and database are checked at the same time, each with a 3-second limit; the layer-1 check and Ootle answers come from the gateway's own last checks, so the probe never waits on them. A `503` for `wallet_checked` alone means the wallet answers but is not seeing new blocks (stuck, catching up, or a network without blocks) and layer-1 invoices past their deadline are being held open. |
 
 The API token is `TARIPAY_API_AUTH_TOKEN` (or `api_auth_token` in the config file); like
 the other secrets it has no CLI flag. **If it is not set, both `POST` endpoints are disabled and
@@ -349,9 +349,10 @@ and can be paid again).
   recorded because the database was briefly unavailable, is still found. These
   intervals are provisional. While the wallet's state cannot be read, a check stops
   at that first failed call instead of asking about every invoice. A failing check,
-  like a failing `GET /health` dependency, is logged when it starts failing, when the
-  failure changes and every 10 minutes while it lasts (with a count of the repeats
-  in between), and once more when it succeeds again; the 10 minutes is provisional.
+  like a failing Ootle poll or `GET /health` dependency, is logged when it starts
+  failing, when the failure changes and every 10 minutes while it lasts (with a count
+  of the repeats in between), and once more when it succeeds again; the 10 minutes is
+  provisional.
 - **On time** means the payment was first *seen* at or before the invoice's
   `expires_at`. It does not have to be confirmed by then.
 - An invoice not paid in full is closed as `expired` once `expires_at` passes. If an
@@ -360,36 +361,39 @@ and can be paid again).
   default 60, `0` to disable).
 - **Expiry waits for the wallet.** An unpaid invoice is only expired once the gateway
   can tell that a payment made before its deadline would have been found. For Ootle
-  that is a complete poll of the wallet daemon that started at least a minute after
-  the deadline. For layer 1 the wallet can answer every call while seeing nothing new
-  (its base node may be stuck, or it may still be scanning blocks it missed), and it
-  does not report the chain's tip, so the gateway judges it by how its scanned height
-  moves between its checks (every two minutes). A layer-1 invoice is expired once
-  (1) a check that started more than a minute after the deadline read the wallet's
-  height, (2) a later check found the height had gone up, so the wallet was taking in
-  new blocks after the deadline, and (3) a check that started at least a minute after
-  that looked every open invoice up, all while the wallet was online, answered every
-  lookup, and its height neither went down (a rescan or a reorganisation) nor climbed
-  more than 10 blocks faster than one every two minutes (catching up). After the
-  gateway starts, and after any check that failed one of those tests, the wallet must
-  pass them for two minutes before its checks count again.
+  that is a complete poll of the wallet daemon that counts and started at least two
+  minutes after the deadline (the daemon's scan delay; see
+  [Ootle (layer 2) invoices](#ootle-layer-2-invoices)). For layer 1 the wallet can
+  answer every call while seeing nothing new (its base node may be stuck, or it may
+  still be scanning blocks it missed), and it does not report the chain's tip, so the
+  gateway judges it by how its scanned height moves between its checks (every two
+  minutes). A layer-1 invoice is expired once (1) a check that started more than a
+  minute after the deadline read the wallet's height, (2) a later check found the
+  height had gone up, so the wallet was taking in new blocks after the deadline, and
+  (3) a check that started at least a minute after that looked every open invoice up,
+  all while the wallet was online, answered every lookup, and its height neither went
+  down (a rescan or a reorganisation) nor climbed more than 10 blocks faster than one
+  every two minutes (catching up). After the gateway starts, and after any check that
+  failed one of those tests, the wallet must pass them for two minutes before its
+  checks count again.
 
   In practice, with two-minute blocks an unpaid layer-1 invoice is expired about 6 to
   12 minutes after its deadline (median 7; slow blocks make it longer, about 1 in 100
-  takes over 15 minutes); an Ootle invoice 1 to 2 minutes after. After the gateway
-  restarts, or once the wallet is back to normal after an outage, a stall or a
-  catch-up, invoices already past their deadline are expired 6 to 13 minutes later
-  (median 7 to 9). While the wallet is down, offline, stuck, catching up or
-  unreachable, invoices past their deadline stay open however long that lasts, so a
-  customer who paid on time is not reported late because the gateway could not see
-  the payment. The log says when that starts and why (a height that has not moved for
-  20 minutes is reported as stuck), what held invoices are waiting for, and when
-  expiry resumes; if no layer-1 check has counted for 40 minutes (for example, a
-  stuck base node, a wallet that will not catch up, or a network that makes no
-  blocks), `GET /health` answers `503` with `wallet_checked: false`. The gateway
-  cannot tell a wallet catching up slower than about 10 blocks per check from one at
-  the tip, nor a base node following a fork that still makes blocks from a healthy
-  one.
+  takes over 15 minutes); an Ootle invoice about 2 to 3 minutes after (the next poll
+  to start two minutes past the deadline, then the expiry sweep, which runs every
+  minute). After the gateway restarts, or once the layer-1 wallet is back to normal
+  after an outage, a stall or a catch-up, layer-1 invoices already past their deadline
+  are expired 6 to 13 minutes later (median 7 to 9). While the wallet is down,
+  offline, stuck, catching up or unreachable, invoices past their deadline stay open
+  however long that lasts, so a customer who paid on time is not reported late because
+  the gateway could not see the payment. The log says when that starts and why (a
+  height that has not moved for 20 minutes is reported as stuck), what held invoices
+  are waiting for, and when expiry resumes; if no layer-1 check has counted for 40
+  minutes (for example, a stuck base node, a wallet that will not catch up, or a
+  network that makes no blocks), `GET /health` answers `503` with
+  `wallet_checked: false`. The gateway cannot tell a wallet catching up slower than
+  about 10 blocks per check from one at the tip, nor a base node following a fork that
+  still makes blocks from a healthy one.
 
   A payment is dated by the block that holds it, so one mined before the deadline is
   on time however late the wallet finds it; if the gateway cannot read that date when
