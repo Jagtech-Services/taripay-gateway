@@ -271,14 +271,26 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
   invoice has already received, is more than 9223372036854775807 of the resource's
   smallest unit, which only a resource with many decimals allows. A database that is
   down or refusing writes is different: polls do not complete until it is back.
-- The wallet daemon does not report when an output arrived. An output first seen by a
-  poll is dated from the start of the last poll that completed before it, the earliest
-  it can have arrived, so a payment made on time while polls were failing still counts
-  as on time. This gives the payer the benefit of the doubt for the length of the
-  outage, which is a provisional policy choice. Across a restart of the gateway
-  there is no earlier poll to go by: a payment that lands while the gateway is down is
-  dated from when the gateway next sees it, and can be reported as late if the
-  invoice expired in between.
+- The wallet daemon does not report when an output arrived, and it only finds new
+  outputs with a scan it runs once a minute, so it can list an output a while after it
+  was sent. The gateway allows two minutes for that:
+  - An output first seen by a poll is dated two minutes before the start of the last
+    poll that completed without it, the earliest it can have been sent, so a payment
+    made on time still counts as on time if the daemon had not scanned it yet or
+    polls were failing.
+  - An unpaid Ootle invoice is only expired once a poll that started at least two
+    minutes after its deadline has completed.
+  - After a poll in which the daemon did not answer (it may have been restarted, and
+    a restarted daemon answers before it has finished scanning for what it missed),
+    polls count again only once it has answered for two minutes. Until then invoices
+    past their deadline stay open, and new outputs are dated as above from the last
+    poll before it stopped answering. The log says when this starts and ends.
+
+  This gives the payer the benefit of the doubt for the length of an outage plus up to
+  about two minutes. The two minutes and the benefit of the doubt are provisional
+  policy choices. Across a restart of the gateway there is no earlier poll to go by:
+  a payment that lands while the gateway is down is dated from when the gateway next
+  sees it, and can be reported as late if the invoice expired in between.
 - While polls are not completing (the daemon is down, its API key no longer works, or
   it now serves a different account), the gateway stops issuing Ootle invoices
   (`POST /invoice` answers `502`), does not expire open ones, and `GET /health` reports

@@ -37,9 +37,15 @@ type OotlePoller struct {
 	// cache: after a restart every output is fed through again, which the ledger
 	// makes harmless.
 	applied map[string]string
-	// lastComplete is when the last pass that listed and recorded every output
-	// started; zero until the first one.
+	// lastComplete is when the last pass that listed and recorded every output,
+	// and counted (see Poll), started; zero until the first one.
 	lastComplete time.Time
+	// answeringSince is when the first pass of the current run of passes in which
+	// the daemon answered started; zero after a pass in which it did not.
+	answeringSince time.Time
+	// recovering reports that complete passes are not counting yet because the
+	// daemon has only just answered again (for the log).
+	recovering bool
 }
 
 // NewOotlePoller builds a poller that records what list returns against w's
@@ -81,20 +87,38 @@ func ootleOutputStatus(o ootle.Output) string {
 // pass after the invoice has been decided (errHeldForWallet). A failure to list
 // the wallet's outputs is returned at once.
 //
-// An output this pass sees for the first time was not in the wallet when the last
-// complete pass listed its outputs, so it arrived after that pass started. It is
-// dated at that time, the earliest it can have arrived: while polls are failing,
-// a payment made before an invoice's deadline is not turned into a late one just
-// because the gateway could not see it. On the first pass after the gateway starts
-// there is no such time, and new outputs are dated now.
+// An output this pass sees for the first time was not listed when the last
+// complete pass that counted listed the wallet's outputs, so it reached the
+// daemon's list after that pass started; and the daemon lists an output at most
+// the list lag (Watcher.WithOotleListLag) after it commits. So the output committed
+// no earlier than the list lag before that pass started, and it is dated then, the
+// earliest it can have committed: a payment made before an invoice's deadline is
+// not turned into a late one because polls were failing, or because the daemon
+// had not scanned it yet. On the first pass after the gateway starts there is no
+// earlier pass, and new outputs are dated now.
+//
+// A list that fails may mean the daemon was restarted, and a restarted daemon
+// answers before it has finished scanning for outputs it missed. So after a pass
+// in which the list failed, complete passes count (move the date new outputs get,
+// and count as a look at the wallet for the expiry sweep) only once the daemon has
+// answered for the list lag. The first complete pass after the gateway starts
+// counts at once.
 func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 	start := time.Now()
+	lag := p.watcher.ootleListLag()
 	outputs, err := p.list(ctx)
 	if err != nil {
+		p.answeringSince = time.Time{}
 		return 0, fmt.Errorf("eventwatcher: poll ootle: list outputs: %w", err)
+	}
+	if p.answeringSince.IsZero() {
+		p.answeringSince = start
 	}
 
 	observedAt := p.lastComplete
+	if !observedAt.IsZero() {
+		observedAt = observedAt.Add(-lag)
+	}
 	applied, failed := 0, 0
 	for _, o := range outputs {
 		if ctx.Err() != nil {
@@ -141,8 +165,19 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 	if failed > 0 {
 		return applied, fmt.Errorf("eventwatcher: poll ootle: %d output(s) could not be recorded", failed)
 	}
-	p.lastComplete = start
-	p.watcher.noteOotlePoll(start)
+	counts := p.lastComplete.IsZero() || start.Sub(p.answeringSince) >= lag
+	p.watcher.noteOotlePoll(start, time.Now(), counts)
+	switch {
+	case counts:
+		if p.recovering {
+			p.recovering = false
+			log.Printf("eventwatcher: poll ootle: the wallet daemon has answered for %s; Ootle polls count again", lag)
+		}
+		p.lastComplete = start
+	case !p.recovering:
+		p.recovering = true
+		log.Printf("eventwatcher: poll ootle: the wallet daemon answers again, but may still be scanning for outputs it missed: until it has answered for %s, Ootle invoices past their deadline stay open, and new outputs are dated by the last poll that counted (started %s)", lag, p.lastComplete.UTC().Format(time.RFC3339))
+	}
 	return applied, nil
 }
 
