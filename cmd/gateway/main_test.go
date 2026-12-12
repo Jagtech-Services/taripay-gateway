@@ -2174,3 +2174,14 @@ func TestInvoiceResponse_Fields(t *testing.T) {
 		t.Errorf("cancel status = %v, want cancelled", got["status"])
 	}
 }
+
+func TestListensOnEveryInterface(t *testing.T) {
+	for addr, want := range map[string]bool{
+		":8090": true, "0.0.0.0:8090": true, "[::]:8090": true,
+		"127.0.0.1:8090": false, "[::1]:8090": false, "10.0.0.5:8090": false, "localhost:8090": false, "gateway:8090": false, "8090": false,
+	} {
+		if got := listensOnEveryInterface(addr); got != want {
+			t.Errorf("listensOnEveryInterface(%q) = %v, want %v", addr, got, want)
+		}
+	}
+}

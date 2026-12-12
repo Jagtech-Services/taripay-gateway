@@ -31,7 +31,7 @@ the flags.
 | Wallet gRPC password (secret) | none | `TARIPAY_WALLET_GRPC_PASSWORD` | `wallet_grpc_password` | none: required when a username is set |
 | Wallet gRPC TLS CA file | `-wallet-grpc-tls-ca-file` | `TARIPAY_WALLET_GRPC_TLS_CA_FILE` | `wallet_grpc_tls_ca_file` | none: the connection is not encrypted |
 | Wallet gRPC TLS server name | `-wallet-grpc-tls-server-name` | `TARIPAY_WALLET_GRPC_TLS_SERVER_NAME` | `wallet_grpc_tls_server_name` | the host in the wallet gRPC address |
-| HTTP listen address | `-http-addr` | `TARIPAY_HTTP_LISTEN_ADDR` | `http_listen_addr` | `:8090` |
+| HTTP listen address | `-http-addr` | `TARIPAY_HTTP_LISTEN_ADDR` | `http_listen_addr` | `127.0.0.1:8090` (loopback only; the Docker image sets `:8090`, every interface of its container) |
 | Postgres DSN (secret) | none | `TARIPAY_POSTGRES_DSN` | `postgres_dsn` | none: required |
 | Layer-1 confirmation depth | `-confirmation-depth` | `TARIPAY_CONFIRMATION_DEPTH` | `confirmation_depth` | `10` (at least 1) |
 | Invoice lifetime, in minutes | `-invoice-ttl-minutes` | `TARIPAY_INVOICE_TTL_MINUTES` | `invoice_ttl_minutes` | `30` (at least 1) |

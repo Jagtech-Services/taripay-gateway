@@ -21,7 +21,8 @@ import (
 	"github.com/Jagtech-Services/taripay-gateway/internal/logline"
 )
 
-// defaultHealthURL matches cmd/gateway's config.DefaultHTTPListenAddr (":8090")
+// defaultHealthURL matches cmd/gateway's config.DefaultHTTPListenAddr
+// ("127.0.0.1:8090") and the Docker image's TARIPAY_HTTP_LISTEN_ADDR (":8090")
 // resolved against localhost, since this binary always runs inside the same
 // container as cmd/gateway. Overridable via -url or TARIPAY_HEALTHCHECK_URL for a
 // non-default TARIPAY_HTTP_LISTEN_ADDR — same "flag > env var > default"

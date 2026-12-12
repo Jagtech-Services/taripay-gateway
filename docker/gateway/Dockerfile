@@ -64,11 +64,15 @@ COPY --from=builder /out/healthcheck /usr/local/bin/healthcheck
 
 USER nonroot:nonroot
 
-# No default TARIPAY_HTTP_LISTEN_ADDR is baked in here — per AGENTS.md's
-# no-hardcoded-defaults rule, the listen address is config.DefaultHTTPListenAddr
-# (see internal/config/config.go) unless overridden by flag/env/config file at
-# runtime. EXPOSE below documents that default without hardcoding a redefinition
-# of it here.
+# The gateway's own default listen address (config.DefaultHTTPListenAddr) is
+# 127.0.0.1:8090, loopback only. Inside a container that would cut the gateway off:
+# Docker forwards a published port, and other containers connect, to the
+# container's network address, never to its loopback address. So the image listens
+# on every interface of the container, which only its Docker networks and the
+# "ports:" entry expose. Set TARIPAY_HTTP_LISTEN_ADDR to change it; being an
+# environment variable, it also takes precedence over http_listen_addr in a config
+# file.
+ENV TARIPAY_HTTP_LISTEN_ADDR=:8090
 #
 # TARIPAY_ADMIN_AUTH_TOKEN has no default at all (not even a placeholder) and MUST be
 # set for the admin UI (/admin, /admin/invoices, /admin/webhooks/*/retry) to be
@@ -80,9 +84,9 @@ EXPOSE 8090
 # HEALTHCHECK (task brief part 4, I13/I27): hits cmd/gateway's GET /health via the
 # cmd/healthcheck binary copied in above, since distroless has no shell/curl for
 # Docker's usual shell-out-to-curl HEALTHCHECK pattern — see that command's doc
-# comment. cmd/healthcheck defaults to http://127.0.0.1:8090/health, matching
-# config.DefaultHTTPListenAddr; if TARIPAY_HTTP_LISTEN_ADDR is overridden away from
-# that default at runtime, also set TARIPAY_HEALTHCHECK_URL to match (cmd/
+# comment. cmd/healthcheck defaults to http://127.0.0.1:8090/health, which reaches
+# the TARIPAY_HTTP_LISTEN_ADDR set above; if that is overridden to another port at
+# runtime, also set TARIPAY_HEALTHCHECK_URL to match (cmd/
 # healthcheck reads that env var — see its own doc comment), or this HEALTHCHECK
 # will report unhealthy against the wrong address.
 #

@@ -40,8 +40,16 @@ import (
 // machine", not an arbitrary made-up port.
 const DefaultWalletGRPCAddress = "127.0.0.1:18143"
 
-// DefaultHTTPListenAddr is the address cmd/gateway listens on absent an override.
-const DefaultHTTPListenAddr = ":8090"
+// DefaultHTTPListenAddr is the address cmd/gateway listens on absent an override:
+// port 8090 on the loopback interface only. The gateway speaks plain HTTP and
+// relies on a reverse proxy for TLS and for keeping /admin and /health private, so
+// by default nothing but a proxy on the same machine can reach it. (It used to be
+// ":8090", every interface, so a gateway run outside Docker without the setting
+// was open to the network, going around the proxy.) The Docker image sets
+// TARIPAY_HTTP_LISTEN_ADDR=:8090 itself, because a published container port is
+// forwarded to the container's network address, never to its loopback address
+// (docker/gateway/Dockerfile).
+const DefaultHTTPListenAddr = "127.0.0.1:8090"
 
 // DefaultConfirmationDepth is how many confirmations a layer-1 payment needs
 // before the gateway counts it as confirmed, the block holding the payment being
