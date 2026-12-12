@@ -105,7 +105,7 @@ func TestHealth_RepeatedWalletFailureIsLoggedOnce(t *testing.T) {
 	}
 	srv := httptest.NewServer(newHandler(nil, 30*time.Minute, nil, down, func(context.Context) error {
 		return errors.New("ootle: no complete poll of the Ootle wallet daemon yet")
-	}, "test", testAPIToken, nil))
+	}, nil, "test", testAPIToken, nil))
 	defer srv.Close()
 
 	for i := 0; i < 5; i++ {

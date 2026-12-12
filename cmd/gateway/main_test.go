@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"math"
@@ -159,7 +160,7 @@ func setupTestServerWithResolver(t *testing.T, resolveAddress invoice.ResolveAdd
 	// A real watcher (no callback URL, so it queues no webhooks) backs the
 	// cancel endpoint, so these tests exercise the production cancel rules.
 	watcher := eventwatcher.NewWatcher(store, webhook.NewStore(pool), nil, "", nil)
-	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, nil, "test", testAPIToken, watcher.Cancel)
+	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, nil, nil, "test", testAPIToken, watcher.Cancel)
 
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
@@ -607,7 +608,7 @@ func TestGetInvoice_DBErrorDoesNotLeakDetail(t *testing.T) {
 	store := invoice.NewStore(pool, func(paymentID string) (string, error) {
 		return "fake-address-for-" + paymentID, nil
 	})
-	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, nil, "test", testAPIToken, nil)
+	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, nil, nil, "test", testAPIToken, nil)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -733,7 +734,7 @@ func TestHealth_WalletUnreachableReturns503(t *testing.T) {
 	fakeOffline := func() (*tari_generated.CheckConnectivityResponse, error) {
 		return nil, errors.New("wallet: connection refused")
 	}
-	handler := newHandler(store, 30*time.Minute, pool, fakeOffline, nil, "test", testAPIToken, nil)
+	handler := newHandler(store, 30*time.Minute, pool, fakeOffline, nil, nil, "test", testAPIToken, nil)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -789,7 +790,7 @@ func TestHealth_DBUnreachableReturns503(t *testing.T) {
 	store := invoice.NewStore(pool, func(paymentID string) (string, error) {
 		return "fake-address-for-" + paymentID, nil
 	})
-	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, nil, "test", testAPIToken, nil)
+	handler := newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, nil, nil, "test", testAPIToken, nil)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -837,7 +838,7 @@ func TestHealth_OotleWalletCheck(t *testing.T) {
 
 	get := func(t *testing.T, ootleHealth ootleHealthFunc) (int, healthResponse, map[string]any) {
 		t.Helper()
-		srv := httptest.NewServer(newHandler(nil, 30*time.Minute, pool, fakeWalletConnectivityOnline, ootleHealth, "test", testAPIToken, nil))
+		srv := httptest.NewServer(newHandler(nil, 30*time.Minute, pool, fakeWalletConnectivityOnline, ootleHealth, nil, "test", testAPIToken, nil))
 		defer srv.Close()
 		resp, err := http.Get(srv.URL + "/health")
 		if err != nil {
@@ -880,6 +881,81 @@ func TestHealth_OotleWalletCheck(t *testing.T) {
 	})
 }
 
+// Layer-1 wallet checks that have stopped counting for expiry (a stuck or
+// catching-up wallet that still answers) fail GET /health, and the log says why
+// once, not on every probe.
+func TestHealth_Layer1WalletChecks(t *testing.T) {
+	dsn := os.Getenv("TARIPAY_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("SKIP: TARIPAY_TEST_POSTGRES_DSN not set, no live Postgres to test against")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	get := func(t *testing.T, srvURL string) (int, healthResponse, map[string]any) {
+		t.Helper()
+		resp, err := http.Get(srvURL + "/health")
+		if err != nil {
+			t.Fatalf("GET /health: %v", err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read /health response: %v", err)
+		}
+		var got healthResponse
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("decode /health response: %v", err)
+		}
+		_ = json.Unmarshal(raw, &fields)
+		return resp.StatusCode, got, fields
+	}
+	serve := func(t *testing.T, walletChecked walletCheckedFunc) string {
+		srv := httptest.NewServer(newHandler(nil, 30*time.Minute, pool, fakeWalletConnectivityOnline, nil, walletChecked, "test", testAPIToken, nil))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+
+	t.Run("not watched", func(t *testing.T) {
+		status, _, fields := get(t, serve(t, nil))
+		if status != http.StatusOK {
+			t.Errorf("status = %d, want 200", status)
+		}
+		if _, present := fields["wallet_checked"]; present {
+			t.Error("wallet_checked is present although expiry does not wait for the wallet")
+		}
+	})
+	t.Run("checks count", func(t *testing.T) {
+		status, got, _ := get(t, serve(t, func() error { return nil }))
+		if status != http.StatusOK || got.WalletChecked == nil || !*got.WalletChecked {
+			t.Errorf("status = %d, wallet_checked = %v; want 200 and true", status, got.WalletChecked)
+		}
+	})
+	t.Run("checks overdue", func(t *testing.T) {
+		logged := captureLog(t)
+		probes := 0
+		url := serve(t, func() error {
+			probes++
+			return fmt.Errorf("no layer-1 wallet check has counted for expiry since 2026-12-12T10:00:00Z (%dm0s ago): stuck", 40+probes)
+		})
+		for i := 0; i < 3; i++ {
+			status, got, _ := get(t, url)
+			if status != http.StatusServiceUnavailable || got.Status != "unavailable" || got.WalletChecked == nil || *got.WalletChecked {
+				t.Fatalf("status = %d (%q), wallet_checked = %v; want 503 unavailable and false", status, got.Status, got.WalletChecked)
+			}
+		}
+		if n := strings.Count(logged.String(), "layer-1 wallet checks"); n != 1 {
+			t.Errorf("%d log line(s) about layer-1 wallet checks over three probes, want 1:\n%s", n, logged.String())
+		}
+	})
+}
+
 // A database failure while creating an invoice is the gateway's own failure (500),
 // not a wallet failure (502), and the response does not blame the wallet.
 func TestPostInvoice_DatabaseFailureIsNotBlamedOnTheWallet(t *testing.T) {
@@ -896,7 +972,7 @@ func TestPostInvoice_DatabaseFailureIsNotBlamedOnTheWallet(t *testing.T) {
 	store := invoice.NewStore(pool, func(paymentID string) (string, error) {
 		return "fake-address-for-" + paymentID, nil
 	})
-	srv := httptest.NewServer(newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, nil, "test", testAPIToken, nil))
+	srv := httptest.NewServer(newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, nil, nil, "test", testAPIToken, nil))
 	t.Cleanup(srv.Close)
 	pool.Close()
 
@@ -1341,7 +1417,7 @@ func TestPostInvoice_RequiresAPIToken(t *testing.T) {
 // With no API token configured, invoice creation is disabled, not left open — even
 // for a request that sends some bearer token.
 func TestPostInvoice_DisabledWhenNoAPITokenConfigured(t *testing.T) {
-	handler := newHandler(nil, 30*time.Minute, nil, nil, nil, "test", "", nil)
+	handler := newHandler(nil, 30*time.Minute, nil, nil, nil, nil, "test", "", nil)
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
@@ -1370,7 +1446,7 @@ func TestPostInvoice_DisabledWhenNoAPITokenConfigured(t *testing.T) {
 // and a burst is logged as one line rather than one per request. No database is
 // needed: a refused request never reaches the store.
 func TestAPIAuth_FailuresAreLogged(t *testing.T) {
-	srv := httptest.NewServer(newHandler(nil, 30*time.Minute, nil, nil, nil, "test", testAPIToken, nil))
+	srv := httptest.NewServer(newHandler(nil, 30*time.Minute, nil, nil, nil, nil, "test", testAPIToken, nil))
 	t.Cleanup(srv.Close)
 	logBuf := captureLog(t)
 
