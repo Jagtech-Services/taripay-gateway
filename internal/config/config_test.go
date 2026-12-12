@@ -296,7 +296,7 @@ api_auth_token = "b"
 ootle_walletd_url = "http://127.0.0.1:5100"
 ootle_walletd_api_key = "k"
 ootle_account = "shop"
-ootle_resource_address = "resource_ff"
+ootle_resource_address = "resource_ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
 ootle_poll_seconds = 15
 `)
 	if _, err := Load(Flags{ConfigFile: path}); err != nil {
@@ -474,12 +474,12 @@ func TestLoad_Ootle(t *testing.T) {
 		t.Errorf("ootle defaults: resource %q, poll %d", cfg.OotleResourceAddress, cfg.OotlePollSeconds)
 	}
 
-	path := writeTempConfig(t, "ootle_walletd_url = \"http://file:5100\"\nootle_walletd_api_key = \"file-key\"\nootle_account = \"shop\"\nootle_resource_address = \"resource_ff\"\nootle_poll_seconds = 5\n")
+	path := writeTempConfig(t, "ootle_walletd_url = \"http://file:5100\"\nootle_walletd_api_key = \"file-key\"\nootle_account = \"shop\"\nootle_resource_address = \"resource_ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"\nootle_poll_seconds = 5\n")
 	cfg, err = Load(Flags{ConfigFile: path})
 	if err != nil {
 		t.Fatalf("Load() with file error = %v", err)
 	}
-	if cfg.OotleWalletdURL != "http://file:5100" || cfg.OotleWalletdAPIKey != "file-key" || cfg.OotleAccount != "shop" || cfg.OotleResourceAddress != "resource_ff" || cfg.OotlePollSeconds != 5 {
+	if cfg.OotleWalletdURL != "http://file:5100" || cfg.OotleWalletdAPIKey != "file-key" || cfg.OotleAccount != "shop" || cfg.OotleResourceAddress != "resource_ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" || cfg.OotlePollSeconds != 5 {
 		t.Errorf("file values not applied: %+v", cfg)
 	}
 
@@ -503,6 +503,61 @@ func TestLoad_Ootle(t *testing.T) {
 		if _, err := Load(Flags{}); err == nil {
 			t.Errorf("%s=%q was accepted", envOotlePollSeconds, bad)
 		}
+	}
+}
+
+// The Ootle resource may be set in any spelling the wallet daemon accepts (without
+// the "resource_" prefix, or in upper-case hex); Load returns it in the one the
+// daemon lists outputs in, which the poller compares every output's resource with.
+// Spelled otherwise, it matched no output and every Ootle payment was recorded as
+// not counted. Anything that is not a resource address stops the gateway.
+func TestLoad_OotleResourceAddressIsCanonical(t *testing.T) {
+	t.Setenv(envPostgresDSN, "postgres://example/db")
+	key := strings.Repeat("ab", 32)
+	canonical := "resource_" + key
+	for _, set := range []string{
+		canonical,
+		key,
+		strings.ToUpper(key),
+		"resource_" + strings.ToUpper(key),
+		"resource_" + strings.Repeat("aB", 32),
+	} {
+		t.Setenv(envOotleResourceAddress, set)
+		cfg, err := Load(Flags{})
+		if err != nil {
+			t.Errorf("%s=%q: Load() error = %v", envOotleResourceAddress, set, err)
+			continue
+		}
+		if cfg.OotleResourceAddress != canonical {
+			t.Errorf("%s=%q: OotleResourceAddress = %q, want %q", envOotleResourceAddress, set, cfg.OotleResourceAddress, canonical)
+		}
+	}
+	for _, bad := range []string{
+		"resource_ff",
+		"resource_" + key + "00",
+		"resource_" + strings.Repeat("zz", 32),
+		"RESOURCE_" + key,
+		" " + canonical,
+		"component_" + key,
+	} {
+		t.Setenv(envOotleResourceAddress, bad)
+		_, err := Load(Flags{})
+		if err == nil {
+			t.Errorf("%s=%q was accepted", envOotleResourceAddress, bad)
+			continue
+		}
+		if !strings.Contains(err.Error(), envOotleResourceAddress) || !strings.Contains(err.Error(), "is not an Ootle resource address") {
+			t.Errorf("%s=%q: error %q does not name the setting and the problem", envOotleResourceAddress, bad, err)
+		}
+	}
+	t.Setenv(envOotleResourceAddress, "")
+	path := writeTempConfig(t, "ootle_resource_address = \""+strings.Repeat("01", 32)+"\"\n")
+	cfg, err := Load(Flags{ConfigFile: path})
+	if err != nil {
+		t.Fatalf("config file without the prefix: Load() error = %v", err)
+	}
+	if cfg.OotleResourceAddress != DefaultOotleResourceAddress {
+		t.Errorf("config file without the prefix: resource %q, want %q", cfg.OotleResourceAddress, DefaultOotleResourceAddress)
 	}
 }
 

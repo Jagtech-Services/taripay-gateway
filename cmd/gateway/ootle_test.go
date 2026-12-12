@@ -424,7 +424,11 @@ func TestOotleWallet_RefusesAResourceOpenInvoicesWereNotIssuedFor(t *testing.T) 
 		t.Errorf("outputs in resource %q were listed", client.listResource)
 	}
 
-	for _, resource := range []string{ootle.NativeTariResourceAddress, ""} {
+	// The same resource, recorded in another spelling the daemon accepts (by a
+	// release that kept the setting as it was written; config.Load now rewrites it
+	// into the daemon's form): not another resource.
+	bare := strings.TrimPrefix(ootle.NativeTariResourceAddress, "resource_")
+	for _, resource := range []string{ootle.NativeTariResourceAddress, "", bare, strings.ToUpper(bare), "resource_" + strings.ToUpper(bare)} {
 		stray.OotleResource = resource
 		if _, err := newOotleWallet(&fakeOotleClient{account: account}, testOotleNetwork, "", ootle.NativeTariResourceAddress).withOpenInvoices(listOpen).account(ctx); err != nil {
 			t.Errorf("open invoice in resource %q: account() error = %v, want nil", resource, err)

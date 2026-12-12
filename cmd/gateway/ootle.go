@@ -132,6 +132,10 @@ func (o *ootleWallet) validate(ctx context.Context, acct ootle.Account) (ootle.A
 // it would never be seen. An address that does not parse counts as another
 // account's (nothing shows it is this one's); an invoice whose resource was not
 // recorded (from before migration 0010) is taken to be in the configured one.
+// Resources are compared as resources (ootle.SameResource): an invoice issued
+// while the setting spelled the resource another way (without the "resource_"
+// prefix, or in upper-case hex, which config.Load now rewrites) is in the same
+// one.
 func (o *ootleWallet) checkOpenInvoices(ctx context.Context, acct ootle.Account, address ootle.Address) error {
 	if o.openInvoices == nil {
 		return nil
@@ -147,7 +151,7 @@ func (o *ootleWallet) checkOpenInvoices(ctx context.Context, acct ootle.Account,
 		}
 		if invAddress, err := ootle.ParseAddress(inv.Address); err != nil || !invAddress.SameAccount(address) {
 			stray = append(stray, inv)
-		} else if inv.OotleResource != "" && inv.OotleResource != o.resourceAddress {
+		} else if inv.OotleResource != "" && !ootle.SameResource(inv.OotleResource, o.resourceAddress) {
 			otherResource = append(otherResource, inv)
 		}
 	}

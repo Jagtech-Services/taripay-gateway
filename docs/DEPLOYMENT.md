@@ -264,7 +264,7 @@ Ootle (layer 2), all optional:
 | `TARIPAY_OOTLE_WALLETD_URL` | `-ootle-walletd-url` | `ootle_walletd_url` | none | No. Ootle invoices are off until it is set. |
 | `TARIPAY_OOTLE_WALLETD_API_KEY` **Secret** | - | `ootle_walletd_api_key` | none | Needed unless the wallet daemon runs with authentication `none`. |
 | `TARIPAY_OOTLE_ACCOUNT` | - | `ootle_account` | the wallet's default account | No. |
-| `TARIPAY_OOTLE_RESOURCE_ADDRESS` | - | `ootle_resource_address` | native Tari, `resource_0101010101010101010101010101010101010101010101010101010101010101` | No. |
+| `TARIPAY_OOTLE_RESOURCE_ADDRESS` | - | `ootle_resource_address` | native Tari, `resource_0101010101010101010101010101010101010101010101010101010101010101` | No. `resource_` and 64 hex digits (prefix optional, any case); anything else stops the gateway. |
 | `TARIPAY_OOTLE_POLL_SECONDS` | - | `ootle_poll_seconds` | `15` | No. Minimum 1. |
 
 Do not unset `TARIPAY_OOTLE_WALLETD_URL`, or change `TARIPAY_OOTLE_ACCOUNT` or

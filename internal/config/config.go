@@ -30,6 +30,7 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 
+	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 	"github.com/Jagtech-Services/taripay-gateway/internal/safeurl"
 )
 
@@ -202,7 +203,9 @@ type Config struct {
 	// OotleAccount is the name of the wallet account that receives payments.
 	// Empty means the wallet's default account.
 	OotleAccount string
-	// OotleResourceAddress: see DefaultOotleResourceAddress.
+	// OotleResourceAddress: see DefaultOotleResourceAddress. Load returns it in the
+	// form the wallet daemon lists resources in, whichever form it was set in
+	// (ootleResourceAddress).
 	OotleResourceAddress string
 	// OotlePollSeconds: see DefaultOotlePollSeconds.
 	OotlePollSeconds int
@@ -378,6 +381,10 @@ func Load(flags Flags) (*Config, error) {
 	if err := checkOotleWalletdURL(ootleWalletdURL); err != nil {
 		return nil, err
 	}
+	ootleResource, err := ootleResourceAddress(firstNonEmpty(os.Getenv(envOotleResourceAddress), file.OotleResourceAddress, DefaultOotleResourceAddress))
+	if err != nil {
+		return nil, err
+	}
 
 	return &Config{
 		ConfigFile:                configPath,
@@ -399,7 +406,7 @@ func Load(flags Flags) (*Config, error) {
 		OotleWalletdURL:           ootleWalletdURL,
 		OotleWalletdAPIKey:        firstNonEmpty(os.Getenv(envOotleWalletdAPIKey), file.OotleWalletdAPIKey),
 		OotleAccount:              firstNonEmpty(os.Getenv(envOotleAccount), file.OotleAccount),
-		OotleResourceAddress:      firstNonEmpty(os.Getenv(envOotleResourceAddress), file.OotleResourceAddress, DefaultOotleResourceAddress),
+		OotleResourceAddress:      ootleResource,
 		OotlePollSeconds:          ootlePollSeconds,
 	}, nil
 }
@@ -422,6 +429,23 @@ func checkOotleWalletdURL(raw string) error {
 		return fmt.Errorf("config: %s %v; set it to the wallet daemon's JSON-RPC address, for example http://127.0.0.1:5100", envOotleWalletdURL, err)
 	}
 	return nil
+}
+
+// ootleResourceAddress checks the configured Ootle resource and returns it in the
+// form the wallet daemon lists outputs' resources in ("resource_" and 64
+// lower-case hex digits; ootle.CanonicalResourceAddress). The daemon accepts the
+// key without the prefix, or in upper-case hex, so such a setting worked when the
+// gateway only passed it on. But the gateway also compares every output's
+// resource with it, and spelled differently from the daemon's listing it would
+// match none: every Ootle payment would be recorded as not counted. Anything that
+// is not a resource address in any spelling is refused, as the daemon would refuse
+// it on every poll. A resource address is not a secret, so the error quotes it.
+func ootleResourceAddress(raw string) (string, error) {
+	canonical, err := ootle.CanonicalResourceAddress(raw)
+	if err != nil {
+		return "", fmt.Errorf("config: %s (ootle_resource_address): %q is not an Ootle resource address: want resource_ followed by 64 hex digits, for example the native Tari resource %s", envOotleResourceAddress, raw, DefaultOotleResourceAddress)
+	}
+	return canonical, nil
 }
 
 // decodeConfigFile decodes a TOML config file into file, refusing any key that is
