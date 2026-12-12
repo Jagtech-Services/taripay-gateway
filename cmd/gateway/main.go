@@ -378,17 +378,24 @@ func main() {
 		WithConfirmationDepth(cfg.ConfirmationDepth, tipHeight, getCompletedByPaymentID).
 		WithExpiryGate(walletStatus, eventwatcher.DefaultWalletCheckMargin, eventwatcher.DefaultWalletStaleAfter, eventwatcher.DefaultWalletRecoveryDelay).
 		WithAsyncDelivery(webhookWorker)
-	reconcileClosed := func(ctx context.Context) (int, error) {
-		return watcher.ReconcileClosed(ctx, getCompletedByPaymentID, time.Now().Add(-closedLookbackWindow))
+	walletCheck := loggedCheck{
+		run: func(ctx context.Context) (int, error) {
+			return watcher.Reconcile(ctx, getCompletedByPaymentID)
+		},
+		log: newFailureLog("gateway: wallet check"),
 	}
-	go runEventWatcherWithBackoff(ctx, watcher, getCompletedByPaymentID, reconcileClosed)
+	lookBack := loggedCheck{
+		run: func(ctx context.Context) (int, error) {
+			return watcher.ReconcileClosed(ctx, getCompletedByPaymentID, time.Now().Add(-closedLookbackWindow))
+		},
+		log: newFailureLog("gateway: closed-invoice look-back"),
+	}
+	go runEventWatcherWithBackoff(ctx, watcher, walletCheck, lookBack)
 	go runConfirmationLoop(ctx, func(ctx context.Context) (int, error) {
 		return watcher.ConfirmDue(ctx, getCompletedByPaymentID)
 	}, confirmationCheckInterval)
-	go runPeriodicCheck(ctx, "wallet check", func(ctx context.Context) (int, error) {
-		return watcher.Reconcile(ctx, getCompletedByPaymentID)
-	}, reconcileInterval)
-	go runPeriodicCheck(ctx, "closed-invoice look-back", reconcileClosed, closedLookbackInterval)
+	go runPeriodicCheck(ctx, walletCheck, reconcileInterval)
+	go runPeriodicCheck(ctx, lookBack, closedLookbackInterval)
 	log.Printf("gateway: layer-1 payments are confirmed at %d confirmation(s)", cfg.ConfirmationDepth)
 
 	// Ootle payments are found by polling the wallet daemon. While polls are not
@@ -602,34 +609,30 @@ func registerAdminRoutes(mux *http.ServeMux, adminServer *admin.Server, authToke
 // open for eventWatcherHealthyRun.
 //
 // Before every attempt to (re)open the stream — at startup and after every
-// failure — it catches up on what the stream may have missed: watcher.Reconcile
-// for open invoices, then reconcileClosed (the look-back over recently closed
-// invoices) when it is not nil. These run synchronously, before the stream
-// opens. A payment that lands in the moment between the catch-up and the stream
-// opening is found by the periodic wallet check (runPeriodicCheck with
-// watcher.Reconcile), and the ledger makes any repeat harmless.
-func runEventWatcherWithBackoff(ctx context.Context, watcher *eventwatcher.Watcher, getCompletedByPaymentID eventwatcher.GetCompletedByPaymentIDFunc, reconcileClosed func(ctx context.Context) (int, error)) {
+// failure — it catches up on what the stream may have missed: walletCheck
+// (watcher.Reconcile, for open invoices), then lookBack (the look-back over
+// recently closed invoices) when its run is not nil. These run synchronously,
+// before the stream opens. A payment that lands in the moment between the
+// catch-up and the stream opening is found by the periodic wallet check
+// (runPeriodicCheck with the same walletCheck), and the ledger makes any repeat
+// harmless. Failures go to each check's failureLog, which the periodic checks
+// share, so a wallet that stays down does not add a line per reconnect attempt.
+func runEventWatcherWithBackoff(ctx context.Context, watcher *eventwatcher.Watcher, walletCheck, lookBack loggedCheck) {
 	backoff := eventWatcherInitialBackoff
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 
-		if n, err := watcher.Reconcile(ctx, getCompletedByPaymentID); err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			log.Printf("gateway: eventwatcher: reconcile: %v", err)
-		} else {
+		if n, err := walletCheck.do(ctx); ctx.Err() != nil {
+			return
+		} else if err == nil {
 			log.Printf("gateway: eventwatcher: reconcile: checked %d open layer-1 invoice(s) in the wallet", n)
 		}
-		if reconcileClosed != nil {
-			if n, err := reconcileClosed(ctx); err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				log.Printf("gateway: eventwatcher: closed-invoice look-back: %v", err)
-			} else if n > 0 {
+		if lookBack.run != nil {
+			if n, err := lookBack.do(ctx); ctx.Err() != nil {
+				return
+			} else if err == nil && n > 0 {
 				log.Printf("gateway: eventwatcher: closed-invoice look-back: checked %d recently closed layer-1 invoice(s) in the wallet", n)
 			}
 		}
@@ -692,9 +695,10 @@ func runTTLSweepLoop(ctx context.Context, expireDue func(ctx context.Context) (i
 	}
 }
 
-// runPeriodicCheck calls check once per interval until ctx is cancelled, logging
-// only failures (an incomplete pass names what went wrong).
-func runPeriodicCheck(ctx context.Context, name string, check func(ctx context.Context) (int, error), interval time.Duration) {
+// runPeriodicCheck runs check once per interval until ctx is cancelled. Only
+// failures are logged, through the check's failureLog (an incomplete pass names
+// what went wrong).
+func runPeriodicCheck(ctx context.Context, check loggedCheck, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -703,9 +707,7 @@ func runPeriodicCheck(ctx context.Context, name string, check func(ctx context.C
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if _, err := check(ctx); err != nil && ctx.Err() == nil {
-				log.Printf("gateway: %s: %v", name, err)
-			}
+			_, _ = check.do(ctx)
 		}
 	}
 }
@@ -736,20 +738,20 @@ func ootlePollHealth(watcher *eventwatcher.Watcher, pollInterval time.Duration, 
 }
 
 // runConfirmationLoop calls confirmDue (eventwatcher.Watcher.ConfirmDue in
-// production) once per interval until ctx is cancelled. Only failures are logged:
-// a pass that finds payments still waiting is the normal case.
+// production) once per interval until ctx is cancelled. Only failures are logged,
+// through a failureLog (while the wallet is down every pass fails the same way): a
+// pass that finds payments still waiting is the normal case.
 func runConfirmationLoop(ctx context.Context, confirmDue func(ctx context.Context) (int, error), interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	check := loggedCheck{run: confirmDue, log: newFailureLog("gateway: confirmation loop")}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if _, err := confirmDue(ctx); err != nil && ctx.Err() == nil {
-				log.Printf("gateway: confirmation loop: %v", err)
-			}
+			_, _ = check.do(ctx)
 		}
 	}
 }
@@ -1152,6 +1154,15 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 		writeJSON(w, http.StatusOK, toInvoiceResponse(snap))
 	})
 
+	// A probe calls GET /health every few seconds, so its failures go through
+	// failureLogs: while a dependency stays down, a line when it starts failing,
+	// when the failure changes and every failureLogEvery, not one per probe.
+	// Every Ootle failure counts as the same one: its text carries the time since
+	// the last poll, which changes on every probe.
+	walletHealthLog := newFailureLog("gateway: health: wallet connectivity check")
+	dbHealthLog := newFailureLog("gateway: health: db ping")
+	ootleHealthLog := newFailureLog("gateway: health: ootle")
+
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		// No auth required (task brief part 4, I13/I27): this is an
 		// infra-level liveness/readiness probe (e.g. a Docker HEALTHCHECK
@@ -1173,8 +1184,9 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 				defer wg.Done()
 				// getWalletConnectivity bounds its own call by healthCheckTimeout.
 				if resp, err := getWalletConnectivity(); err != nil {
-					log.Printf("gateway: health: wallet connectivity check: %v", err)
+					walletHealthLog.fail(err.Error(), err.Error())
 				} else {
+					walletHealthLog.ok()
 					walletConnected = resp.GetStatus() == tari_generated.CheckConnectivityResponse_Online
 				}
 			}()
@@ -1186,8 +1198,9 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 				ctx, cancel := context.WithTimeout(r.Context(), healthCheckTimeout)
 				defer cancel()
 				if err := pool.Ping(ctx); err != nil {
-					log.Printf("gateway: health: db ping: %v", err)
+					dbHealthLog.fail(err.Error(), err.Error())
 				} else {
+					dbHealthLog.ok()
 					dbConnected = true
 				}
 			}()
@@ -1197,8 +1210,10 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 		if ootleHealth != nil {
 			ok := true
 			if err := ootleHealth(r.Context()); err != nil {
-				log.Printf("gateway: health: ootle: %v", err)
+				ootleHealthLog.fail("unavailable", err.Error())
 				ok = false
+			} else {
+				ootleHealthLog.ok()
 			}
 			ootleConnected = &ok
 		}
