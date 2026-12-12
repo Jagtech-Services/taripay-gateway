@@ -284,7 +284,7 @@ expiry waits for (`get_state`, `get_completed_transactions`) are refused.
 | `POST /invoice` | `Authorization: Bearer <API token>` | Create an invoice for an order, or get back the order's open invoice. |
 | `POST /invoice/{id}/cancel` | `Authorization: Bearer <API token>` | Cancel the invoice of an order the customer has abandoned or changed, while no payment has been seen for it. A payment sent in the last few minutes may not be visible yet, and is then reported as `payment.late` on the cancelled invoice, so never cancel as a routine refresh (see [Retries and billing an order again](#retries-and-billing-an-order-again)). Cancelling an invoice that is already cancelled succeeds again, so the call is safe to repeat. |
 | `GET /invoice/{id}` | none (the id is an unguessable UUID) | Read an invoice's status and amounts. |
-| `GET /health` | none | `200` when the layer-1 wallet and the database are reachable, a layer-1 wallet check has counted for expiry in the last 40 minutes (counted from the gateway's first check after it starts if none has counted since, so for the first 40 minutes after a restart `wallet_checked` stays true even if no check has counted; the log reports a stuck wallet after 20; see [Expiry waits for the wallet](#invoice-lifecycle-and-webhook-events)) and (if Ootle invoices are enabled) the gateway has recently completed a poll of the Ootle wallet daemon and its polls have not stopped counting, or (if they are not) no Ootle invoice from a run that had them is still open (see [Ootle (layer 2) invoices](#ootle-layer-2-invoices)), otherwise `503`. The body says which: `wallet_connected`, `db_connected`, `wallet_checked`, `ootle_connected`. The wallet and database are checked at the same time, each with a 3-second limit; the layer-1 check and Ootle answers come from the gateway's own last checks, so the probe never waits on them. A `503` for `wallet_checked` alone means the wallet answers but is not seeing new blocks (stuck, catching up, a network without blocks, or for a few minutes a slow network with two long gaps between blocks in a row), or its checks keep failing (see the log), and layer-1 invoices past their deadline are being held open. |
+| `GET /health` | none | `200` when the layer-1 wallet and the database are reachable, a layer-1 wallet check has counted for expiry in the last 40 minutes (counted from the gateway's first check after it starts if none has counted since, so for the first 40 minutes after a restart `wallet_checked` stays true even if no check has counted; the log reports a stuck wallet after 20; see [Expiry waits for the wallet](#invoice-lifecycle-and-webhook-events)) and (if Ootle invoices are enabled) the gateway has recently completed a poll of the Ootle wallet daemon and its polls have not stopped counting, or (if they are not) no Ootle invoice from a run that had them is still open (see [Ootle (layer 2) invoices](#ootle-layer-2-invoices)), otherwise `503`. The body says which: `wallet_connected`, `db_connected`, `wallet_checked`, `ootle_connected`. The wallet and database are checked at the same time, each with a 3-second limit; the layer-1 check and Ootle answers come from the gateway's own last checks, so the probe never waits on them. Requests that arrive while a check is running share it and get its answer, so concurrent requests ask the wallet once between them; nothing is cached, and a request after a check has finished runs a new one. A `503` for `wallet_checked` alone means the wallet answers but is not seeing new blocks (stuck, catching up, a network without blocks, or for a few minutes a slow network with two long gaps between blocks in a row), or its checks keep failing (see the log), and layer-1 invoices past their deadline are being held open. |
 
 The API token is `TARIPAY_API_AUTH_TOKEN` (or `api_auth_token` in the config file); like
 the other secrets it has no CLI flag. **If it is not set, both `POST` endpoints are disabled and
@@ -497,7 +497,8 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
     poll that counted without it (a poll counts when it completes and started after
     the daemon had been answering for two minutes; see below), the earliest it can
     have been sent, so a payment made on time still counts as on time if the daemon
-    had not scanned it yet or polls were failing.
+    had not scanned it yet or polls were failing. It is never dated before its
+    invoice was created.
   - An unpaid Ootle invoice is only expired once a poll that started at least two
     minutes after its deadline has completed and counted.
   - After a poll in which the daemon did not answer (it may have been restarted, and
@@ -607,19 +608,31 @@ and can be paid again).
   event was missed, or could not be recorded because the database was briefly
   unavailable, is still found. These intervals are provisional. While the wallet's
   state cannot be read, a check stops at that first failed call instead of asking
-  about every invoice. A failing check, like a failing Ootle poll or `GET /health`
+  about every invoice. A failing check, like a failing Ootle poll, expiry sweep,
+  webhook worker pass, connection to the wallet's event stream or `GET /health`
   dependency, is logged when it starts failing, when the failure changes and every 10
   minutes while it lasts (with a count of the repeats in between), and once more when
   it succeeds again; the 10 minutes is provisional. For `wallet_checked` and
   `ootle_connected`, whose messages say how long the failure has lasted, "changes"
   means the reason changes (for example from a stuck wallet to one catching up, or
-  from polls failing to polls not counting), not just the time in the message.
+  from polls failing to polls not counting), not just the time in the message. A pass
+  that fails for several invoices or payments logs one line with how many and the
+  first reason. Payments whose payment ID matches no invoice are logged once per
+  payment ID per run of the gateway, on one line per wallet check or Ootle poll that
+  names up to five of them (see
+  [What to watch](docs/DEPLOYMENT.md#what-to-watch) in the deployment guide).
 - **On time** means the payment was *made* at or before the invoice's `expires_at`,
   as the gateway dates it, however late the gateway learns of it: on layer 1 by the
   block that holds it (so it must be mined by then), on Ootle from the last poll that
   counted without it (see [Ootle (layer 2) invoices](#ootle-layer-2-invoices)). It
   does not have to be confirmed by then. The database keeps that date in the
-  `first_seen_at` column of `invoice_transactions`, despite the name.
+  `first_seen_at` column of `invoice_transactions`, despite the name. It is never
+  earlier than the invoice's `created_at`, since no payment to an invoice can be made
+  before the invoice exists: a date from before it (an Ootle output found after a
+  restart, dated from a poll before the invoice was created; or a block whose
+  timestamp, or a wallet whose clock, is behind the gateway's) is recorded as
+  `created_at`. That never changes whether a payment is on time, because `created_at`
+  is always before `expires_at`.
 - An invoice not paid in full is closed as `expired` once `expires_at` passes. If an
   on-time payment is still waiting to confirm, it stays open for a further grace
   period (`TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES` / `payment_settle_grace_minutes`,

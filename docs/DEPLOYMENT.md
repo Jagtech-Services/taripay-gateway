@@ -825,8 +825,9 @@ gateway: eventwatcher: opening the wallet's transaction event stream
 
 With Ootle switched on, the fifth line is instead
 `gateway: ootle invoices enabled: network ..., account ..., address ..., resource ...`.
-A new wallet that has not scanned any blocks yet adds lines with
-`the layer-1 wallet reports no chain height yet` until it has.
+A new wallet that has not scanned any blocks yet adds one line,
+`the layer-1 wallet reports no chain height yet`, which is not repeated until the wallet
+has reported a height (and then lost it again).
 
 Each `WARNING` says what is missing or wrong and what is switched off because of it:
 an unrecognised `TARIPAY_` variable, a short secret, the webhook settings, the admin
@@ -1078,6 +1079,14 @@ healthy chain; the README gives the numbers under
 [Invoice lifecycle and webhook events](../README.md#invoice-lifecycle-and-webhook-events).
 The 3 seconds and the 40 minutes are provisional.
 
+Requests that arrive while a check is running wait for that check and get its answer,
+so however many monitors poll the endpoint, or however many requests reach it at once,
+the gateway asks the wallet and the database at most once at a time. Nothing is kept
+after a check finishes: the next request runs a new one, so an answer is never older
+than the check it waited for. Because one check can answer several requests, it does
+not stop when the request that started it gives up; the 3-second limits bound it
+instead. A failure is logged once per check, not once per request that shared it.
+
 `GET /health` does not check the store's webhook address or whether webhooks are being
 delivered. Watch for abandoned webhooks instead: see
 [Failed and abandoned webhooks](#failed-and-abandoned-webhooks).
@@ -1221,27 +1230,34 @@ There is no metrics endpoint. Monitor these instead:
 
 The log does not repeat a failure on every try. A failing check (`gateway: wallet check`,
 `gateway: closed-invoice look-back`, `gateway: confirmation loop`,
-`gateway: ootle poll loop`, and the `gateway: health: ...` checks) is logged when it
-starts failing, when the failure changes, every 10 minutes while it lasts with a count
-of the repeats in between, and once more with `succeeding again` when it recovers.
-Refused requests to the admin UI and the invoice API are logged at most about once a
-second, with a count of the refusals in between. Some lines are not limited, among
-them:
+`gateway: ttl sweep loop`, `gateway: ootle poll loop`, `webhook: worker`, and the
+`gateway: health: ...` checks) is logged when it starts failing, when the failure
+changes, every 10 minutes while it lasts with a count of the repeats in between, and
+once more with `succeeding again` when it recovers. A check that goes through many
+invoices or payments in one pass (the expiry sweep, the confirmation loop) logs one
+line for the pass, with how many failed and the first failure, not one per invoice.
 
-- the event-stream reconnects, about three lines per attempt, with the wait between
-  attempts growing from 1 to 30 seconds while the wallet stays down;
-- a failing expiry sweep (`ttl sweep loop`), one line a minute, and
-  `expire due: invoice ... (skipping)` for each invoice it could not expire;
-- `confirm due: look up transactions for payment_id ... (skipping)`, every 30 seconds
-  for each payment waiting for confirmations, while the wallet reports its height but
-  fails the lookups (for example a wallet restarted with a method list that leaves out
-  `get_completed_transactions`);
-- `apply transaction ... (will retry on the next wallet check)`, on every pass for
-  each transaction the gateway cannot record;
-- `reconcile: the layer-1 wallet reports no chain height yet`, on every wallet check
-  until it reports one.
+The connection to the layer-1 wallet's event stream is logged the same way, under
+`gateway: eventwatcher: transaction event stream`: the first failure, a failure with
+another cause and a reminder every 10 minutes, each with the wait before the next
+attempt (growing from 1 to 30 seconds while the wallet stays down). It is logged as
+`succeeding again` once a new connection has stayed open for a minute, the time after
+which the wait starts again from 1 second. The catch-up counts
+(`reconcile: checked ...`) and `opening the wallet's transaction event stream` are
+logged at startup, for the first attempt after a connection fails, and after every
+connection that ends cleanly; not for the retries while the stream keeps failing.
 
-The 10 minutes and the one second are provisional.
+Other lines that would repeat are logged once: `the layer-1 wallet reports no chain
+height yet` until the wallet reports one, and each payment ID that matches no invoice
+(see `no invoice found for` below). Refused requests to the admin UI and the invoice
+API are logged at most about once a second, with a count of the refusals in between.
+Lines that are not limited are tied to a single event rather than a timer: a failed
+webhook delivery attempt (`webhook: ... attempt N failed`; each delivery's retries are
+spaced from 30 seconds up to an hour), a live wallet event the gateway could not
+record (`apply transaction ... (will retry on the next wallet check)`), and an error
+on an admin page (one per page request).
+
+The 10 minutes, the one minute and the one second are provisional.
 
 Log lines worth an alert:
 
@@ -1250,9 +1266,10 @@ Log lines worth an alert:
 | `WARNING` | At startup: a setting is missing, misspelled or suspicious, a wallet does not answer yet, or Ootle invoices are open while Ootle is off. While running: an abandoned webhook, or a clock set back (Ootle). The rest of the line says what. |
 | `INSECURE` | A secret is shorter than 32 characters, or the wallet is reached across a network without TLS or credentials. Only at startup. |
 | `layer-1 wallet check incomplete` or `expiry: holding` | Invoices past their deadline are held. See [Held invoices](#held-invoices). |
-| `gateway: wallet check`, `closed-invoice look-back`, `confirmation loop` or `ootle poll loop` followed by an error | A background check failed, usually because a wallet or the database did not answer. It tries again by itself. |
+| `gateway: wallet check`, `closed-invoice look-back`, `confirmation loop`, `ttl sweep loop` or `ootle poll loop` followed by an error | A background check failed, usually because a wallet or the database did not answer. It tries again by itself. For the expiry sweep and the confirmation loop the line gives how many invoices or payments it could not handle and the first reason. |
+| `webhook: worker` followed by an error | The webhook worker could not read its queue, usually because the database did not answer. It tries again by itself; webhooks wait in the queue meanwhile. |
 | `health: wallet connectivity check`, `health: db ping`, `health: ootle` or `health: layer-1 wallet checks` | A `GET /health` check failed. The line gives the reason. |
-| `eventwatcher: stream error` or `restarting in` | The connection to the layer-1 wallet's event stream dropped. The gateway reconnects by itself, and the two-minute wallet check covers the gap. |
+| `transaction event stream` followed by an error, or `stream ended cleanly` | The connection to the layer-1 wallet's event stream failed or was closed by the wallet. The gateway reconnects by itself (the line ends with the wait, `restarting in ...`), and the two-minute wallet check covers the gap. While it keeps failing, the line repeats every 10 minutes; `succeeding again` follows once a connection has stayed open for a minute. |
 | `the wallet refused` | The layer-1 wallet refused the gateway's credentials or a method. The line says which setting to change. |
 | `webhook: ... attempt N failed` | A webhook delivery failed; the line gives the reason and the next retry. |
 | `webhook: WARNING: ABANDONED` or `abandoned webhook deliveries` | The gateway has stopped retrying a webhook the store has not received. |
@@ -1262,15 +1279,16 @@ Log lines worth an alert:
 | `WRONG CHAIN` | A payment on one network quoted the payment ID of an invoice on the other. It was not counted. |
 | `possible reorg` | The wallet now reports a payment the gateway already confirmed as not confirmed. The gateway keeps it as confirmed. Check it by hand. |
 | `NEEDS MANUAL REVIEW` | A payment could not be recorded and was skipped, or an invoice was closed without one of its transactions. Check it by hand. |
-| `no invoice found for payment_id` | The wallet received a payment that belongs to no invoice the gateway knows. Normal for payments that are not for an invoice. Expect it after a database restore. |
+| `no invoice found for` | The wallet holds payments whose payment ID belongs to no invoice the gateway knows. Normal for payments that are not for an invoice. Expect it after a database restore. One line per wallet check or Ootle poll that met such payment IDs for the first time since the gateway started: how many, on which chain, and up to five of them, each with a transaction ID (`tx_id`, layer 1) or output ID (`output`, Ootle) and amount. Each payment ID is logged once per run of the gateway (it remembers the last 10,000, a provisional limit), so a restart logs them again. To check an order whose invoice is missing, look its payment ID up in the wallet. |
 | `correlation_id` | An internal error. The same ID was returned to the caller. |
 
 These lines are normal and need no alert:
-`eventwatcher: reconcile: checked ... open layer-1 invoice(s) in the wallet` (at every
-connection of the event stream), `closed-invoice look-back: checked ...`,
+`eventwatcher: reconcile: checked ... open layer-1 invoice(s) in the wallet` and
+`opening the wallet's transaction event stream` (at startup and when the event stream
+reconnects, except while it keeps failing), `closed-invoice look-back: checked ...`,
 `ootle poll loop: checked ... new or changed output(s) against the ledger`,
-`ttl sweep loop: expired ... invoice(s)`, `webhook: ... delivered on attempt ...` and
-`expiry: no invoices are held for a wallet check any more`.
+`ttl sweep loop: expired ... invoice(s)`, `webhook: ... delivered on attempt ...`,
+`succeeding again` and `expiry: no invoices are held for a wallet check any more`.
 
 ## Webhooks
 
@@ -1638,7 +1656,7 @@ expect this afterwards:
 
 - Invoices created after the backup are gone. Payments to them still arrive in the
   wallet, but the gateway cannot match them to an order. It logs
-  `no invoice found for payment_id`.
+  `no invoice found for ... payment ID(s)`, naming up to five of them on each line.
 - For invoices that are in the backup, the gateway re-reads the wallets when it starts
   and records the payments it finds: on layer 1 for every open invoice and every
   invoice that closed, or whose deadline passed, in the last 24 hours; on Ootle at its
@@ -1796,7 +1814,7 @@ Ootle:
 - Because of that, a payment made a little after the deadline, or during an outage
   that began before it, can count as on time. The time the ledger records for a
   payment found after an outage or a restart is the earliest it can have been made,
-  and can be earlier than the invoice's creation.
+  but never earlier than the invoice's creation.
 
 Webhooks:
 
@@ -1822,8 +1840,10 @@ Operations:
   over closed invoices; the expiry rule's one-minute margin, two-minute recovery time,
   20-minute stuck limit and 10-block catch-up allowance; the 40-minute `wallet_checked`
   limit; Ootle's two-minute allowance for the daemon's scan; the 3-second health
-  checks; the 10-minute repeat of failing checks in the log; the one-second limit on
-  refused-request lines; and the 32-character secret minimum. The code marks all of
+  checks; the 10-minute repeat of failing checks in the log; the one-minute open
+  connection after which a failing event stream counts as recovered; the 10,000
+  payment IDs without an invoice remembered as already logged; the one-second limit
+  on refused-request lines; and the 32-character secret minimum. The code marks all of
   them, and the `mainnet` default network, as provisional values that the project
   owner has not yet approved.
 
@@ -1852,7 +1872,7 @@ network.
 | Unpaid layer-1 invoice (C) | Expired 393 and 449 seconds after its deadline. |
 | Overdue order (C) | `POST /invoice` for an order whose invoice was past `expires_at` but not closed answered `409` for a different amount and for the identical body, with the invoice. Once it expired, the same request got `201` and a new invoice. |
 | Ootle daemon outage across the deadline (A) | A payment was sent as the daemon stopped. `ootle_connected` turned `false` about 1 minute 45 seconds after the last complete poll, and an Ootle invoice requested meanwhile got `502`. Nothing expired during the outage. Once the daemon was back, the payment was confirmed, dated before the deadline, with no `payment.late`; the unpaid invoice expired within about a minute and a half. |
-| Ootle payment while the gateway was stopped (C) | The gateway was started again three minutes after the invoice's deadline. The payment was confirmed as on time, with no `payment.late` and no `invoice.expired`. Its recorded first-seen time was earlier than the invoice's creation. |
+| Ootle payment while the gateway was stopped (C) | The gateway was started again three minutes after the invoice's deadline. The payment was confirmed as on time, with no `payment.late` and no `invoice.expired`. Its recorded first-seen time was earlier than the invoice's creation (dated from the last poll that counted before the stop). The gateway now records such a payment as first seen when the invoice was created, which does not change whether it is on time; that change was tested with the unit tests only, not on Esmeralda. |
 | Gateway killed (B) | Killed with `SIGKILL` while a payment was waiting for confirmations, and started 4.5 minutes later. The payment was confirmed at depth, and the store got exactly one `payment.seen` and one `payment.confirmed`. |
 | Webhook receiver outage (B) | Deliveries were retried with backoff. The later webhook for the same invoice waited behind the earlier one. Once the receiver was back they arrived in order, with valid signatures. |
 | Load (A) | 60 concurrent layer-1 invoices and 30 concurrent Ootle invoices: all created, the slowest in 20 milliseconds. 20 concurrent identical requests for one order: one `201` and 19 `200`, one invoice. 20 concurrent requests for one order with different amounts: one `201` and 19 `409`. 20 invoices paid in one transfer: all confirmed in about 7 minutes, with one `payment.seen` and one `payment.confirmed` each. |
