@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -240,18 +241,118 @@ func TestRunEventWatcherWithBackoff_StartsAgainAfterAHealthyRun(t *testing.T) {
 			cancel()
 			return ctx.Err()
 		}
-		return errors.New("stream broke")
+		// A different error each time, so that every failure is logged with its
+		// wait (a repeated one is only counted).
+		return fmt.Errorf("stream broke %d", runs)
 	}
 	nop := loggedCheck{run: func(context.Context) (int, error) { return 0, nil }, log: newFailureLog("test")}
 	runEventWatcherWithBackoff(ctx, run, nop, loggedCheck{}, b)
 
 	var waits []string
-	for _, m := range regexp.MustCompile(`stream broke \(restarting in ([^)]+)\)`).FindAllStringSubmatch(logged.String(), -1) {
+	for _, m := range regexp.MustCompile(`stream broke \d+ \(restarting in ([^)]+)\)`).FindAllStringSubmatch(logged.String(), -1) {
 		waits = append(waits, m[1])
 	}
 	want := "1ms,2ms,4ms,4ms,1ms,2ms"
 	if got := strings.Join(waits, ","); got != want {
 		t.Errorf("waits between reconnects = %s, want %s (doubling to the cap, then back to the start after the healthy run)", got, want)
+	}
+}
+
+// While the wallet stays down, the reconnect loop does not log three lines per
+// attempt. The stream's failure is logged once per cause (a new cause at once),
+// "opening" and the catch-up counts only for the first attempt and the first
+// attempt after a failure, and a stream that has been failing and then stays open
+// past the backoff-reset time logs one recovery line while it is still open.
+func TestRunEventWatcherWithBackoff_AnOutageIsNotLoggedOnEveryAttempt(t *testing.T) {
+	logged := &syncBuffer{}
+	prevLog := log.Writer()
+	log.SetOutput(logged)
+	t.Cleanup(func() { log.SetOutput(prevLog) })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b := eventWatcherBackoff{initial: time.Millisecond, max: 2 * time.Millisecond, healthyRun: 50 * time.Millisecond}
+	const recovered = "gateway: eventwatcher: transaction event stream: succeeding again (failing since "
+	runs := 0
+	run := func(ctx context.Context) error {
+		runs++
+		switch {
+		case runs <= 5:
+			return errors.New("rpc error: code = Unavailable desc = connection refused")
+		case runs == 6:
+			return errors.New("rpc error: code = PermissionDenied desc = method not allowed")
+		case runs == 7:
+			// Stays open: the recovery is logged while the stream is open.
+			waitFor(t, "the recovery line while the stream is open", func() bool {
+				return strings.Contains(logged.String(), recovered)
+			})
+			return errors.New("rpc error: code = Unavailable desc = connection refused")
+		default:
+			cancel()
+			return ctx.Err()
+		}
+	}
+	reconcile := loggedCheck{run: func(context.Context) (int, error) { return 2, nil }, log: newFailureLog("test: reconcile")}
+	runEventWatcherWithBackoff(ctx, run, reconcile, loggedCheck{}, b)
+
+	out := logged.String()
+	count := func(s string) int { return strings.Count(out, s) }
+	// Attempts 1 (the first), 2 (the first after a failure) and 8 (the first after
+	// a stream that worked) are announced; 3 to 7, retries while it kept failing,
+	// are not.
+	if n := count("gateway: eventwatcher: opening the wallet's transaction event stream"); n != 3 {
+		t.Errorf("%d opening line(s) over 8 attempts, want 3:\n%s", n, out)
+	}
+	if n := count("gateway: eventwatcher: reconcile: checked 2 open layer-1 invoice(s)"); n != 3 {
+		t.Errorf("%d reconcile count line(s) over 8 attempts, want 3:\n%s", n, out)
+	}
+	// Failures: the first, the new cause at once, and the first after the recovery.
+	if n := count("connection refused (restarting in "); n != 2 {
+		t.Errorf("%d line(s) for the repeated cause, want 2 (its first failure, and its first after the recovery):\n%s", n, out)
+	}
+	if n := count("method not allowed (restarting in "); n != 1 {
+		t.Errorf("%d line(s) for the new cause, want 1:\n%s", n, out)
+	}
+	if !strings.Contains(out, "gateway: eventwatcher: transaction event stream: rpc error: code = PermissionDenied desc = method not allowed (restarting in 2ms) (failing since ") ||
+		!strings.Contains(out, "4 repeat(s) not logged") {
+		t.Errorf("the new cause's line does not give the run so far:\n%s", out)
+	}
+	if n := count(recovered); n != 1 {
+		t.Errorf("%d recovery line(s), want 1:\n%s", n, out)
+	}
+	if n := len(logLines(out)); n != 10 {
+		t.Errorf("%d line(s) for 8 attempts, want 10:\n%s", n, out)
+	}
+}
+
+// A stream that ends cleanly is the healthy path: every reconnect is logged as
+// before, with its catch-up count and its "opening" line.
+func TestRunEventWatcherWithBackoff_CleanEndsAreLoggedEveryTime(t *testing.T) {
+	logged := captureLog(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runs := 0
+	run := func(ctx context.Context) error {
+		runs++
+		if runs == 4 {
+			cancel()
+			return ctx.Err()
+		}
+		return nil
+	}
+	reconcile := loggedCheck{run: func(context.Context) (int, error) { return 0, nil }, log: newFailureLog("test: reconcile")}
+	runEventWatcherWithBackoff(ctx, run, reconcile, loggedCheck{}, eventWatcherBackoff{initial: time.Millisecond, max: time.Millisecond, healthyRun: time.Hour})
+	out := logged.String()
+	for want, n := range map[string]int{
+		"gateway: eventwatcher: reconcile: checked 0 open layer-1 invoice(s)":  4,
+		"gateway: eventwatcher: opening the wallet's transaction event stream": 4,
+		"gateway: eventwatcher: stream ended cleanly (restarting in 1ms)":      3,
+	} {
+		if got := strings.Count(out, want); got != n {
+			t.Errorf("%q logged %d time(s), want %d:\n%s", want, got, n, out)
+		}
+	}
+	if strings.Contains(out, "succeeding again") {
+		t.Errorf("a recovery was logged with nothing failing:\n%s", out)
 	}
 }
 

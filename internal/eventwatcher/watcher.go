@@ -190,12 +190,13 @@ func isTerminalStatus(status string) bool {
 
 // Run opens the wallet's transaction-event stream and processes events until the
 // stream ends (cleanly, or with an error) or ctx is cancelled. On a stream error
-// (non-nil value from the error channel) it logs and returns the error; on ctx
+// (non-nil value from the error channel) it returns the error; on ctx
 // cancellation it returns ctx.Err(); on a clean end of stream it returns nil.
 //
 // This function deliberately has NO retry/backoff logic of its own — restart-with-
 // backoff on error is cmd/gateway/main.go's job (a supervisor loop around Run), per
-// the task brief.
+// the task brief. Nor does it log the stream's error: the supervisor does, without
+// repeating it on every reconnect while the wallet stays down.
 func (w *Watcher) Run(ctx context.Context) error {
 	eventsCh, errCh := w.events(ctx)
 
@@ -213,7 +214,6 @@ func (w *Watcher) Run(ctx context.Context) error {
 			// closes errCh before eventsCh) could be picked by select before
 			// eventsCh's own remaining buffered events are drained.
 			if ok && err != nil {
-				log.Printf("eventwatcher: stream error: %v", err)
 				return err
 			}
 
@@ -225,7 +225,6 @@ func (w *Watcher) Run(ctx context.Context) error {
 				select {
 				case err, ok2 := <-errCh:
 					if ok2 && err != nil {
-						log.Printf("eventwatcher: stream error: %v", err)
 						return err
 					}
 				default:

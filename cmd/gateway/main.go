@@ -697,8 +697,24 @@ func (b eventWatcherBackoff) restartWait(backoff, ran time.Duration) (wait, next
 // (runPeriodicCheck with the same walletCheck), and the ledger makes any repeat
 // harmless. Failures go to each check's failureLog, which the periodic checks
 // share, so a wallet that stays down does not add a line per reconnect attempt.
+//
+// The stream's own failures go to a failureLog too, keyed on the error's text: the
+// first failure, a failure with another cause and a reminder every
+// failureLogEvery are logged, with the wait before the next attempt; the repeats
+// in between are only counted. A stream that has been failing and then stays open
+// for b.healthyRun (the time after which the backoff starts again) logs one
+// "succeeding again" line, while it is still open. The catch-up counts and the
+// "opening" line are logged for the first attempt, the first attempt after a
+// stream failed (after it had worked, or at the start), and every attempt after
+// a stream that ended cleanly, as before; for the retries in between, while the
+// stream keeps failing, they are not, so an outage costs a few lines an hour
+// rather than three per attempt.
 func runEventWatcherWithBackoff(ctx context.Context, run func(ctx context.Context) error, walletCheck, lookBack loggedCheck, b eventWatcherBackoff) {
+	streamLog := newFailureLog("gateway: eventwatcher: transaction event stream")
 	backoff := b.initial
+	// announce: log this attempt's catch-up counts and "opening" line. lastFailed:
+	// the previous attempt's stream failed.
+	announce, lastFailed := true, false
 	for {
 		if ctx.Err() != nil {
 			return
@@ -706,13 +722,13 @@ func runEventWatcherWithBackoff(ctx context.Context, run func(ctx context.Contex
 
 		if n, err := walletCheck.do(ctx); ctx.Err() != nil {
 			return
-		} else if err == nil {
+		} else if err == nil && announce {
 			log.Printf("gateway: eventwatcher: reconcile: checked %d open layer-1 invoice(s) in the wallet", n)
 		}
 		if lookBack.run != nil {
 			if n, err := lookBack.do(ctx); ctx.Err() != nil {
 				return
-			} else if err == nil && n > 0 {
+			} else if err == nil && n > 0 && announce {
 				log.Printf("gateway: eventwatcher: closed-invoice look-back: checked %d recently closed layer-1 invoice(s) in the wallet", n)
 			}
 		}
@@ -720,17 +736,24 @@ func runEventWatcherWithBackoff(ctx context.Context, run func(ctx context.Contex
 			return
 		}
 
-		log.Printf("gateway: eventwatcher: opening the wallet's transaction event stream")
-		opened := time.Now()
-		err := run(ctx)
+		if announce {
+			log.Printf("gateway: eventwatcher: opening the wallet's transaction event stream")
+		}
+		ran, err := runStream(ctx, run, streamLog, b.healthyRun)
 		if ctx.Err() != nil {
 			return
 		}
-		wait, next := b.restartWait(backoff, time.Since(opened))
+		wait, next := b.restartWait(backoff, ran)
 		if err != nil {
-			log.Printf("gateway: eventwatcher: %v (restarting in %s)", err, wait)
+			streamLog.fail(err.Error(), fmt.Sprintf("%v (restarting in %s)", err, wait))
+			// The first retry after a stream that worked (or after the first
+			// attempt) is announced; the retries after it, while every stream
+			// fails, are not.
+			announce = !lastFailed || ran >= b.healthyRun
+			lastFailed = true
 		} else {
 			log.Printf("gateway: eventwatcher: stream ended cleanly (restarting in %s)", wait)
+			announce, lastFailed = true, false
 		}
 
 		select {
@@ -740,6 +763,30 @@ func runEventWatcherWithBackoff(ctx context.Context, run func(ctx context.Contex
 		}
 		backoff = next
 	}
+}
+
+// runStream runs one attempt of the event stream (run) and returns how long it
+// ran and how it ended. If the stream stays open for healthyRun, it records a
+// success in streamLog while the stream is still open: a stream that had been
+// failing is then logged as succeeding again at once, not only when it next ends.
+// A stream that ran for healthyRun but ended before the timer fired is recorded
+// the same way when it ends. Either way the success is recorded before runStream
+// returns, so before the caller records how the stream ended.
+func runStream(ctx context.Context, run func(ctx context.Context) error, streamLog *failureLog, healthyRun time.Duration) (time.Duration, error) {
+	opened := time.Now()
+	fired := make(chan struct{})
+	healthy := time.AfterFunc(healthyRun, func() {
+		defer close(fired)
+		streamLog.ok()
+	})
+	err := run(ctx)
+	ran := time.Since(opened)
+	if !healthy.Stop() {
+		<-fired
+	} else if ran >= healthyRun && ctx.Err() == nil {
+		streamLog.ok()
+	}
+	return ran, err
 }
 
 // runTTLSweepLoop calls expireDue (eventwatcher.Watcher.ExpireDue in production)
