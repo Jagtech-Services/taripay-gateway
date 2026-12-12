@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -222,5 +224,59 @@ func TestHealth_ANewKindOfFailureIsLoggedAtOnce(t *testing.T) {
 		if n := count(want); n != 1 {
 			t.Errorf("%q logged %d time(s) after recovery, want 1:\n%s", want, n, logged)
 		}
+	}
+}
+
+// syncLog sends the standard logger's output to a buffer the test can read while
+// a goroutine logs, for the rest of the test.
+func syncLog(t *testing.T) *syncBuffer {
+	t.Helper()
+	logged := &syncBuffer{}
+	prev := log.Writer()
+	log.SetOutput(logged)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return logged
+}
+
+// The expiry sweep runs once a minute; while the database is down every sweep
+// fails the same way, and that is logged once, then once more when it recovers,
+// not on every sweep. Invoices a sweep expires are still logged, even by a sweep
+// that also failed on some.
+func TestRunTTLSweepLoop_RepeatedFailureIsLoggedOnce(t *testing.T) {
+	logged := syncLog(t)
+	var calls atomic.Int32
+	sweep := func(context.Context) (int, error) {
+		switch n := calls.Add(1); {
+		case n <= 5:
+			return 0, errors.New("eventwatcher: expire due: failed to connect to the database: connection refused")
+		case n == 6:
+			return 2, errors.New("eventwatcher: expire due: 1 invoice(s) could not be decided and are left for the next sweep (first: invoice 1: refused)")
+		default:
+			return 0, nil
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runTTLSweepLoop(ctx, sweep, time.Millisecond)
+	}()
+	waitFor(t, "eight sweeps", func() bool { return calls.Load() >= 8 })
+	cancel()
+	<-done
+
+	out := logged.String()
+	for want, n := range map[string]int{
+		"gateway: ttl sweep loop: eventwatcher: expire due: failed to connect":      1,
+		"gateway: ttl sweep loop: eventwatcher: expire due: 1 invoice(s) could not": 1,
+		"gateway: ttl sweep loop: expired 2 invoice(s)":                             1,
+		"gateway: ttl sweep loop: succeeding again (failing since ":                 1,
+	} {
+		if got := strings.Count(out, want); got != n {
+			t.Errorf("%q logged %d time(s), want %d:\n%s", want, got, n, out)
+		}
+	}
+	if n := len(logLines(out)); n != 4 {
+		t.Errorf("%d line(s) over %d sweeps, want 4:\n%s", n, calls.Load(), out)
 	}
 }

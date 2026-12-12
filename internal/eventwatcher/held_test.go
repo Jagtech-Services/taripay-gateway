@@ -227,7 +227,10 @@ func TestExpiryGate_HeldTransactionRecordFailureIsRetried(t *testing.T) {
 	}
 
 	failNextLedgerInsert(t, store)
-	mustExpire(t, w, 0)
+	// The sweep reports the invoice it had to leave in its error.
+	if n, err := w.ExpireDue(ctx); n != 0 || err == nil || !strings.Contains(err.Error(), "1 invoice(s) could not be decided and are left for the next sweep (first: invoice "+inv.ID.String()) {
+		t.Fatalf("ExpireDue() = %d, %v; want 0 and an error naming the invoice left", n, err)
+	}
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending {
 		t.Fatalf("status %q after a failed expiry, want pending", got.Status)
 	}
