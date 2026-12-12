@@ -1,0 +1,173 @@
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// MinSecretLength is the length below which Warnings calls the admin token, the
+// API token or the webhook HMAC secret weak. 32 random characters put a secret
+// out of reach of online guessing against the admin UI and invoice API, and of
+// offline guessing from one captured webhook signature.
+//
+// PROVISIONAL VALUE, not yet confirmed by the project owner (Alex). A shorter
+// secret is only warned about, not refused.
+const MinSecretLength = 32
+
+// targetBlockMinutes is Tari's two-minute average target block time, the figure
+// DefaultPaymentSettleGraceMinutes is also based on.
+const targetBlockMinutes = 2
+
+// slowBlockMarginPercent is the allowance, on top of the target block time, that
+// Warnings leaves for blocks arriving more slowly than the target when it checks
+// that the settle grace period covers the confirmation depth.
+//
+// PROVISIONAL VALUE, not yet confirmed by the project owner (Alex): 50% means the
+// default depth of 10 needs 30 minutes, well inside the default 60-minute grace.
+const slowBlockMarginPercent = 50
+
+// otherKnownEnvVars are TARIPAY_ variables this package does not read but that
+// belong to the same deployment, so UnknownEnvVars must not warn about them.
+var otherKnownEnvVars = []string{
+	// Read by cmd/healthcheck, which runs in the same container.
+	"TARIPAY_HEALTHCHECK_URL",
+	// Read by the test suite.
+	"TARIPAY_TEST_POSTGRES_DSN",
+}
+
+// knownEnvVars is every TARIPAY_ variable this package reads, plus
+// otherKnownEnvVars.
+func knownEnvVars() map[string]bool {
+	known := map[string]bool{}
+	for _, name := range []string{
+		envConfigFile, envNetwork, envWalletGRPCAddress, envPostgresDSN, envHTTPListenAddr,
+		envConfirmationDepth, envInvoiceTTLMinutes, envSettleGraceMinutes,
+		envWebhookCallbackURL, envWebhookHMACSecret, envAdminAuthToken, envAPIAuthToken,
+		envOotleWalletdURL, envOotleWalletdAPIKey, envOotleAccount, envOotleResourceAddress, envOotlePollSeconds,
+	} {
+		known[name] = true
+	}
+	for _, name := range otherKnownEnvVars {
+		known[name] = true
+	}
+	return known
+}
+
+// UnknownEnvVars returns, sorted, the names of the TARIPAY_ variables in environ
+// (os.Environ's KEY=value form) that the gateway does not recognise. A misspelled
+// variable is otherwise silently ignored and its setting keeps its default.
+func UnknownEnvVars(environ []string) []string {
+	known := knownEnvVars()
+	seen := map[string]bool{}
+	var unknown []string
+	for _, kv := range environ {
+		name, _, _ := strings.Cut(kv, "=")
+		if !strings.HasPrefix(name, "TARIPAY_") || known[name] || seen[name] {
+			continue
+		}
+		seen[name] = true
+		unknown = append(unknown, name)
+	}
+	sort.Strings(unknown)
+	return unknown
+}
+
+// Summary describes the effective configuration on one line, as config-file
+// key=value pairs, for logging at startup. Secrets (the Postgres DSN, the tokens,
+// the HMAC secret and the Ootle API key) appear only as set or unset, and a
+// password or query value inside a URL is masked (see redactURL).
+func (c *Config) Summary() string {
+	pairs := []struct{ key, value string }{
+		{"config_file", strconv.Quote(c.ConfigFile)},
+		{"network", c.Network},
+		{"wallet_grpc_address", strconv.Quote(c.WalletGRPCAddress)},
+		{"http_listen_addr", strconv.Quote(c.HTTPListenAddr)},
+		{"postgres_dsn", secretState(c.PostgresDSN)},
+		{"confirmation_depth", strconv.Itoa(c.ConfirmationDepth)},
+		{"invoice_ttl_minutes", strconv.Itoa(c.InvoiceTTLMinutes)},
+		{"payment_settle_grace_minutes", strconv.Itoa(c.PaymentSettleGraceMinutes)},
+		{"webhook_callback_url", strconv.Quote(redactURL(c.WebhookCallbackURL))},
+		{"webhook_hmac_secret", secretState(c.WebhookHMACSecret)},
+		{"admin_auth_token", secretState(c.AdminAuthToken)},
+		{"api_auth_token", secretState(c.APIAuthToken)},
+		{"ootle_walletd_url", strconv.Quote(redactURL(c.OotleWalletdURL))},
+		{"ootle_walletd_api_key", secretState(c.OotleWalletdAPIKey)},
+		{"ootle_account", strconv.Quote(c.OotleAccount)},
+		{"ootle_resource_address", strconv.Quote(c.OotleResourceAddress)},
+		{"ootle_poll_seconds", strconv.Itoa(c.OotlePollSeconds)},
+	}
+	parts := make([]string, len(pairs))
+	for i, p := range pairs {
+		parts[i] = p.key + "=" + p.value
+	}
+	return strings.Join(parts, " ")
+}
+
+// Warnings returns the problems in c that are not fatal but that an operator must
+// see at startup: secrets too short to resist guessing, and a settle grace period
+// too short for the confirmation depth.
+func (c *Config) Warnings() []string {
+	var warnings []string
+
+	for _, s := range []struct{ env, key, value string }{
+		{envAdminAuthToken, "admin_auth_token", c.AdminAuthToken},
+		{envAPIAuthToken, "api_auth_token", c.APIAuthToken},
+		{envWebhookHMACSecret, "webhook_hmac_secret", c.WebhookHMACSecret},
+	} {
+		if s.value != "" && len(s.value) < MinSecretLength {
+			warnings = append(warnings, fmt.Sprintf(
+				"INSECURE: %s (%s) is shorter than %d characters and can be guessed; replace it with at least %d random characters, for example the output of `openssl rand -hex 32`",
+				s.env, s.key, MinSecretLength, MinSecretLength))
+		}
+	}
+
+	if need := settleGraceNeeded(c.ConfirmationDepth); c.PaymentSettleGraceMinutes < need {
+		warnings = append(warnings, fmt.Sprintf(
+			"confirmation_depth is %d, which takes about %d minutes at Tari's %d-minute target block time, or %d minutes allowing for slow blocks, but payment_settle_grace_minutes is only %d: a payment first seen just before its invoice expires may not reach the depth before the invoice is closed, and is then reported as payment.late. Raise %s (payment_settle_grace_minutes) to at least %d or lower the confirmation depth",
+			c.ConfirmationDepth, c.ConfirmationDepth*targetBlockMinutes, targetBlockMinutes, need,
+			c.PaymentSettleGraceMinutes, envSettleGraceMinutes, need))
+	}
+
+	return warnings
+}
+
+// settleGraceNeeded is how many minutes of settle grace confirmationDepth needs:
+// the depth at the target block time plus slowBlockMarginPercent, rounded up.
+func settleGraceNeeded(confirmationDepth int) int {
+	minutes := confirmationDepth * targetBlockMinutes * (100 + slowBlockMarginPercent)
+	return (minutes + 99) / 100
+}
+
+// secretState is how Summary shows a secret: whether it is set, never its value.
+func secretState(s string) string {
+	if s == "" {
+		return "unset"
+	}
+	return "set"
+}
+
+// redactURL masks the password in a URL's user information and the value of every
+// query parameter (a store's webhook URL may carry a key in its query string),
+// keeping the parameter names, and drops any fragment.
+func redactURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		// Never echo a string that could not be parsed: it may hold anything.
+		return "(unparseable URL)"
+	}
+	if u.RawQuery != "" {
+		query := u.Query()
+		for name := range query {
+			query[name] = []string{"xxxxx"}
+		}
+		u.RawQuery = query.Encode()
+	}
+	u.Fragment, u.RawFragment = "", ""
+	return u.Redacted()
+}

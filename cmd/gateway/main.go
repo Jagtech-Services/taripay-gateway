@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -120,14 +121,21 @@ const walletRPCTimeout = 15 * time.Second
 // config.Flags.WebhookHMACSecret themselves are untouched (see that struct's doc
 // comment), so the returned config.Flags below simply never populates them (left at
 // their zero value ""), letting config.Load fall through to env/file for both.
-// -admin-auth-token is NOT included in this fix (out of scope per the task brief:
-// it's fine to keep on the command line).
+// -admin-auth-token is still registered (an earlier, documented decision); the env
+// var is the safer way to set it, for the same process-list reason.
+//
+// -confirmation-depth and -invoice-ttl-minutes fill config.Flags' pointer fields
+// only when they were actually given (fs.Visit), so an absent flag falls through to
+// the env var, config file and default rather than overriding them with 0.
 func parseFlags(fs *flag.FlagSet, args []string) (flags config.Flags, printVersion bool, err error) {
 	configFile := fs.String("config", "", "Path to a TOML config file (env: TARIPAY_CONFIG_FILE)")
+	network := fs.String("network", "", "Tari network the wallets must be on: "+strings.Join(config.Networks, ", ")+" (env: TARIPAY_NETWORK; default: "+config.DefaultNetwork+")")
 	walletGRPCAddr := fs.String("wallet-grpc-addr", "", "minotari_console_wallet gRPC address (env: TARIPAY_WALLET_GRPC_ADDR; default: "+config.DefaultWalletGRPCAddress+")")
 	httpAddr := fs.String("http-addr", "", "HTTP listen address (env: TARIPAY_HTTP_LISTEN_ADDR; default: "+config.DefaultHTTPListenAddr+")")
+	confirmationDepth := fs.Int("confirmation-depth", 0, fmt.Sprintf("Confirmations a layer-1 payment needs, at least 1 (env: TARIPAY_CONFIRMATION_DEPTH; default: %d)", config.DefaultConfirmationDepth))
+	invoiceTTLMinutes := fs.Int("invoice-ttl-minutes", 0, fmt.Sprintf("Minutes a new invoice can be paid for, at least 1 (env: TARIPAY_INVOICE_TTL_MINUTES; default: %d)", config.DefaultInvoiceTTLMinutes))
 	webhookCallbackURL := fs.String("webhook-callback-url", "", "Merchant webhook callback URL (env: TARIPAY_WEBHOOK_CALLBACK_URL; no default, webhook delivery disabled if unset)")
-	adminAuthToken := fs.String("admin-auth-token", "", "Shared bearer token required on all /admin* routes (env: TARIPAY_ADMIN_AUTH_TOKEN; no default, admin routes are NOT registered at all if unset)")
+	adminAuthToken := fs.String("admin-auth-token", "", "Shared bearer token required on all /admin* routes; prefer the env var, a flag's value is visible in the process list (env: TARIPAY_ADMIN_AUTH_TOKEN; no default, admin routes are NOT registered at all if unset)")
 	ootleWalletdURL := fs.String("ootle-walletd-url", "", "tari_ootle_walletd JSON-RPC address for Ootle (layer 2) invoices (env: TARIPAY_OOTLE_WALLETD_URL; no default, Ootle invoices are disabled if unset)")
 	pv := fs.Bool("version", false, "Print the gateway version and exit")
 
@@ -135,8 +143,9 @@ func parseFlags(fs *flag.FlagSet, args []string) (flags config.Flags, printVersi
 		return config.Flags{}, false, err
 	}
 
-	return config.Flags{
+	flags = config.Flags{
 		ConfigFile:         *configFile,
+		Network:            *network,
 		WalletGRPCAddress:  *walletGRPCAddr,
 		HTTPListenAddr:     *httpAddr,
 		WebhookCallbackURL: *webhookCallbackURL,
@@ -145,7 +154,16 @@ func parseFlags(fs *flag.FlagSet, args []string) (flags config.Flags, printVersi
 		// PostgresDSN/WebhookHMACSecret: intentionally left unset (see this
 		// function's doc comment above) — config.Load still resolves both
 		// from env var/config file.
-	}, *pv, nil
+	}
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "confirmation-depth":
+			flags.ConfirmationDepth = confirmationDepth
+		case "invoice-ttl-minutes":
+			flags.InvoiceTTLMinutes = invoiceTTLMinutes
+		}
+	})
+	return flags, *pv, nil
 }
 
 func main() {
@@ -168,9 +186,22 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	// Misspelled variables first, so they are reported even when the setting they
+	// were meant to provide is required and config.Load fails without it.
+	for _, name := range config.UnknownEnvVars(os.Environ()) {
+		log.Printf("gateway: WARNING: environment variable %s is not a setting this gateway recognises and is ignored; check its spelling", name)
+	}
+
 	cfg, err := config.Load(flags)
 	if err != nil {
 		log.Fatalf("gateway: %v", err)
+	}
+
+	// The effective configuration, once, with secrets shown only as set or unset;
+	// then everything that is allowed but is probably a mistake.
+	log.Printf("gateway: version %s, configuration: %s", version, cfg.Summary())
+	for _, warning := range cfg.Warnings() {
+		log.Printf("gateway: WARNING: %s", warning)
 	}
 
 	if err := checkWebhookConfig(cfg.WebhookCallbackURL, cfg.WebhookHMACSecret); err != nil {
@@ -201,6 +232,22 @@ func main() {
 	}
 	defer func() { _ = wallet.Close() }()
 
+	// Which network is the layer-1 wallet on? A wallet on another network than
+	// cfg.Network stops the gateway here, before the database is touched. A wallet
+	// that is down only warns: every invoice address it hands out later is checked
+	// again in resolveAddress below, so the check holds then too.
+	checkCtx, cancelCheck := context.WithTimeout(ctx, walletRPCTimeout)
+	if addrs, err := wallet.GetAddresses(checkCtx); err != nil {
+		log.Printf("gateway: WARNING: layer-1 wallet not reachable yet, so its network could not be checked at startup (each invoice address is still checked against %s): %v", cfg.Network, err)
+	} else if network, err := config.L1AddressNetwork(addrs.GetOneSidedAddressBase58()); err != nil {
+		log.Printf("gateway: WARNING: could not tell which network the layer-1 wallet is on (each invoice address is still checked against %s, and refused if it cannot be decoded): %v", cfg.Network, err)
+	} else if err := config.CheckNetwork("layer-1 wallet", network, cfg.Network); err != nil {
+		log.Fatalf("gateway: %v", err)
+	} else {
+		log.Printf("gateway: layer-1 wallet is on %s", network)
+	}
+	cancelCheck()
+
 	database, err := db.Connect(ctx, cfg.PostgresDSN)
 	if err != nil {
 		log.Fatalf("gateway: %v", err)
@@ -213,7 +260,9 @@ func main() {
 
 	// Wire the real walletGRPC.GetPaymentIdAddress as invoice.Store's address
 	// resolver — see invoiceAddress for which of the returned address forms an
-	// invoice hands out.
+	// invoice hands out. The address must belong to cfg.Network: one from a wallet
+	// on another network is refused, so no invoice is created (POST /invoice
+	// answers 502) and the error naming both networks is logged.
 	resolveAddress := func(paymentID string) (string, error) {
 		callCtx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
 		defer cancel()
@@ -221,7 +270,14 @@ func main() {
 		if err != nil {
 			return "", fmt.Errorf("wallet GetPaymentIdAddress: %w", err)
 		}
-		return invoiceAddress(resp, paymentID)
+		address, err := invoiceAddress(resp, paymentID)
+		if err != nil {
+			return "", err
+		}
+		if err := config.CheckL1Address(address, cfg.Network); err != nil {
+			return "", err
+		}
+		return address, nil
 	}
 	getCompletedByPaymentID := func(paymentID string) ([]*tari_generated.TransactionInfo, error) {
 		callCtx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
@@ -282,13 +338,15 @@ func main() {
 	if cfg.OotleWalletdURL == "" {
 		log.Printf("gateway: ootle invoices disabled (%s is not set)", "TARIPAY_OOTLE_WALLETD_URL")
 	} else {
-		ootleWallet = newOotleWallet(ootle.NewClient(cfg.OotleWalletdURL, cfg.OotleWalletdAPIKey), cfg.OotleAccount, cfg.OotleResourceAddress)
+		ootleWallet = newOotleWallet(ootle.NewClient(cfg.OotleWalletdURL, cfg.OotleWalletdAPIKey), cfg.Network, cfg.OotleAccount, cfg.OotleResourceAddress)
 		invoiceStore.WithChainResolver(invoice.ChainOotle, ootleWallet.invoiceAddress)
 		checkCtx, cancelCheck := context.WithTimeout(ctx, ootleCallTimeout)
-		if acct, err := ootleWallet.account(checkCtx); err != nil {
+		if acct, err := ootleWallet.account(checkCtx); errors.Is(err, config.ErrWrongNetwork) {
+			log.Fatalf("gateway: %v", err)
+		} else if err != nil {
 			log.Printf("gateway: WARNING: ootle wallet daemon not reachable yet, ootle invoices will fail until it is: %v", err)
 		} else {
-			log.Printf("gateway: ootle invoices enabled: account %s, address %s, resource %s", acct.ComponentAddress, acct.Address, cfg.OotleResourceAddress)
+			log.Printf("gateway: ootle invoices enabled: network %s, account %s, address %s, resource %s", cfg.Network, acct.ComponentAddress, acct.Address, cfg.OotleResourceAddress)
 		}
 		cancelCheck()
 	}
