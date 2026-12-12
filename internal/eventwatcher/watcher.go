@@ -471,7 +471,8 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 	if err != nil {
 		if errors.Is(err, invoice.ErrNotFound) {
 			// Not for an invoice in this database. Logged once per payment ID
-			// per run, on a line per pass rather than per payment (unknown.go).
+			// per run, together with the others the pass met, not on a line
+			// per payment (unknown.go).
 			w.unknown.note(chain, paymentID, txID, amount)
 			return nil, nil
 		}

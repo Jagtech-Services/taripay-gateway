@@ -617,10 +617,11 @@ and can be paid again).
   means the reason changes (for example from a stuck wallet to one catching up, or
   from polls failing to polls not counting), not just the time in the message. A pass
   that fails for several invoices or payments logs one line with how many and the
-  first reason. Payments whose payment ID matches no invoice are logged once per
-  payment ID per run of the gateway, on one line per wallet check or Ootle poll that
-  names up to five of them (see
-  [What to watch](docs/DEPLOYMENT.md#what-to-watch) in the deployment guide).
+  first reason. Payments whose payment ID has the form the gateway issues for
+  invoices but matches no invoice in its database (after a database restore, for
+  example) are logged once per payment ID per run of the gateway, each named, up to
+  20 on a line (see [What to watch](docs/DEPLOYMENT.md#what-to-watch) in the
+  deployment guide).
 - **On time** means the payment was *made* at or before the invoice's `expires_at`,
   as the gateway dates it, however late the gateway learns of it: on layer 1 by the
   block that holds it (so it must be mined by then), on Ootle from the last poll that
