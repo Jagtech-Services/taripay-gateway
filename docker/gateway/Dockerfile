@@ -46,11 +46,16 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/healthcheck ./cmd/healthcheck
 
 # Runtime image: distroless static, running as the non-root user. The gateway
-# makes outbound HTTPS calls to deliver webhooks, and may reach the wallets over
-# TLS (the layer-1 wallet's gRPC through
-# github.com/Jagtech-Services/go-tari-lib/v3's walletGRPC package, the Ootle
-# wallet daemon's JSON-RPC). Verifying those certificates needs the system CA
-# bundle, which the distroless static image includes and "scratch" does not.
+# makes outbound HTTPS calls to deliver webhooks, and can use TLS for the Ootle
+# wallet daemon's JSON-RPC (an https:// URL) and for Postgres (the DSN's
+# sslmode). Verifying those certificates needs the system CA bundle, which the
+# distroless static image includes and "scratch" does not.
+#
+# The layer-1 wallet's gRPC connection is never encrypted. The gateway opens it
+# with github.com/Jagtech-Services/go-tari-lib/v3's walletGRPC.New and no dial
+# options, and that package then uses plaintext (insecure) transport
+# credentials. Keep the console wallet on the same host as the gateway or on a
+# private network, never across the internet.
 FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=builder /out/gateway /usr/local/bin/gateway
