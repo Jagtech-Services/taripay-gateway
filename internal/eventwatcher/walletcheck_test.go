@@ -1196,6 +1196,45 @@ func TestOotlePoll_LateOutputLeavesAHeldInvoiceOpen(t *testing.T) {
 	wantWebhooks(EventInvoiceExpired, EventPaymentLate)
 }
 
+// An output the first poll after the gateway starts finds for an invoice past its
+// deadline is dated by that poll, as any output found then is: nothing shows how
+// long it had been in the wallet. Held back while the invoice waits for a counted
+// poll (errHeldForWallet), it keeps that date. The next poll must not date it as
+// an output it has just found, the list lag before the first poll, which would
+// turn this payment, made after the deadline, into an on-time one.
+func TestOotlePoll_HeldBackOutputKeepsTheDateOfThePollThatFirstSawIt(t *testing.T) {
+	store, w, wantWebhooks := ootleStores(t)
+	const lag = time.Hour
+	w.WithExpiryGate(nil, 0, 0, 0).WithOotleListLag(lag)
+	inv := ootleInvoice(t, store, "order-ootle-held-back", 1000)
+	// The deadline passed a minute before the gateway started, well inside the
+	// list lag.
+	setExpiresAt(t, store, inv, time.Now().Add(-time.Minute))
+	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	p := w.NewOotlePoller(wallet.list)
+
+	mustPoll(t, p, 0) // dated now, after the deadline: held back
+	mustPoll(t, p, 0) // still held back, with the same date
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending || got.AmountReceivedUTari != 0 {
+		t.Fatalf("status %q received %d after the second poll, want pending / 0: the output was dated as if that poll had just found it", got.Status, got.AmountReceivedUTari)
+	}
+
+	// Once a poll counts past the deadline plus the list lag, the invoice expires
+	// and the output is recorded as late.
+	setExpiresAt(t, store, inv, time.Now().Add(-2*lag))
+	answeredFor(p, lag)
+	mustPoll(t, p, 0)
+	mustExpire(t, w, 1)
+	mustPoll(t, p, 1)
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 1000 {
+		t.Fatalf("status %q received %d, want expired / 1000", got.Status, got.AmountReceivedUTari)
+	}
+	if len(p.heldBack) != 0 {
+		t.Errorf("heldBack = %v after the output was recorded, want empty", p.heldBack)
+	}
+	wantWebhooks(EventInvoiceExpired, EventPaymentLate)
+}
+
 // linesMentioning counts the log lines that mention any of the invoices.
 func linesMentioning(logged string, invoices []*invoice.Invoice) int {
 	n := 0
