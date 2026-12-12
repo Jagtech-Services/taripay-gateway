@@ -88,18 +88,24 @@ func (d *Delivery) PastRetryWindow(now time.Time) bool {
 // RetriesExhausted reports whether the worker has given up on the delivery: it has
 // not been delivered, it has been attempted, and it will not be attempted again
 // automatically, because it has used DefaultRetryMaxAttempts or because its next
-// attempt could only come after the retry window has closed. Such a delivery can
+// attempt is scheduled at or after the end of its retry window. Such a delivery can
 // still be retried by hand from the admin UI. A delivery that has never been
 // attempted is never exhausted: it always gets a first attempt (see ClaimNext).
 //
-// This is the same rule as ListPage's FilterAbandoned. The worker logs a warning
-// at the attempt that makes it true.
-func (d *Delivery) RetriesExhausted(now time.Time) bool {
+// It depends only on the row, not on the time it is asked: a retry scheduled inside
+// the window is still owed, and still made by the worker, even if it falls due when
+// the worker is busy or not running and is only made after the window has closed.
+// So a delivery only becomes exhausted when an attempt fails (or the lease of a
+// claimed attempt that never reported back runs past the window, after a crash),
+// and the worker logs a warning at the failed attempt that makes it true.
+//
+// This is the same rule as ListPage's FilterAbandoned and the negation of what
+// ClaimNext treats as retryable for an attempted delivery; keep the three in step.
+func (d *Delivery) RetriesExhausted() bool {
 	if (d.Status != StatusPending && d.Status != StatusFailed) || d.Attempts == 0 {
 		return false
 	}
-	deadline := d.CreatedAt.Add(DefaultRetryMaxAge)
-	return d.Attempts >= DefaultRetryMaxAttempts || !now.Before(deadline) || !d.NextAttemptAt.Before(deadline)
+	return d.Attempts >= DefaultRetryMaxAttempts || !d.NextAttemptAt.Before(d.CreatedAt.Add(DefaultRetryMaxAge))
 }
 
 // ValidateCallbackURL checks that raw is usable as a webhook callback URL: an
@@ -293,11 +299,11 @@ func (s *Store) ListRecent(ctx context.Context, limit int) ([]*Delivery, error) 
 const FilterAbandoned = "abandoned"
 
 // abandonedWhere is the SQL condition that selects abandoned deliveries, the same
-// rule as Delivery.RetriesExhausted (keep the two in step). Its placeholders are $1
-// to $4, filled by abandonedArgs.
+// rule as Delivery.RetriesExhausted and the negation of ClaimNext's retryable
+// condition for an attempted delivery (keep the three in step). Its placeholders
+// are $1 to $4, filled by abandonedArgs.
 const abandonedWhere = `status IN ($1, $2) AND attempts > 0 AND (
 	attempts >= $3
-	OR created_at + make_interval(secs => $4::float8) <= now()
 	OR next_attempt_at >= created_at + make_interval(secs => $4::float8))`
 
 func abandonedArgs() []any {
@@ -441,19 +447,33 @@ func (s *Store) incrementAttempts(ctx context.Context, id uuid.UUID) (int, error
 // runs out.
 //
 // A delivery is retryable when it is pending or failed, has attempts left
-// (maxAttempts), and either is younger than maxAge or has never been attempted. A
-// delivery that has never been attempted always gets a first attempt, however old
+// (maxAttempts), and either has never been attempted or has its next attempt
+// scheduled before the end of its retry window (created_at + maxAge). It is due
+// when it is retryable and its next_attempt_at has passed.
+//
+// A delivery that has never been attempted always gets a first attempt, however old
 // it is: otherwise a webhook held back behind an earlier one for the whole of its
 // own window (see below), or queued just before a long outage, would be dropped
-// without ever being sent. It is due when it is retryable and its next_attempt_at
-// has passed.
+// without ever being sent.
+//
+// For an attempted delivery the window is checked against the retry that was
+// scheduled, not against the time of the claim. A retry scheduled inside the window
+// is still made if it is only claimed after the window has closed (the worker was
+// busy with other sends, between polls, or not running). Its failure then schedules
+// the next retry past the window, and sendAndRecord logs the delivery as abandoned.
+// So the worker never gives up on an attempted delivery without a failed attempt
+// that says so; with a claim-time cutoff it would have stopped claiming such a
+// delivery silently.
 //
 // Deliveries for one invoice go out in the order they were created: a delivery is
 // held back while an earlier one for the same invoice is still retryable, so a
 // store never sees "confirmed" before the "seen" that preceded it. An earlier
-// delivery that has run out of attempts or age no longer holds anything back.
+// delivery that has run out of attempts or retry window no longer holds anything
+// back.
+//
+// The retryable condition here, for an attempted delivery, is the negation of
+// Delivery.RetriesExhausted and abandonedWhere; keep the three in step.
 func (s *Store) ClaimNext(ctx context.Context, maxAge time.Duration, maxAttempts int, lease time.Duration) (*Delivery, error) {
-	cutoff := time.Now().UTC().Add(-maxAge)
 	row := s.db.QueryRow(ctx, `
 		UPDATE webhook_deliveries
 		SET attempts = attempts + 1,
@@ -464,21 +484,21 @@ func (s *Store) ClaimNext(ctx context.Context, maxAge time.Duration, maxAttempts
 			WHERE c.status IN ($1, $2)
 			  AND c.next_attempt_at <= now()
 			  AND c.attempts < $3
-			  AND (c.created_at > $4 OR c.attempts = 0)
+			  AND (c.attempts = 0 OR c.next_attempt_at < c.created_at + make_interval(secs => $4::float8))
 			  AND NOT EXISTS (
 				SELECT 1 FROM webhook_deliveries e
 				WHERE e.invoice_id = c.invoice_id
 				  AND e.seq < c.seq
 				  AND e.status IN ($1, $2)
 				  AND e.attempts < $3
-				  AND (e.created_at > $4 OR e.attempts = 0)
+				  AND (e.attempts = 0 OR e.next_attempt_at < e.created_at + make_interval(secs => $4::float8))
 			  )
 			ORDER BY c.seq
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
 		)
 		RETURNING `+deliveryColumns+`
-	`, StatusPending, StatusFailed, maxAttempts, cutoff, lease.Seconds())
+	`, StatusPending, StatusFailed, maxAttempts, maxAge.Seconds(), lease.Seconds())
 	return scanDelivery(row)
 }
 
@@ -606,7 +626,7 @@ func Attempt(ctx context.Context, store *Store, sender SenderInterface, delivery
 	if callbackURL == "" {
 		return ErrNoCallbackURL
 	}
-	alreadyAbandoned := delivery.RetriesExhausted(time.Now())
+	alreadyAbandoned := delivery.RetriesExhausted()
 	attempt, err := store.incrementAttempts(ctx, delivery.ID)
 	if err != nil {
 		return fmt.Errorf("webhook: attempt: increment attempts: %w", err)
@@ -654,21 +674,20 @@ func sendAndRecord(ctx context.Context, store *Store, sender SenderInterface, de
 	after.Status = StatusFailed
 	after.Attempts = attempt
 	after.NextAttemptAt = nextAttemptAt
-	now := time.Now()
 	switch {
-	case !after.RetriesExhausted(now):
+	case !after.RetriesExhausted():
 		log.Printf("webhook: %s: attempt %d failed%s: %s; next retry at %s", describe(delivery), attempt, via, errMsg, nextAttemptAt.UTC().Format(time.RFC3339))
 	case alreadyAbandoned:
 		log.Printf("webhook: %s: attempt %d failed%s: %s; no automatic retries left", describe(delivery), attempt, via, errMsg)
 	default:
 		log.Printf("webhook: WARNING: ABANDONED %s after attempt %d%s failed: %s. It will not be retried automatically, because %s. The store has not received this webhook: fix the store's endpoint or the callback URL, then retry it from the admin UI (/admin/webhooks?status=%s)",
-			describe(delivery), attempt, via, errMsg, abandonReason(&after, now), FilterAbandoned)
+			describe(delivery), attempt, via, errMsg, abandonReason(&after, time.Now()), FilterAbandoned)
 	}
 	return nil
 }
 
-// abandonReason says why d, for which RetriesExhausted(now) is true, will not be
-// retried automatically.
+// abandonReason says why d, for which RetriesExhausted is true, will not be retried
+// automatically; now is when the attempt that made it so failed.
 func abandonReason(d *Delivery, now time.Time) string {
 	window := fmt.Sprintf("%g-hour retry window", DefaultRetryMaxAge.Hours())
 	switch {
@@ -695,14 +714,16 @@ func describe(d *Delivery) string {
 //
 // A failed delivery is retried with exponential backoff: RetryBackoffBase after the
 // first failure, doubling each time, capped at RetryBackoffMax. Retrying stops when
-// the delivery is older than DefaultRetryMaxAge or has used DefaultRetryMaxAttempts,
-// whichever comes first. With these values that is roughly 30 attempts over 24
-// hours (the age limit is what normally ends it), so a store that is down for an
-// evening still gets its webhooks. A delivery that has never been attempted (one
-// held back behind an earlier delivery for the same invoice) still gets its first
-// attempt after its 24 hours. When the worker gives up on a delivery it logs a
-// warning; the delivery stays "failed", is listed under "abandoned" on the admin
-// UI's webhook page, and can be retried by hand from there.
+// a failure would schedule the next retry DefaultRetryMaxAge or more after the
+// delivery was queued, or when it has used DefaultRetryMaxAttempts, whichever comes
+// first. With these values that is roughly 30 attempts over 24 hours (the age limit
+// is what normally ends it), so a store that is down for an evening still gets its
+// webhooks. A retry scheduled inside the 24 hours is made even if the worker only
+// gets to it after they have passed (see ClaimNext), and a delivery that has never
+// been attempted (one held back behind an earlier delivery for the same invoice)
+// still gets its first attempt after its 24 hours. When the worker gives up on a
+// delivery it logs a warning; the delivery stays "failed", is listed under
+// "abandoned" on the admin UI's webhook page, and can be retried by hand from there.
 const (
 	RetryBackoffBase        = 30 * time.Second
 	RetryBackoffMax         = time.Hour
@@ -750,8 +771,9 @@ func NewWorker(store *Store, sender SenderInterface) *Worker {
 //
 // An empty callbackURL means webhook delivery is off: the worker sends nothing and
 // leaves queued deliveries untouched (they are neither attempted nor aged out early;
-// a delivery that has never been attempted still gets its first attempt once a URL
-// is configured again, see ClaimNext).
+// once a URL is configured again, a delivery that has never been attempted still
+// gets its first attempt, and one with a retry scheduled inside its window still
+// gets that retry, see ClaimNext).
 //
 // A worker built without WithCallbackURL sends each delivery to the URL stored on its
 // row. That fallback exists only for internal/eventwatcher's built-in worker, which
@@ -790,9 +812,11 @@ func (w *Worker) Nudge() {
 // interval.
 //
 // At start it logs a warning if any deliveries have been abandoned (see
-// Delivery.RetriesExhausted), which also covers deliveries whose retry window closed
-// while the gateway was not running. If webhook delivery is off (WithCallbackURL
-// with an empty URL), it logs that and returns at once.
+// Delivery.RetriesExhausted). That repeats the count of deliveries already reported
+// one by one, and also covers a delivery whose claimed attempt never reported back
+// (the gateway stopped mid-send) with the claim's lease running past the end of its
+// retry window, which no attempt has logged. If webhook delivery is off
+// (WithCallbackURL with an empty URL), it logs that and returns at once.
 func (w *Worker) Run(ctx context.Context, interval time.Duration) {
 	if w.deliveryOff() {
 		log.Printf("webhook: worker: no callback URL is configured, so webhook delivery is off: queued deliveries are kept and not sent")
