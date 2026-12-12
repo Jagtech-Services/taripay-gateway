@@ -200,12 +200,12 @@ The type matters, because it decides the next version number under
 [Semantic Versioning](https://semver.org/). The examples are real commits from this
 repository.
 
-| Commit | Example | Next version |
-|---|---|---|
-| `fix:` | `fix(eventwatcher): count each wallet transaction once via a ledger` | Patch: `x.y.Z` |
-| `feat:` | `feat(gateway): let the store cancel an unpaid invoice` | Minor: `x.Y.0` |
-| `!` after the type or scope, or a `BREAKING CHANGE:` footer | `feat(gateway)!: require an API token to create invoices and reject conflicting retries` | Major: `X.0.0` |
-| `docs:`, `test:`, `refactor:`, `build:`, `ci:`, `chore:` | `ci: add GitHub Actions CI workflow` | No release on their own |
+| Commit | Example | Next version before 1.0.0 | Next version from 1.0.0 |
+|---|---|---|---|
+| `fix:` | `fix(eventwatcher): count each wallet transaction once via a ledger` | Patch: `0.y.Z` | Patch: `x.y.Z` |
+| `feat:` | `feat(gateway): let the store cancel an unpaid invoice` | Minor: `0.Y.0` | Minor: `x.Y.0` |
+| `!` after the type or scope, or a `BREAKING CHANGE:` footer | `feat(gateway)!: require an API token to create invoices and reject conflicting retries` | Minor: `0.Y.0` | Major: `X.0.0` |
+| `docs:`, `test:`, `refactor:`, `build:`, `ci:`, `chore:` | `ci: add GitHub Actions CI workflow` | No release on their own | No release on their own |
 
 Choose the type by what the change means to someone who runs the gateway, not by the size
 of the diff.
@@ -216,11 +216,13 @@ is renamed, a change to an API request or response, and a change to the webhook 
 its signature. Mark it with `!` and add a `BREAKING CHANGE:` footer that tells operators
 what they have to do, as the example in the table does.
 
-`AGENTS.md` names [release-please](https://github.com/googleapis/release-please) as the
-tool that will read the commit types and choose the version. That automation is not part
-of this repository yet and no version has been released, so the table shows the rule the
-project intends to follow. How features and breaking changes are numbered before version
-1.0.0 depends on release settings, and this repository has no release configuration yet.
+[release-please](https://github.com/googleapis/release-please) reads the commit types on
+`main` and proposes each release; see [docs/RELEASING.md](docs/RELEASING.md). The first
+release will be `0.1.0`. Before `1.0.0`, a breaking change bumps the minor version, not
+the major one (`bump-minor-pre-major` in `release-please-config.json`). Because pull
+requests are rebase-merged, release-please sees every commit of a pull request, not
+just its title: each commit needs a Conventional Commit message, and a commit that does
+not follow the format is left out of the version and the changelog.
 
 ### Branches and history
 
