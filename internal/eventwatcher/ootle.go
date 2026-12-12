@@ -105,7 +105,7 @@ func ootleOutputStatus(o ootle.Output) string {
 // counts at once.
 func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 	start := time.Now()
-	lag := p.watcher.ootleListLag()
+	lag := p.watcher.OotleListLag()
 	outputs, err := p.list(ctx)
 	if err != nil {
 		p.answeringSince = time.Time{}

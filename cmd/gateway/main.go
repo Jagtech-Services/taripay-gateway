@@ -690,28 +690,25 @@ func runPeriodicCheck(ctx context.Context, check loggedCheck, interval time.Dura
 	}
 }
 
-// ootleStaleAfter is how long after the last complete Ootle poll the poller counts
-// as blind: three poll intervals, plus the longest a poll may take (it lists the
-// wallet's whole output history, bounded by 2*ootleCallTimeout).
+// ootleStaleAfter is how long after the last complete Ootle poll finished the
+// poller counts as blind: three poll intervals, plus the longest a poll may take
+// (it lists the wallet's whole output history, bounded by 2*ootleCallTimeout).
+// While the daemon answers, complete polls finish at most one interval plus one
+// poll's duration apart (a poll slower than the interval is followed at once by
+// the next), so a working poller is never counted as blind.
 func ootleStaleAfter(pollInterval time.Duration) time.Duration {
 	return 3*pollInterval + 2*ootleCallTimeout
 }
 
 // ootlePollHealth reports, without calling the wallet daemon, whether the Ootle
-// poller has completed a pass recently enough to be trusted: GET /health uses it
-// (so an unauthenticated probe never triggers daemon calls), and so does Ootle
-// invoice creation (no invoice is issued that the gateway could not see paid).
+// poller has completed a pass recently enough to be trusted
+// (eventwatcher.Watcher.OotlePollHealth): GET /health uses it (so an
+// unauthenticated probe never triggers daemon calls), and so does Ootle invoice
+// creation (no invoice is issued that the gateway could not see paid).
 func ootlePollHealth(watcher *eventwatcher.Watcher, pollInterval time.Duration, now func() time.Time) ootleHealthFunc {
 	staleAfter := ootleStaleAfter(pollInterval)
 	return func(context.Context) error {
-		checked := watcher.WalletCheckedAt(invoice.ChainOotle)
-		if checked.IsZero() {
-			return errors.New("ootle: no complete poll of the Ootle wallet daemon yet")
-		}
-		if age := now().Sub(checked); age > staleAfter {
-			return fmt.Errorf("ootle: no complete poll of the Ootle wallet daemon since %s (%s ago)", checked.UTC().Format(time.RFC3339), age.Round(time.Second))
-		}
-		return nil
+		return watcher.OotlePollHealth(now(), staleAfter)
 	}
 }
 

@@ -292,10 +292,16 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
   a payment that lands while the gateway is down is dated from when the gateway next
   sees it, and can be reported as late if the invoice expired in between.
 - While polls are not completing (the daemon is down, its API key no longer works, or
-  it now serves a different account), the gateway stops issuing Ootle invoices
-  (`POST /invoice` answers `502`), does not expire open ones, and `GET /health` reports
-  `ootle_connected: false`. This starts once the last complete poll is older than
-  three poll intervals plus one minute.
+  it now serves a different account), an Ootle invoice past its deadline stays open
+  until a poll that started at least two minutes after the deadline completes and
+  counts, as described above; this applies to each invoice from its own deadline.
+  Separately, once the last complete poll finished more than three poll intervals plus
+  one minute ago, and from startup until the first poll completes, the gateway stops
+  issuing Ootle invoices (`POST /invoice` answers `502`) and `GET /health` reports
+  `ootle_connected: false`. It does the same if polls have been completing but none
+  has counted for that long plus two minutes, because the daemon keeps failing before
+  it has answered for two minutes in a row: invoices past their deadline are held open
+  all that time, and that should not look healthy.
 - Every poll lists all of the account's outputs in the resource; there is no
   incremental query. A response larger than 64 MiB is refused with an error that says
   so.

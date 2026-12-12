@@ -678,6 +678,59 @@ func TestOotlePoll_DaemonStillScanningAfterAnOutage(t *testing.T) {
 	wantWebhooks(EventPaymentConfirmed, EventInvoiceExpired)
 }
 
+// A daemon that keeps failing before it has answered for the list lag never lets
+// polls count, so overdue Ootle invoices are held open indefinitely. Polls still
+// complete now and then, but health must not look fine for longer than the stale
+// limit plus the list lag.
+func TestOotlePollHealth_PollsThatNeverCountAreReported(t *testing.T) {
+	const lag = time.Hour
+	const staleAfter = time.Minute
+	w := NewWatcher(nil, nil, nil, "", nil).WithOotleListLag(lag)
+	wallet := &walletOutputs{}
+	p := w.NewOotlePoller(wallet.list)
+	ctx := context.Background()
+	flake := func() {
+		t.Helper()
+		wallet.err = errors.New("timeout")
+		if _, err := p.Poll(ctx); err == nil {
+			t.Fatalf("Poll() with a failing list: error = nil")
+		}
+		wallet.err = nil
+		mustPoll(t, p, 0)
+	}
+
+	if err := w.OotlePollHealth(time.Now(), staleAfter); err == nil {
+		t.Fatalf("health before any poll = nil, want an error")
+	}
+	mustPoll(t, p, 0)
+	if err := w.OotlePollHealth(time.Now(), staleAfter); err != nil {
+		t.Fatalf("health after a complete poll = %v, want nil", err)
+	}
+
+	// The daemon fails once and answers again: an ordinary recovery, healthy.
+	backdateOotlePolls(p, 3*time.Hour)
+	flake()
+	if err := w.OotlePollHealth(time.Now(), staleAfter); err != nil {
+		t.Fatalf("health at the start of a recovery = %v, want nil", err)
+	}
+
+	// Two hours on, it is still failing every so often: polls complete but have
+	// not counted since.
+	backdateOotlePolls(p, 2*time.Hour)
+	flake()
+	err := w.OotlePollHealth(time.Now(), staleAfter)
+	if err == nil || !strings.Contains(err.Error(), "have not counted") {
+		t.Fatalf("health after two hours of polls that do not count = %v, want an error saying so", err)
+	}
+
+	// Once the daemon has answered for the list lag, polls count again.
+	p.answeringSince = p.answeringSince.Add(-lag)
+	mustPoll(t, p, 0)
+	if err := w.OotlePollHealth(time.Now(), staleAfter); err != nil {
+		t.Fatalf("health once polls count again = %v, want nil", err)
+	}
+}
+
 // backdateOotlePolls moves what p and its watcher know about earlier polls back by
 // d, as if those polls had run d earlier.
 func backdateOotlePolls(p *OotlePoller, d time.Duration) {
