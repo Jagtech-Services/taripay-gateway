@@ -98,7 +98,7 @@ test suite at a throwaway database.
 | Endpoint | Auth | Purpose |
 |---|---|---|
 | `POST /invoice` | `Authorization: Bearer <API token>` | Create an invoice for an order, or get back the order's open invoice. |
-| `POST /invoice/{id}/cancel` | `Authorization: Bearer <API token>` | Cancel an invoice no payment has been seen for. Cancelling an invoice that is already cancelled succeeds again, so the call is safe to repeat. |
+| `POST /invoice/{id}/cancel` | `Authorization: Bearer <API token>` | Cancel the invoice of an order the customer has abandoned or changed, while no payment has been seen for it. A payment sent in the last few minutes may not be visible yet, and is then reported as `payment.late` on the cancelled invoice, so never cancel as a routine refresh (see [Retries and billing an order again](#retries-and-billing-an-order-again)). Cancelling an invoice that is already cancelled succeeds again, so the call is safe to repeat. |
 | `GET /invoice/{id}` | none (the id is an unguessable UUID) | Read an invoice's status and amounts. |
 | `GET /health` | none | `200` when the layer-1 wallet and the database are reachable, a layer-1 wallet check has counted for expiry in the last 40 minutes (see [Expiry waits for the wallet](#invoice-lifecycle-and-webhook-events)) and (if Ootle invoices are enabled) the gateway has recently completed a poll of the Ootle wallet daemon and its polls have not stopped counting, or (if they are not) no Ootle invoice from a run that had them is still open (see [Ootle (layer 2) invoices](#ootle-layer-2-invoices)), otherwise `503`. The body says which: `wallet_connected`, `db_connected`, `wallet_checked`, `ootle_connected`. The wallet and database are checked at the same time, each with a 3-second limit; the layer-1 check and Ootle answers come from the gateway's own last checks, so the probe never waits on them. A `503` for `wallet_checked` alone means the wallet answers but is not seeing new blocks (stuck, catching up, or a network without blocks), or its checks keep failing (see the log), and layer-1 invoices past their deadline are being held open. |
 
@@ -131,8 +131,9 @@ request again is safe:
 - the same `order_ref` with a different amount, or on a different chain, is
   `409 Conflict` with `"reason": "amount_or_chain"`. The body includes the open invoice,
   so the store can adopt it, show it, or cancel it with `POST /invoice/{id}/cancel`
-  (possible only while no payment has been seen) before asking for a new one. That
-  does not apply to a `pending` invoice past its `expires_at`, described next.
+  (possible only while no payment has been seen, and only if the customer has
+  abandoned or changed the order: see the caveat below) before asking for a new one.
+  That does not apply to a `pending` invoice past its `expires_at`, described next.
 
 A `pending` invoice whose `expires_at` has passed is still open until the gateway marks
 it `expired`, and a payment made on time may still confirm it: the gateway only expires
@@ -145,7 +146,8 @@ example once a wallet outage ends) as well as `expired`, so do not treat the `40
 "retry until it succeeds": once the invoice closes for any reason, the same request
 creates a new invoice, also for an order that has just been paid. It can still be
 cancelled, but a payment made on time is then reported as `payment.late` on a
-cancelled invoice, so wait for it to close instead.
+cancelled invoice, as it is for any `pending` invoice cancelled while a payment is on
+its way (see below), so wait for it to close instead.
 
 Once an order's invoice is closed (`confirmed`, `expired` or `cancelled`), the same
 `order_ref` creates a brand-new invoice with a new address. The gateway does this on
@@ -161,8 +163,14 @@ order that already has one, the store must read the invoice it stored with
   above zero, a payment has arrived for it or is on its way, and the merchant has to
   settle that with the customer before billing again;
 - if it is `expired` or `cancelled` with nothing received, it may request a new invoice;
-- if it is still `pending` and its `expires_at` has not passed, it can keep using it, or
-  cancel it and request a new one;
+- if it is still `pending` and its `expires_at` has not passed, keep using it: the same
+  `POST /invoice` returns it. Cancel it only when the customer has abandoned or changed
+  the order, never as a routine refresh (for example on a checkout reload, or to
+  restart the timer). A payment sent in the last few minutes may not be visible yet: on
+  layer 1 until it is mined and the wallet has scanned it, on Ootle for up to the wallet
+  daemon's two-minute scan delay plus a poll interval. If such a payment arrives after
+  a cancel, it is recorded on the cancelled invoice and reported as `payment.late`, and
+  a replacement invoice would bill the customer a second time;
 - if it is still `pending` but its `expires_at` has passed, a payment made on time may
   still confirm it. Do not bill the order again, and do not show the old invoice's
   address again, while it is open; `POST /invoice` for the order answers `409` until it
