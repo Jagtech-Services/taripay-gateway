@@ -306,12 +306,14 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
 
   This gives the payer the benefit of the doubt for the length of an outage, of the
   daemon or of the gateway, plus up to about two minutes. The two minutes and the
-  benefit of the doubt are provisional policy choices. When there is no earlier poll
-  to go by (the first start with Ootle on, or the first after upgrading from a
-  version that did not keep it), outputs are dated two minutes before the gateway's
-  first poll, both those that poll finds and those found later; a payment that
-  landed well before the gateway came up can then be reported as late if the
-  invoice's deadline passed while the gateway was down.
+  benefit of the doubt are provisional policy choices. When no poll that counted has
+  been kept, new outputs are dated from when the oldest Ootle invoice that is still
+  open was created, the earliest a payment to any of them can have been made. That
+  covers the first start after upgrading from a version that did not keep the start
+  of the last poll (the upgrade stores that date) and a gateway that went down before
+  any of its polls counted. Only when no Ootle invoice is open either (the first
+  start with Ootle on) are outputs dated two minutes before the gateway's first
+  poll.
 - While polls are not completing (the daemon is down, its API key no longer works, or
   it now serves a different account), an Ootle invoice past its deadline stays open
   until a poll that started at least two minutes after the deadline completes and
