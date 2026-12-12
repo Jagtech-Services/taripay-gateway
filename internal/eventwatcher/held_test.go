@@ -267,3 +267,67 @@ func TestHeldTransactionsAreForgottenOnceRecorded(t *testing.T) {
 		t.Errorf("%d held transaction(s) still remembered, want 0", n)
 	}
 }
+
+// What the README warns against: a store cancels a pending invoice before its
+// deadline and bills the order again, while a payment the customer has just sent is
+// not visible yet (layer 1: not mined and scanned; Ootle: not listed by the daemon
+// yet). The payment then lands on the cancelled invoice, reported as payment.late,
+// and the replacement invoice is a second bill for the order.
+func TestCancel_PaymentSentJustBeforeACancelIsReportedLate(t *testing.T) {
+	ctx := context.Background()
+	check := func(t *testing.T, store *invoice.Store, cancelled, replacement *invoice.Invoice, wantWebhooks func(...string)) {
+		t.Helper()
+		if got := mustInvoice(t, store, cancelled.ID); got.Status != invoice.StatusCancelled || got.AmountReceivedUTari != 1000 {
+			t.Errorf("cancelled invoice: status %q received %d, want cancelled / 1000", got.Status, got.AmountReceivedUTari)
+		}
+		if got := mustInvoice(t, store, replacement.ID); got.Status != invoice.StatusPending {
+			t.Errorf("replacement invoice: status %q, want pending (a second bill for the order)", got.Status)
+		}
+		wantWebhooks(EventInvoiceCancelled, EventPaymentLate)
+	}
+
+	t.Run("layer 1", func(t *testing.T) {
+		wallet := newFakeWallet(100)
+		store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+		inv, err := store.Create(ctx, "order-cancel-in-flight", 1000, time.Hour)
+		if err != nil {
+			t.Fatalf("create invoice: %v", err)
+		}
+		if _, err := w.Reconcile(ctx, wallet.lookup); err != nil { // nothing visible yet
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+		if _, err := w.Cancel(ctx, inv.ID); err != nil {
+			t.Fatalf("Cancel() error = %v", err)
+		}
+		replacement, created, err := store.CreateOrGetOn(ctx, invoice.ChainL1, "order-cancel-in-flight", 1000, time.Hour)
+		if err != nil || !created {
+			t.Fatalf("replacement: created %t, error %v", created, err)
+		}
+		paid := minedTxn(oneSidedConfirmed, 7, 1000, 80)
+		paid.Timestamp = uint64(time.Now().Add(-30 * time.Second).Unix()) // before the cancel
+		wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{paid}
+		if _, err := w.ReconcileClosed(ctx, wallet.lookup, time.Now().Add(-24*time.Hour)); err != nil {
+			t.Fatalf("ReconcileClosed() error = %v", err)
+		}
+		check(t, store, inv, replacement, wantWebhooks)
+	})
+
+	t.Run("Ootle", func(t *testing.T) {
+		store, w, wantWebhooks := ootleStores(t)
+		w.WithExpiryGate(nil, 0, 0, 0)
+		inv := ootleInvoice(t, store, "order-cancel-in-flight", 1000)
+		wallet := &walletOutputs{}
+		p := w.NewOotlePoller(wallet.list)
+		mustPoll(t, p, 0) // not listed yet
+		if _, err := w.Cancel(ctx, inv.ID); err != nil {
+			t.Fatalf("Cancel() error = %v", err)
+		}
+		replacement := ootleInvoice(t, store, "order-cancel-in-flight", 1000)
+		if replacement.ID == inv.ID {
+			t.Fatal("no replacement invoice was created")
+		}
+		wallet.outputs = []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}
+		mustPoll(t, p, 1)
+		check(t, store, inv, replacement, wantWebhooks)
+	})
+}
