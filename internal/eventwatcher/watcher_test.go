@@ -1912,3 +1912,30 @@ func TestWebhooks_DustOnAClosedInvoiceDoesNotDelayOtherCustomers(t *testing.T) {
 		}
 	}
 }
+
+// An invoice created before POST /invoice refused control characters in order_ref
+// may still carry one. Log lines quote order_ref, so it cannot forge a line of its
+// own or send an escape sequence to an operator's terminal.
+func TestWatcher_LogLinesQuoteOrderRef(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	const ref = "order-1\neventwatcher: forged line \x1b[2J"
+	inv, err := invoiceStore.Create(ctx, ref, 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil)
+	if _, err := w.Cancel(ctx, inv.ID); err != nil {
+		t.Fatalf("Cancel() error = %v", err)
+	}
+	logs := captureLog(t)
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Mined Confirmed", "late-tx", 1000))
+
+	got := logs.String()
+	if !strings.Contains(got, "PAYMENT ON CLOSED INVOICE") || !strings.Contains(got, `order_ref="order-1\neventwatcher: forged line \x1b[2J"`) {
+		t.Errorf("log does not quote order_ref:\n%s", got)
+	}
+	if strings.Contains(got, "\neventwatcher: forged") || strings.Contains(got, "\x1b") {
+		t.Errorf("order_ref reached the log unquoted:\n%s", got)
+	}
+}

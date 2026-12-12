@@ -16,6 +16,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1963,6 +1964,53 @@ func TestPostInvoice_OrderRefTooLong(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+	}
+}
+
+// order_ref goes into log lines, the admin UI and every webhook. A control
+// character (CR or LF forging a log line, ESC or the one-byte CSI U+009B rewriting
+// an operator's terminal, NUL) or a bidirectional override (making one order's
+// reference display as another's) is refused with a 400 that names the field and
+// the character, before the wallet is asked for an address. Ordinary references,
+// non-ASCII letters included, are accepted.
+func TestPostInvoice_OrderRefControlCharactersAreRefused(t *testing.T) {
+	var resolves atomic.Int32
+	srv := setupTestServerWithResolver(t, func(paymentID string) (string, error) {
+		resolves.Add(1)
+		return "fake-address-for-" + paymentID, nil
+	}, nil)
+	for name, ref := range map[string]string{
+		"NUL":    "order-\x00-1",
+		"ESC":    "order-\x1b[2J-1",
+		"CR":     "order-1\r",
+		"LF":     "order-1\neventwatcher: PAYMENT forged",
+		"TAB":    "order\t1",
+		"DEL":    "order-\x7f1",
+		"C1 CSI": "order-\u009b31m-1",
+		"RLO":    "order-\u202e1-redro",
+		"LRI":    "order-\u2066-1",
+		"ALM":    "order-\u061c-1",
+	} {
+		body, _ := json.Marshal(createInvoiceRequest{OrderRef: ref, AmountUTari: 1000})
+		status, respBody := doAPI(t, http.MethodPost, srv.URL+"/invoice", body)
+		if status != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400, body: %s", name, status, respBody)
+			continue
+		}
+		var got errorResponse
+		if err := json.Unmarshal(respBody, &got); err != nil || !strings.Contains(got.Error, "order_ref") || !strings.Contains(got.Error, "U+") {
+			t.Errorf("%s: error = %q (%v), want it to name order_ref and the character", name, got.Error, err)
+		}
+	}
+	if n := resolves.Load(); n != 0 {
+		t.Errorf("the wallet was asked for %d address(es), want none", n)
+	}
+
+	for _, ref := range []string{"1042", "wc_order_ABC-123", "Bestellung-Nr. 7 (Müller)", "注文-55", "order with spaces"} {
+		body, _ := json.Marshal(createInvoiceRequest{OrderRef: ref, AmountUTari: 1000})
+		if status, respBody := doAPI(t, http.MethodPost, srv.URL+"/invoice", body); status != http.StatusCreated {
+			t.Errorf("order_ref %q: status = %d, want 201, body: %s", ref, status, respBody)
+		}
 	}
 }
 

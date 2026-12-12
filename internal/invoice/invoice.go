@@ -370,7 +370,7 @@ func (s *Store) CreateOrGetSnapshot(ctx context.Context, chain, orderRef string,
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, orderRef); err != nil {
-		return nil, false, fmt.Errorf("invoice: lock order_ref %s: %w", orderRef, err)
+		return nil, false, fmt.Errorf("invoice: lock order_ref %q: %w", orderRef, err)
 	}
 	if existing, err := openInvoiceFor(ctx, tx, chain, orderRef, amountUTari); existing != nil || err != nil {
 		// Another request created an invoice for this order while the address
@@ -426,17 +426,17 @@ func openInvoiceFor(ctx context.Context, db queryRower, chain, orderRef string, 
 	case errors.Is(err, ErrNotFound):
 		return nil, nil
 	case err != nil:
-		return nil, fmt.Errorf("invoice: check active order_ref %s: %w", orderRef, err)
+		return nil, fmt.Errorf("invoice: check active order_ref %q: %w", orderRef, err)
 	}
 
 	inv := existing.Invoice
 	switch {
 	case inv.Status == StatusPending && time.Now().After(inv.ExpiresAt):
-		return existing, fmt.Errorf("%w: order_ref %s, invoice %s expired at %s and is waiting to be closed", ErrOrderRefOverdue, orderRef, inv.ID, inv.ExpiresAt.UTC().Format(time.RFC3339))
+		return existing, fmt.Errorf("%w: order_ref %q, invoice %s expired at %s and is waiting to be closed", ErrOrderRefOverdue, orderRef, inv.ID, inv.ExpiresAt.UTC().Format(time.RFC3339))
 	case inv.Chain != chain:
-		return existing, fmt.Errorf("%w: order_ref %s, existing invoice %s is on chain %q, requested %q", ErrOrderRefConflict, orderRef, inv.ID, inv.Chain, chain)
+		return existing, fmt.Errorf("%w: order_ref %q, existing invoice %s is on chain %q, requested %q", ErrOrderRefConflict, orderRef, inv.ID, inv.Chain, chain)
 	case inv.AmountUTari != amountUTari:
-		return existing, fmt.Errorf("%w: order_ref %s, existing invoice %s is for %d utari, requested %d", ErrOrderRefConflict, orderRef, inv.ID, inv.AmountUTari, amountUTari)
+		return existing, fmt.Errorf("%w: order_ref %q, existing invoice %s is for %d utari, requested %d", ErrOrderRefConflict, orderRef, inv.ID, inv.AmountUTari, amountUTari)
 	}
 	return existing, nil
 }

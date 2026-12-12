@@ -20,6 +20,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -1005,6 +1006,23 @@ type cancelInvoiceFunc func(ctx context.Context, id uuid.UUID) (*invoice.Invoice
 // reference and keeps a caller from storing arbitrarily large keys.
 const maxOrderRefBytes = 255
 
+// orderRefBadRune returns the first character of ref that POST /invoice refuses, and
+// true, or false if there is none: a control character (C0 such as NUL, CR, LF and
+// ESC, DEL, or C1 such as U+009B, the one-byte CSI) or a bidirectional formatting
+// character (U+202E RIGHT-TO-LEFT OVERRIDE and the like). order_ref goes into log
+// lines, the admin UI and every webhook; a CR or LF there forges log lines, an
+// escape sequence rewrites an operator's terminal, and a bidirectional override
+// makes one order's reference display as another's. No cart's order reference
+// needs any of them.
+func orderRefBadRune(ref string) (rune, bool) {
+	for _, r := range ref {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+			return r, true
+		}
+	}
+	return 0, false
+}
+
 // createInvoiceRequest is the JSON body accepted by POST /invoice.
 //
 // AmountUTari is decoded as uint64 (matching go-tari-lib's own convention, and this
@@ -1286,6 +1304,10 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 		}
 		if len(req.OrderRef) > maxOrderRefBytes {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("order_ref must not exceed %d bytes", maxOrderRefBytes))
+			return
+		}
+		if r, bad := orderRefBadRune(req.OrderRef); bad {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("order_ref must not contain control characters or bidirectional formatting characters (it contains U+%04X)", r))
 			return
 		}
 		if req.AmountUTari == 0 {
