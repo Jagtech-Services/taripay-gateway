@@ -49,11 +49,11 @@ const (
 	DashboardDeliveryLimit = 20
 )
 
-// IdentifyFunc/GetBalancesFunc match walletGRPC.Identify/walletGRPC.GetBalances'
-// exact signatures. Tests inject fakes instead of the real functions so they never
-// touch a real wallet gRPC connection or global walletGRPC package state — same DI
-// pattern Phase 1a used for invoice.Store's ResolveAddressFunc, and Phase 1b's own
-// eventwatcher.EventSourceFunc.
+// IdentifyFunc/GetBalancesFunc are the dashboard's wallet reads: in production the
+// wallet client's (*walletGRPC.Client).Identify and GetBalances, each bounded by
+// cmd/gateway's walletRPCTimeout. Tests inject fakes instead so they never touch a
+// real wallet gRPC connection — same DI pattern Phase 1a used for invoice.Store's
+// ResolveAddressFunc, and Phase 1b's own eventwatcher.EventSourceFunc.
 type IdentifyFunc func() (*tari_generated.GetIdentityResponse, error)
 type GetBalancesFunc func() (*tari_generated.GetBalanceResponse, error)
 
