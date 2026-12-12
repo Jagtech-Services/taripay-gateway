@@ -1,0 +1,31 @@
+{{define "delivery-table"}}
+<table>
+    <thead>
+    <tr><th>Created</th><th>Event</th><th>Invoice</th><th>Status</th><th>Attempts</th><th>Next Attempt</th><th>Response</th><th>Last Error</th><th></th></tr>
+    </thead>
+    <tbody>
+    {{range .}}
+    <tr>
+        <td>{{.CreatedAtDisplay}}</td>
+        <td>{{.EventDisplay}}</td>
+        <td>{{.InvoiceID}}</td>
+        <td>{{.StatusDisplay}}</td>
+        <td>{{.Attempts}}</td>
+        <td>{{.NextAttemptDisplay}}</td>
+        <td>{{.ResponseCodeDisplay}}</td>
+        <td>{{.LastErrorDisplay}}</td>
+        <td>
+            {{if .CanRetry}}
+            <button hx-post="{{.RetryURL}}"
+                    hx-target="{{.RetryTarget}}"
+                    hx-swap="outerHTML"
+                    hx-confirm="Send this webhook again now, to the callback URL configured now?">
+                Retry
+            </button>
+            {{end}}
+        </td>
+    </tr>
+    {{end}}
+    </tbody>
+</table>
+{{end}}

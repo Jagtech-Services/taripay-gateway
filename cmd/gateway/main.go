@@ -330,8 +330,10 @@ func main() {
 
 	// The webhook worker is the only sender of webhooks: the watcher and the
 	// expiry sweep queue delivery rows and nudge it. It also retries failed
-	// deliveries with backoff (see webhook.Worker).
-	webhookWorker := webhook.NewWorker(webhookStore, sender)
+	// deliveries with backoff (see webhook.Worker). It sends every delivery,
+	// including ones queued before a change of URL, to the callback URL configured
+	// now; with none configured it sends nothing and Run returns at once.
+	webhookWorker := webhook.NewWorker(webhookStore, sender).WithCallbackURL(cfg.WebhookCallbackURL)
 	go webhookWorker.Run(ctx, webhook.DefaultPollInterval)
 
 	watcher := eventwatcher.NewWatcher(invoiceStore, webhookStore, sender, cfg.WebhookCallbackURL, wallet.StreamTransactionEvents).
@@ -486,10 +488,22 @@ func checkL1WalletNetwork(ctx context.Context, getAddresses walletAddressesFunc,
 //     internal/eventwatcher/internal/webhook.
 //   - both set: normal operation, nothing to log. Returns nil.
 //
+// Whenever the callback URL is set it must also be an absolute http:// or https://
+// URL with a host (webhook.ValidateCallbackURL); anything else is fatal, because
+// every send to it would fail. A value such as "shop.example/webhook" used to be
+// accepted, and every webhook then failed for its whole retry window. The error
+// never repeats the URL, which may carry credentials.
+//
 // Returning an error here (rather than calling log.Fatalf directly) keeps this
 // function itself trivially unit-testable — see TestCheckWebhookConfig_* in
-// main_test.go — without needing a subprocess harness to observe an os.Exit.
+// main_test.go and webhook_config_test.go — without needing a subprocess harness to
+// observe an os.Exit.
 func checkWebhookConfig(callbackURL, hmacSecret string) error {
+	if callbackURL != "" {
+		if err := webhook.ValidateCallbackURL(callbackURL); err != nil {
+			return fmt.Errorf("webhook callback URL (TARIPAY_WEBHOOK_CALLBACK_URL) %v — refusing to start. Set it to the full address of the store's webhook endpoint, for example https://shop.example/webhook, or unset it to disable webhook delivery", err)
+		}
+	}
 	switch {
 	case callbackURL == "" && hmacSecret == "":
 		log.Printf("gateway: WARNING: no webhook callback URL or HMAC secret configured (TARIPAY_WEBHOOK_CALLBACK_URL / TARIPAY_WEBHOOK_HMAC_SECRET) — webhook delivery is disabled")
@@ -498,7 +512,8 @@ func checkWebhookConfig(callbackURL, hmacSecret string) error {
 		log.Printf("gateway: WARNING: no webhook callback URL configured (TARIPAY_WEBHOOK_CALLBACK_URL) — webhook delivery is disabled (the configured HMAC secret is unused)")
 		return nil
 	case callbackURL != "" && hmacSecret == "":
-		return fmt.Errorf("webhook callback URL (TARIPAY_WEBHOOK_CALLBACK_URL=%q) is configured but no webhook HMAC secret (TARIPAY_WEBHOOK_HMAC_SECRET) is set — refusing to start: sending webhooks signed with an empty key produces a \"valid\" signature that proves nothing, which is worse than sending no signature at all. Set TARIPAY_WEBHOOK_HMAC_SECRET, or unset the callback URL to disable webhook delivery entirely", callbackURL)
+		// The URL itself is left out of the message: it may carry credentials.
+		return errors.New("webhook callback URL (TARIPAY_WEBHOOK_CALLBACK_URL) is configured but no webhook HMAC secret (TARIPAY_WEBHOOK_HMAC_SECRET) is set — refusing to start: sending webhooks signed with an empty key produces a \"valid\" signature that proves nothing, which is worse than sending no signature at all. Set TARIPAY_WEBHOOK_HMAC_SECRET, or unset the callback URL to disable webhook delivery entirely")
 	default:
 		// Both set: normal operation.
 		return nil
