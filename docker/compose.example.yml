@@ -1,0 +1,265 @@
+# Example Docker Compose deployment for TariPay Gateway.
+#
+# Read docs/DEPLOYMENT.md first: it explains every step and every choice here.
+# It needs Docker Engine 28.0.1 or later and Docker Compose 2.24 or later.
+#
+# How to use this file (the guide's "Run it with Docker Compose" section has
+# the exact commands):
+#
+#   1. Make a deployment directory outside the repository checkout, with the
+#      checkout in a subdirectory named "src". Copy this file there as
+#      compose.yml and docker/gateway.env.example there as .env. Edit the
+#      copies, never the examples. Docker Compose reads a file named .env next
+#      to compose.yml by itself.
+#   2. In your compose.yml, change the gateway's build "context" to ./src.
+#   3. Uncomment and adapt the wallet service(s) further down, lock the
+#      layer-1 wallet down and put its CA certificate next to compose.yml as
+#      wallet_ca.pem (Step 3 of the guide). The gateway's container is not
+#      created until that file exists.
+#   4. Run every command from the deployment directory:
+#
+#        docker compose up -d --build
+#
+# No gateway image has been published yet, so this file builds the image from
+# the repository with docker/gateway/Dockerfile.
+#
+# To check your own copy without starting anything:
+#
+#   docker compose config --quiet
+#
+# Without --quiet the command prints every setting, secrets included.
+
+name: taripay
+
+# Keep container logs from filling the disk.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  # ---------------------------------------------------------------------------
+  # PostgreSQL: the gateway's ledger and webhook queue.
+  #
+  # No "ports:" on purpose. Only the gateway shares the "db" network with it.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: taripay
+      POSTGRES_DB: taripay
+      # Only used the first time the data volume is created. Changing it later
+      # does not change the password of the existing database user.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy gateway.env.example to .env and set POSTGRES_PASSWORD in it}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taripay -d taripay"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - db
+    logging: *logging
+
+  # ---------------------------------------------------------------------------
+  # The gateway, built from the repository.
+  # ---------------------------------------------------------------------------
+  gateway:
+    build:
+      # The repository checkout. ".." is right only while this file sits in
+      # the repository's docker/ directory. In your deployment directory set
+      # it to ./src, so that your .env and wallet files stay out of the
+      # image's build context.
+      context: ..
+      dockerfile: docker/gateway/Dockerfile
+      args:
+        # Shown in the startup log and by GET /health. Pass it when you build:
+        #   APP_VERSION=$(git -C src rev-parse --short HEAD) docker compose up -d --build
+        APP_VERSION: ${APP_VERSION:-dev}
+    # The gateway exits if it cannot reach Postgres when it starts. The restart
+    # policy brings it back, for example after the server reboots.
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Every TARIPAY_* setting comes from .env, your copy of gateway.env.example,
+    # except the two under "environment:" below, which win over .env.
+    # "required: false" only lets "docker compose config" check this file
+    # before .env exists. Nothing starts without .env: Compose stops because
+    # POSTGRES_PASSWORD is missing.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Built from POSTGRES_PASSWORD so the password is written in one place.
+      # This line wins over a TARIPAY_POSTGRES_DSN in .env. The password is
+      # placed in a URL, so use letters and digits only
+      # ("openssl rand -hex 24"). The connection stays on the private "db"
+      # network of this server, which is why it is not encrypted. To use a
+      # database elsewhere, remove the postgres service and set the full
+      # connection string here instead.
+      TARIPAY_POSTGRES_DSN: "postgres://taripay:${POSTGRES_PASSWORD:?Copy gateway.env.example to .env and set POSTGRES_PASSWORD in it}@postgres:5432/taripay?sslmode=disable"
+      # The layer-1 wallet's CA certificate, mounted below. Setting it turns
+      # TLS to the wallet on: the gateway then accepts only a wallet
+      # certificate issued by this CA, checked against the name in
+      # TARIPAY_WALLET_GRPC_TLS_SERVER_NAME (.env). The wallet's username and
+      # password are in .env too.
+      TARIPAY_WALLET_GRPC_TLS_CA_FILE: /etc/taripay/wallet_ca.pem
+    volumes:
+      # wallet_ca.pem, next to this file: the CA certificate the wallet's
+      # create-tls-certs command writes (Step 3 of docs/DEPLOYMENT.md). It is
+      # a certificate, not a key, and the gateway runs as a non-root user, so
+      # make it readable: chmod 644 wallet_ca.pem. Never put the wallet's
+      # server.key here; the gateway refuses a file that holds a private key.
+      # With create_host_path off, Docker refuses to create the gateway's
+      # container until the file exists ("bind source path does not exist"),
+      # instead of creating an empty directory in its place.
+      - type: bind
+        source: ./wallet_ca.pem
+        target: /etc/taripay/wallet_ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      # Published on the server's loopback address only, for a TLS reverse
+      # proxy running on this server. Never publish this port on a public
+      # address ("8090:8090" would): the gateway speaks plain HTTP and serves
+      # the admin UI on the same port. If your proxy runs in a container,
+      # remove this entry and attach the proxy to this project's "default"
+      # network instead.
+      - "127.0.0.1:8090:8090"
+    networks:
+      - default
+      - db
+      - l1
+      - ootle
+    # The image already defines a health check (GET /health every 30 seconds).
+    #
+    # The gateway writes no files, listens on a port above 1024 and runs as a
+    # non-root user, so it needs no writable file system, no Linux
+    # capabilities and no privilege changes.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging: *logging
+
+  # ---------------------------------------------------------------------------
+  # Layer-1 wallet (required): minotari_console_wallet in daemon mode.
+  #
+  # To use: uncomment the block below and the "wallet-data" volume at the
+  # bottom. To uncomment a line, delete the "# " in front of its text and keep
+  # the spaces before it, so that "wallet:" lines up with "gateway:" above.
+  # Then create wallet.env next to this file with one line,
+  #     MINOTARI_WALLET_PASSWORD=<the wallet's password>
+  # and run "chmod 600 wallet.env".
+  #
+  # Then lock the wallet's gRPC port down before the gateway uses it: a
+  # username and password (grpc_authentication), TLS (create-tls-certs and
+  # grpc_tls_enabled) and only the eight read-only methods the gateway needs
+  # (grpc_server_allow_methods, which needs the wallet at v6.3.0 or later).
+  # Step 3 of docs/DEPLOYMENT.md has the commands for this container; the
+  # README's "Securing the wallet connection" explains each setting. The
+  # image's start script reads the wallet's config file from
+  # /var/tari/config/config.toml, in the wallet-data volume.
+  #
+  # The image tag and settings below were tested on the Esmeralda test network
+  # on 2026-12-11 and 2026-12-12, locked down as above on 2026-12-12. The tag
+  # is an Esmeralda build: for mainnet, change both the image and TARI_NETWORK,
+  # and set TARIPAY_NETWORK in .env to match. See docs/DEPLOYMENT.md.
+  #
+  # No "ports:" on purpose. Without the lock-down, the wallet's gRPC port asks
+  # for no credentials and serves the methods that spend: anything that can
+  # reach it can move the funds. Only the gateway shares the "l1" network with
+  # it.
+  # ---------------------------------------------------------------------------
+  # wallet:
+  #   image: quay.io/tarilabs/minotari_console_wallet:v6.3.0-pre.8-esme
+  #   restart: unless-stopped
+  #   command:
+  #     - --non-interactive-mode
+  #     - --grpc-enabled
+  #     - --grpc-address
+  #     - /ip4/0.0.0.0/tcp/18143
+  #   env_file:
+  #     - wallet.env
+  #   environment:
+  #     TARI_NETWORK: esme
+  #   volumes:
+  #     - wallet-data:/var/tari
+  #   networks:
+  #     - l1
+  #   logging: *logging
+
+  # ---------------------------------------------------------------------------
+  # Ootle (layer 2) wallet daemon (optional): tari_ootle_walletd.
+  #
+  # To use: uncomment the block below and the "walletd-data" volume at the
+  # bottom, in the same way as the wallet above. Create walletd.env next to
+  # this file with one line,
+  #     OOTLE_WALLETD_KEYRING_PASSWORD=<the wallet's keyring password>
+  # run "chmod 600 walletd.env", and set TARIPAY_OOTLE_WALLETD_URL and
+  # TARIPAY_OOTLE_WALLETD_API_KEY in .env.
+  #
+  # Tested on the Esmeralda test network on 2026-12-11 and 2026-12-12 with the
+  # "development" tag, which reported version 0.57.0. That tag moves as the
+  # project changes: pin the image you have tested by digest for production.
+  # The tested daemon ran with authentication "none"; this block keeps the
+  # safer default, "webauthn", which was not tested with the gateway.
+  #
+  # The host name the gateway uses ("walletd" in http://walletd:5100) must be
+  # listed in OOTLE_WALLETD_ALLOWED_HOSTS, or the daemon answers every request
+  # from the gateway with 421. TARI_NETWORK must name the network in
+  # TARIPAY_NETWORK: the gateway never uses a receiving account whose address
+  # is on another network, and stops at startup if it finds one.
+  #
+  # No "ports:" on purpose. Only the gateway shares the "ootle" network with
+  # it. Keep OOTLE_WALLETD_AUTHENTICATION at "webauthn" (the default) and give
+  # the gateway a read-only API key. With "none", anything that can reach the
+  # port can spend the wallet.
+  # ---------------------------------------------------------------------------
+  # walletd:
+  #   image: ghcr.io/tari-project/ootle-walletd:development
+  #   restart: unless-stopped
+  #   env_file:
+  #     - walletd.env
+  #   environment:
+  #     TARI_NETWORK: esmeralda
+  #     JRPC_LISTEN_ON: 0.0.0.0:5100
+  #     OOTLE_WALLETD_AUTHENTICATION: webauthn
+  #     OOTLE_WALLETD_ALLOWED_HOSTS: walletd
+  #   volumes:
+  #     - walletd-data:/data
+  #   networks:
+  #     - ootle
+  #   logging: *logging
+
+volumes:
+  postgres-data:
+  # wallet-data:
+  # walletd-data:
+
+# Postgres and each wallet sit on a network of their own, shared only with the
+# gateway. Other containers cannot reach them, and the wallets cannot reach
+# each other or the database. Attach nothing else to these networks.
+#
+# Unpublished ports stay private only on Docker Engine 28.0.1 or later. Older
+# engines could let other machines on the local network reach them, including
+# the layer-1 wallet's gRPC port and Postgres. See "Why the Docker Engine
+# version matters" in docs/DEPLOYMENT.md.
+networks:
+  # The gateway's own way out, for webhooks to the store, and the network its
+  # port is published through. Only the gateway, and a reverse proxy running
+  # in a container, belong here.
+  default: {}
+  # No route to the outside: Postgres needs none.
+  db:
+    internal: true
+  # Ordinary networks: each wallet needs outbound access to reach its Tari
+  # network.
+  l1: {}
+  ootle: {}
