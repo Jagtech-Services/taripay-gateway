@@ -86,6 +86,9 @@ type Watcher struct {
 	heldLog      heldLog
 	held         heldTxs
 
+	// unknown logs payments whose payment ID matches no invoice (unknown.go).
+	unknown unknownPayments
+
 	// worker sends the webhooks this watcher queues. By default the watcher runs
 	// it inline after each commit; WithAsyncDelivery hands sending to a worker
 	// running on its own goroutine instead.
@@ -244,6 +247,7 @@ func (w *Watcher) Run(ctx context.Context) error {
 // events, then normalizes it down to handleTransaction's plain
 // (paymentID, txID, status, amount) shape and calls that shared core logic.
 func (w *Watcher) handleEvent(ctx context.Context, ev *tari_generated.TransactionEventResponse) {
+	defer w.unknown.flush(invoice.ChainL1)
 	if ev == nil || ev.Transaction == nil {
 		log.Printf("eventwatcher: received event with nil Transaction, skipping")
 		return
@@ -466,7 +470,9 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 	inv, err := w.invoiceStore.GetByPaymentIDForUpdateTx(ctx, tx, paymentID)
 	if err != nil {
 		if errors.Is(err, invoice.ErrNotFound) {
-			log.Printf("eventwatcher: no invoice found for payment_id %q, skipping (tx_id=%s)", paymentID, txID)
+			// Not for an invoice in this database. Logged once per payment ID
+			// per run, on a line per pass rather than per payment (unknown.go).
+			w.unknown.note(chain, paymentID, txID, amount)
 			return nil, nil
 		}
 		return nil, fmt.Errorf("lookup invoice: %w", err)
@@ -796,6 +802,7 @@ type GetCompletedByPaymentIDFunc func(paymentID string) ([]*tari_generated.Trans
 // can, and its error gives the number that failed and the first failure (they are
 // not logged one by one). It returns the number of layer-1 invoices examined.
 func (w *Watcher) Reconcile(ctx context.Context, getCompletedByPaymentID GetCompletedByPaymentIDFunc) (int, error) {
+	defer w.unknown.flush(invoice.ChainL1)
 	start := time.Now()
 	invoices, err := w.invoiceStore.ListNonTerminal(ctx)
 	if err != nil {
@@ -866,6 +873,7 @@ func (w *Watcher) Reconcile(ctx context.Context, getCompletedByPaymentID GetComp
 // height cannot be read, and otherwise reports failed lookups in its error (the
 // number and the first one) rather than one log line each.
 func (w *Watcher) ReconcileClosed(ctx context.Context, getCompletedByPaymentID GetCompletedByPaymentIDFunc, since time.Time) (int, error) {
+	defer w.unknown.flush(invoice.ChainL1)
 	paymentIDs, err := w.invoiceStore.ListClosedPaymentIDsSince(ctx, invoice.ChainL1, since)
 	if err != nil {
 		return 0, fmt.Errorf("eventwatcher: reconcile closed: %w", err)
