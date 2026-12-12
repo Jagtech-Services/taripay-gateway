@@ -1054,6 +1054,61 @@ func TestExpiryGate_LiveEventFallbackDoesNotMakeAnOnTimePaymentLate(t *testing.T
 	}
 }
 
+// The same fallback while the invoice is not held but open past its expires_at
+// because an on-time payment is still confirming (the settle grace). A top-up mined
+// before expires_at whose live event arrives now, while the wallet lookup fails, must
+// not be dated by the event: dated now it would be late for good, the first payment's
+// confirmation would end the grace, and the invoice would expire with the top-up
+// reported late although both payments were made on time.
+func TestExpiryGate_LiveEventFallbackInTheSettleGraceDoesNotMakeAnOnTimeTopUpLate(t *testing.T) {
+	wallet := newFakeWallet(100)
+	store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	inv, err := store.Create(ctx, "order-grace-top-up", 2000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	// A: half the amount, mined ten minutes ago, 6 of 10 confirmations.
+	a := minedTxn(oneSidedUnconfirmed, 7, 1000, 95)
+	a.Timestamp = uint64(time.Now().Add(-10 * time.Minute).Unix())
+	wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{a}
+	if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	// The deadline passed five minutes ago; A keeps the invoice open (grace).
+	setExpiresAt(t, store, inv, time.Now().Add(-5*time.Minute))
+	if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+
+	// B: the rest, mined seven minutes ago (before the deadline). Its live event
+	// arrives while the wallet lookup fails.
+	b := minedTxn(oneSidedUnconfirmed, 8, 1000, 99)
+	b.Timestamp = uint64(time.Now().Add(-7 * time.Minute).Unix())
+	wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{a, b}
+	wallet.lookupErr = errors.New("rpc error: code = DeadlineExceeded desc = context deadline exceeded")
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Unconfirmed", "8", 1000))
+	wallet.lookupErr = nil
+
+	// A reaches depth; the next wallet check also records B, by its block's date.
+	wallet.tip = 105
+	if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if got, want := firstSeenAt(t, store, inv, "8"), time.Unix(int64(b.Timestamp), 0); !got.Equal(want) {
+		t.Errorf("B first_seen_at = %v, want the wallet's date %v", got, want)
+	}
+	mustExpire(t, w, 0)
+	wallet.tip = 120
+	if _, err := w.ConfirmDue(ctx, wallet.lookup); err != nil {
+		t.Fatalf("ConfirmDue() error = %v", err)
+	}
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 2000 {
+		t.Fatalf("status %q received %d, want confirmed / 2000 (both payments were mined before the deadline)", got.Status, got.AmountReceivedUTari)
+	}
+	wantWebhooks(EventPaymentSeen, EventPaymentUnderpaid, EventPaymentConfirmed)
+}
+
 // While expiry holds an invoice past its deadline (the wallet is down), the store
 // asks for its order again. The held invoice is not closed: a payment made on time
 // may still confirm it, so the request must not mint a second invoice and address

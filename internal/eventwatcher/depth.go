@@ -243,13 +243,14 @@ func (w *Watcher) applyWalletTransactions(ctx context.Context, paymentID string,
 // (they do not hold it yet, its status there is not one the gateway knows, or
 // writing it failed), it is recorded as seen from the event, and ConfirmDue
 // settles it later. It is dated by the wallet's record when there is one, and
-// otherwise now. A transaction dated now is after the deadline of an overdue
-// invoice, so while expiry is holding that invoice for a wallet check it is not
-// recorded at all (errHeldForWallet): the next Reconcile pass, which expiry
-// waits for, records it with the wallet's own date. The date is set once, so
-// recording it now could make a payment mined before the deadline late for
-// good. If recording fails (the database is down), the next Reconcile pass
-// finds it too.
+// otherwise now. A transaction dated now is after the expires_at of an overdue
+// invoice, so while expiry waits for the wallet it is not recorded at all on an
+// open invoice past its expires_at, whether expiry is holding the invoice or the
+// settle grace keeps it open (errHeldForWallet): the next Reconcile pass, which
+// runs while the invoice is open and which expiry waits for, records it with the
+// wallet's own date. The date is set once, so recording it now could make a
+// payment mined before the deadline late for good. If recording fails (the
+// database is down), the next Reconcile pass finds it too.
 func (w *Watcher) handleGatedEvent(ctx context.Context, paymentID, txID, walletStatus string, amount uint64) {
 	txStatus := mapStatus(walletStatus)
 	if txStatus == "" || txStatus == invoice.StatusRejected || paymentID == "" || w.lookup == nil {
