@@ -12,12 +12,15 @@ Instructions for AI coding agents (OpenCode, Claude Code, or any `agents.md`-com
 ## Commands
 
 - **Build:** `go build ./...`
-- **Test:** `go test ./...`
+- **Test:** `TARIPAY_TEST_POSTGRES_DSN='postgres://<user>:<password>@<host>:<port>/<db>?sslmode=disable' go test -p 1 ./...`
+  - The database tests need `TARIPAY_TEST_POSTGRES_DSN`, pointing at a throwaway Postgres database: they drop and re-create the gateway's tables in it, so never point it at a database you want to keep.
+  - Without it they skip (each logs `SKIP: TARIPAY_TEST_POSTGRES_DSN not set`) and only the tests that need no database run, so a plain `go test ./...` passing proves little. Run `go test -v` and count the `SKIP` lines if in doubt.
+  - `-p 1` is required with the database: the packages' tests (`cmd/gateway`, `internal/admin`, `internal/db`, `internal/eventwatcher`, `internal/invoice`, `internal/webhook`) share that one database and each drops and re-creates the same tables, and `go test` runs packages in parallel by default, so they would drop each other's tables mid-test.
 - **Vet:** `go vet ./...`
 - **Format:** `gofmt -l .` (should return nothing; `gofmt -w .` to fix)
 - **Tidy:** `go mod tidy`
 
-Run build + vet + gofmt + test before considering any change complete.
+Run build + vet + gofmt + test (with `TARIPAY_TEST_POSTGRES_DSN` set, so the database tests run rather than skip) before considering any change complete.
 
 ## Conventions
 
