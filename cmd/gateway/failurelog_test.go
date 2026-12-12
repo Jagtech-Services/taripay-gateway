@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,9 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/eventwatcher"
+	"github.com/Jagtech-Services/taripay-gateway/internal/webhook"
 )
 
 // logLines splits captured log output into its lines, without the trailing empty
@@ -278,5 +282,43 @@ func TestRunTTLSweepLoop_RepeatedFailureIsLoggedOnce(t *testing.T) {
 	}
 	if n := len(logLines(out)); n != 4 {
 		t.Errorf("%d line(s) over %d sweeps, want 4:\n%s", n, calls.Load(), out)
+	}
+}
+
+// The webhook worker looks at its queue every interval and on every nudge; while
+// the database is down that fails every time, and the gateway's worker logs it
+// once, not on every pass.
+func TestNewWebhookWorker_RepeatedPassFailureIsLoggedOnce(t *testing.T) {
+	logged := syncLog(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close() // nothing listens there now: every connection is refused
+	pool, err := pgxpool.New(context.Background(), "postgres://u:p@"+addr+"/db?sslmode=disable&connect_timeout=2")
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	worker := newWebhookWorker(webhook.NewStore(pool), webhook.NewSender("secret"), "https://shop.example/webhook")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.Run(ctx, time.Millisecond)
+	}()
+	waitFor(t, "the first failed pass", func() bool {
+		return strings.Contains(logged.String(), "webhook: worker: claim next delivery")
+	})
+	for i := 0; i < 20; i++ { // a nudge is a pass too
+		worker.Nudge()
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	<-done
+	if n := strings.Count(logged.String(), "webhook: worker: claim next delivery"); n != 1 {
+		t.Errorf("a failed pass logged %d time(s) over 20 nudges and as many ticks, want 1:\n%s", n, logged)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // ---- redirects ----
@@ -742,4 +744,85 @@ func TestWorker_Run_WarnsAboutAbandonedDeliveries(t *testing.T) {
 	cancel()
 	<-done
 	assertLogContains(t, logs.String(), "WARNING: abandoned webhook deliveries: 1.", "/admin/webhooks?status=abandoned")
+}
+
+// ---- reporting Run's passes ----
+
+// unreachableStore returns a Store whose database refuses every connection.
+func unreachableStore(t *testing.T) *Store {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	pool, err := pgxpool.New(context.Background(), "postgres://u:p@"+addr+"/db?sslmode=disable&connect_timeout=2")
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return NewStore(pool)
+}
+
+// runWorkerUntil runs worker with a 1ms interval until done reports true, then
+// stops it.
+func runWorkerUntil(t *testing.T, worker *Worker, done func() bool) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		worker.Run(ctx, time.Millisecond)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for !done() {
+		if time.Now().After(deadline) {
+			cancel()
+			<-stopped
+			t.Fatal("timed out")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	<-stopped
+}
+
+// While the database is down, every pass fails the same way, every interval and
+// on every nudge. With WithPassReport each failure goes to the report, and the
+// worker does not log it itself; the gateway's report does not repeat it.
+func TestWorker_Run_ReportsFailedPassesInsteadOfLoggingThem(t *testing.T) {
+	logs := captureLog(t)
+	var failed atomic.Int32
+	var lastErr atomic.Value
+	worker := NewWorker(unreachableStore(t), &spySender{statusCode: 200}).WithCallbackURL(testCallbackURL).
+		WithPassReport(func(err error) {
+			failed.Add(1)
+			lastErr.Store(err.Error())
+		}, func() { t.Error("a pass against an unreachable database was reported as succeeding") })
+	runWorkerUntil(t, worker, func() bool { return failed.Load() >= 3 })
+
+	if got, _ := lastErr.Load().(string); !strings.Contains(got, "claim next delivery") {
+		t.Errorf("reported error = %q, want the failed claim", got)
+	}
+	if strings.Contains(logs.String(), "claim next delivery") {
+		t.Errorf("the worker logged a failed pass itself:\n%s", logs)
+	}
+}
+
+// Without WithPassReport (tests, simple tools), a failed pass is logged.
+func TestWorker_Run_LogsFailedPassesWithoutAReport(t *testing.T) {
+	logs := captureLog(t)
+	worker := NewWorker(unreachableStore(t), &spySender{statusCode: 200}).WithCallbackURL(testCallbackURL)
+	runWorkerUntil(t, worker, func() bool { return strings.Contains(logs.String(), "webhook: worker: claim next delivery") })
+}
+
+// A pass that reads the queue is reported as succeeding, so a report that had a
+// failure can say it is over.
+func TestWorker_Run_ReportsSucceedingPasses(t *testing.T) {
+	s, _ := setupStore(t)
+	var ok atomic.Int32
+	worker := NewWorker(s, &spySender{statusCode: 200}).WithCallbackURL(testCallbackURL).
+		WithPassReport(func(err error) { t.Errorf("pass reported failed: %v", err) }, func() { ok.Add(1) })
+	runWorkerUntil(t, worker, func() bool { return ok.Load() >= 2 })
 }

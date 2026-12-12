@@ -363,7 +363,7 @@ func main() {
 	// deliveries with backoff (see webhook.Worker). It sends every delivery,
 	// including ones queued before a change of URL, to the callback URL configured
 	// now; with none configured it sends nothing and Run returns at once.
-	webhookWorker := webhook.NewWorker(webhookStore, sender).WithCallbackURL(cfg.WebhookCallbackURL)
+	webhookWorker := newWebhookWorker(webhookStore, sender, cfg.WebhookCallbackURL)
 	go webhookWorker.Run(ctx, webhook.DefaultPollInterval)
 
 	watcher := eventwatcher.NewWatcher(invoiceStore, webhookStore, sender, cfg.WebhookCallbackURL, wallet.StreamTransactionEvents).
@@ -562,6 +562,18 @@ func checkWebhookConfig(callbackURL, hmacSecret string) error {
 		// Both set: normal operation.
 		return nil
 	}
+}
+
+// newWebhookWorker builds the gateway's webhook worker: it sends every delivery to
+// callbackURL, and a pass over the queue that fails (the database down: every
+// interval and every nudge, several times a minute) goes to a failureLog
+// ("webhook: worker", the prefix those lines always had), so it is logged when it
+// starts, when it changes and every failureLogEvery, not on every pass.
+func newWebhookWorker(store *webhook.Store, sender webhook.SenderInterface, callbackURL string) *webhook.Worker {
+	passes := newFailureLog("webhook: worker")
+	return webhook.NewWorker(store, sender).
+		WithCallbackURL(callbackURL).
+		WithPassReport(func(err error) { passes.fail(err.Error(), err.Error()) }, passes.ok)
 }
 
 // registerAdminRoutes registers adminServer's routes onto mux, gated on authToken

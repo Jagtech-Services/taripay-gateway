@@ -755,6 +755,11 @@ type Worker struct {
 	// WithCallbackURL.
 	callbackURL    string
 	callbackURLSet bool
+
+	// passFailed and passOK are told how each of Run's passes ended; see
+	// WithPassReport.
+	passFailed func(err error)
+	passOK     func()
 }
 
 // NewWorker builds a Worker. Call WithCallbackURL on it with the configured callback
@@ -798,6 +803,34 @@ func (w *Worker) target(delivery *Delivery) string {
 	return delivery.CallbackURL
 }
 
+// WithPassReport makes Run tell failed (with the error) or succeeded how each of
+// its passes over the queue ended, instead of logging every failed pass. A pass
+// runs every interval and on every nudge, so while the database is down Run would
+// otherwise log the same error several times a minute; the gateway passes a log
+// that reports a failure when it starts, when it changes and now and then while
+// it lasts, and once more when passes succeed again. Each delivery's own attempts
+// are still logged one by one (see sendAndRecord). Either function may be nil.
+func (w *Worker) WithPassReport(failed func(err error), succeeded func()) *Worker {
+	w.passFailed = failed
+	w.passOK = succeeded
+	return w
+}
+
+// reportPass records how one of Run's passes ended: through WithPassReport's
+// functions when they are set, otherwise by logging a failure.
+func (w *Worker) reportPass(err error) {
+	switch {
+	case err == nil:
+		if w.passOK != nil {
+			w.passOK()
+		}
+	case w.passFailed != nil:
+		w.passFailed(err)
+	default:
+		log.Printf("webhook: worker: %v", err)
+	}
+}
+
 // Nudge asks the worker to look for due deliveries now. It never blocks; nudges
 // that arrive while one is already pending are coalesced.
 func (w *Worker) Nudge() {
@@ -809,7 +842,8 @@ func (w *Worker) Nudge() {
 
 // Run sends due deliveries until ctx is cancelled: once at start (catching up on
 // anything queued while the gateway was down), then on every Nudge and every
-// interval.
+// interval. A pass that fails (the queue cannot be read) is logged, or reported
+// to WithPassReport's functions when they are set.
 //
 // At start it logs a warning if any deliveries have been abandoned (see
 // Delivery.RetriesExhausted). That repeats the count of deliveries already reported
@@ -834,8 +868,8 @@ func (w *Worker) Run(ctx context.Context, interval time.Duration) {
 	defer ticker.Stop()
 
 	for {
-		if _, err := w.DeliverDue(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("webhook: worker: %v", err)
+		if _, err := w.DeliverDue(ctx); ctx.Err() == nil {
+			w.reportPass(err)
 		}
 		select {
 		case <-ctx.Done():
