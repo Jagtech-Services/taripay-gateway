@@ -1265,3 +1265,26 @@ func TestReconcileClosed_StopsWhenTheChainHeightCannotBeRead(t *testing.T) {
 		t.Errorf("%d log line(s) name an invoice, want none:\n%s", got, logged)
 	}
 }
+
+// The expiry sweep's "held" line says what held Ootle invoices are waiting for,
+// as it does for layer 1: no poll yet, the daemon's recovery window, or a poll far
+// enough past the deadline.
+func TestWaitingFor_Ootle(t *testing.T) {
+	w := (&Watcher{}).WithExpiryGate(nil, time.Minute, 0, 0).WithOotleListLag(2 * time.Minute)
+	w.ootleView.watched = true
+	if got := w.waitingFor(invoice.ChainOotle); got != "no complete poll of the Ootle wallet daemon yet" {
+		t.Errorf("before any poll: %q", got)
+	}
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	w.noteOotlePoll(t0, t0.Add(time.Second), false)
+	if got := w.waitingFor(invoice.ChainOotle); !strings.Contains(got, "have not counted since 2026-12-12T10:00:00Z") || !strings.Contains(got, "answered for 2m0s") {
+		t.Errorf("in the daemon's recovery window: %q", got)
+	}
+	w.noteOotlePoll(t0.Add(2*time.Minute), t0.Add(2*time.Minute+time.Second), true)
+	if got := w.waitingFor(invoice.ChainOotle); !strings.Contains(got, "a complete poll that started at least 2m0s after the deadline") || !strings.Contains(got, "2026-12-12T10:02:01Z") {
+		t.Errorf("after a poll that counted: %q", got)
+	}
+	if got := w.waitingFor(invoice.ChainL1); got != "no wallet check has run yet" {
+		t.Errorf("layer 1 is described by its own view: %q", got)
+	}
+}
