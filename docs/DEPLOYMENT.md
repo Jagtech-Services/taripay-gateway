@@ -1254,7 +1254,9 @@ API are logged at most about once a second, with a count of the refusals in betw
 Lines that are not limited are tied to a single event rather than a timer: a failed
 webhook delivery attempt (`webhook: ... attempt N failed`; each delivery's retries are
 spaced from 30 seconds up to an hour), a live wallet event the gateway could not
-record (`apply transaction ... (will retry on the next wallet check)`), and an error
+record (`apply transaction ... (not recorded: a later wallet check finds it ...)`;
+a later wallet check finds it only if its payment ID is an open or recently closed
+invoice's), and an error
 on an admin page (one per page request).
 
 The 10 minutes, the one minute and the one second are provisional.
@@ -1279,7 +1281,7 @@ Log lines worth an alert:
 | `WRONG CHAIN` | A payment on one network quoted the payment ID of an invoice on the other. It was not counted. |
 | `possible reorg` | The wallet now reports a payment the gateway already confirmed as not confirmed. The gateway keeps it as confirmed. Check it by hand. |
 | `NEEDS MANUAL REVIEW` | A payment could not be recorded and was skipped, or an invoice was closed without one of its transactions. Check it by hand. |
-| `no invoice found for` | The wallet holds payments whose payment ID has the form this gateway issues for invoices, but no invoice in this database has it (payments without such a payment ID are not logged here). Expect it after a database restore (payments to invoices created after the backup) or with a database other than the one that issued them. One line per wallet check or Ootle poll that met such payment IDs for the first time since the gateway started: how many, on which chain, and every one of them, each with a transaction ID (`tx_id`, layer 1) or output ID (`output`, Ootle) and amount. A line names at most 20 (a provisional limit); more take more lines, each marked with the ones it names, such as `(21-40 of 57)`. Each payment ID is logged once per run of the gateway (it remembers the last 10,000, a provisional limit), so a restart logs them again. Check each against the store's orders; to check an order whose invoice is missing, look its payment ID up in the wallet. |
+| `no invoice found for` | The wallet holds payments whose payment ID has the form this gateway issues for invoices, but no invoice in this database has it (payments without such a payment ID are not logged here). Expect it after a database restore (payments to invoices created after the backup) or with a database other than the one that issued them. On Ootle, every poll goes through all of the wallet's outputs, so the first poll after a restore logs the payments to invoices the restore lost. On layer 1 the periodic wallet checks only look up the payment IDs of invoices in the database, so the line comes only from a live wallet event received while the gateway and its database are up: a payment that reached the wallet before the restart, while the gateway was stopped or while the database was down is not logged unless the wallet sends a new event for it. Each poll or live event that met such payment IDs for the first time since the gateway started logs how many, on which chain, and every one of them, each with a transaction ID (`tx_id`, layer 1) or output ID (`output`, Ootle) and amount. A line names at most 20 (a provisional limit); more take more lines, each marked with the ones it names, such as `(21-40 of 57)`. Each payment ID is logged once per run of the gateway (it remembers the last 10,000, a provisional limit), so a restart logs them again. Check each against the store's orders; to check an order whose invoice is missing, look its payment ID up in the wallet. |
 | `correlation_id` | An internal error. The same ID was returned to the caller. |
 
 These lines are normal and need no alert:
@@ -1655,9 +1657,12 @@ A restore takes the ledger back to the moment of the backup. From reading the co
 expect this afterwards:
 
 - Invoices created after the backup are gone. Payments to them still arrive in the
-  wallet, but the gateway cannot match them to an order. It logs
+  wallet, but the gateway cannot match them to an order. On Ootle its first poll logs
   `no invoice found for ... payment ID(s)`, naming each such payment ID once, up to 20
-  on a line.
+  on a line. On layer 1 only a payment whose wallet event arrives while the gateway
+  runs is logged that way; payments made during the gap generally are not, and are
+  found only by comparing the orders and the wallet's transactions by hand, as
+  described below.
 - For invoices that are in the backup, the gateway re-reads the wallets when it starts
   and records the payments it finds: on layer 1 for every open invoice and every
   invoice that closed, or whose deadline passed, in the last 24 hours; on Ootle at its

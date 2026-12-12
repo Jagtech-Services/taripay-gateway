@@ -267,7 +267,9 @@ func (w *Watcher) applyWalletTransactions(ctx context.Context, paymentID string,
 // runs while the invoice is open and which expiry waits for, records it with the
 // wallet's own date. The date is set once, so recording it now could make a
 // payment mined before the deadline late for good. If recording fails (the
-// database is down), the next Reconcile pass finds it too.
+// database is down), the next Reconcile pass finds it too if its invoice is open,
+// or the closed-invoice look-back if it closed recently; a payment ID whose
+// invoice the database does not have is not looked up again.
 func (w *Watcher) handleGatedEvent(ctx context.Context, paymentID, txID, walletStatus string, amount uint64) {
 	txStatus := mapStatus(walletStatus)
 	if txStatus == "" || txStatus == invoice.StatusRejected || paymentID == "" || w.lookup == nil {
@@ -297,7 +299,10 @@ func (w *Watcher) handleGatedEvent(ctx context.Context, paymentID, txID, walletS
 		}
 	}
 	if err := w.handleMappedTransaction(ctx, paymentID, txID, invoice.StatusSeen, walletStatus, amount, observedAt); err != nil && !errors.Is(err, errHeldForWallet) {
-		log.Printf("eventwatcher: apply transaction (payment_id=%q, tx_id=%s, status=%q): %v (will retry on the next wallet check)", paymentID, txID, walletStatus, err)
+		// No retry is queued: the periodic wallet checks take their payment IDs
+		// from the database, so they find this transaction only if its invoice is
+		// open (Reconcile) or recently closed (ReconcileClosed).
+		log.Printf("eventwatcher: apply transaction (payment_id=%q, tx_id=%s, status=%q): %v (not recorded: a later wallet check finds it if its payment ID is an open or recently closed invoice's; a payment ID that matches no invoice is not looked at again)", paymentID, txID, walletStatus, err)
 	}
 }
 

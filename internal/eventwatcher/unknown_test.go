@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 	"github.com/google/uuid"
@@ -246,6 +247,74 @@ func TestLiveEvent_UnknownPaymentIDIsLoggedOnce(t *testing.T) {
 	}
 	if !strings.Contains(logged.String(), unknownLine+"1 payment ID(s) seen on l1 for the first time since the gateway started: payment_id="+unknown+" (tx_id=7, amount_utari=1000).") {
 		t.Errorf("the line does not name the ID, its transaction and amount:\n%s", logged)
+	}
+}
+
+// On layer 1 the periodic wallet checks take their payment IDs from the
+// database: Reconcile from open invoices, ReconcileClosed from recently closed
+// ones, ConfirmDue from payments already recorded. So a payment in the wallet
+// whose invoice the database does not have (lost in a restore) is never looked up
+// by them, and never logged as unknown: only a live event can meet it. The
+// deployment guide says so; this pins it.
+func TestLayer1WalletChecks_NeverLookUpAPaymentIDWithNoInvoice(t *testing.T) {
+	wallet := newFakeWallet(500)
+	store, w, _ := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	looked := map[string]int{}
+	lookup := func(paymentID string) ([]*tari_generated.TransactionInfo, error) {
+		looked[paymentID]++
+		return wallet.lookup(paymentID)
+	}
+
+	open, err := store.Create(ctx, "order-gap-open", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	cancelled, err := store.Create(ctx, "order-gap-cancelled", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if _, err := w.Cancel(ctx, cancelled.ID); err != nil {
+		t.Fatalf("Cancel() error = %v", err)
+	}
+	seen, err := store.Create(ctx, "order-gap-seen", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	wallet.txns[seen.PaymentID] = []*tari_generated.TransactionInfo{minedTxn(oneSidedUnconfirmed, 7, 1000, 495)}
+	w.handleEvent(ctx, inboundEventWithAmount(seen.PaymentID, "One-Sided Unconfirmed", "7", 1000))
+	// A payment to an invoice this database does not have.
+	gap := uuid.NewString()
+	wallet.txns[gap] = []*tari_generated.TransactionInfo{minedTxn(oneSidedConfirmed, 8, 2000, 400)}
+
+	logged := captureLog(t)
+	for i := 0; i < 2; i++ {
+		if _, err := w.Reconcile(ctx, lookup); err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+		if _, err := w.ReconcileClosed(ctx, lookup, time.Now().Add(-24*time.Hour)); err != nil {
+			t.Fatalf("ReconcileClosed() error = %v", err)
+		}
+		if _, err := w.ConfirmDue(ctx, lookup); err != nil {
+			t.Fatalf("ConfirmDue() error = %v", err)
+		}
+	}
+	for _, inv := range []*invoice.Invoice{open, cancelled, seen} {
+		if looked[inv.PaymentID] == 0 {
+			t.Errorf("invoice %s was never looked up: the checks did not run as this test expects (lookups: %v)", inv.OrderRef, looked)
+		}
+	}
+	if looked[gap] != 0 {
+		t.Errorf("a payment ID with no invoice was looked up %d time(s) by the periodic checks, want 0", looked[gap])
+	}
+	if strings.Contains(logged.String(), unknownLine) {
+		t.Errorf("the periodic checks logged an unknown payment:\n%s", logged)
+	}
+
+	// A live event for it is what logs it.
+	w.handleEvent(ctx, inboundEventWithAmount(gap, "One-Sided Confirmed", "8", 2000))
+	if !strings.Contains(logged.String(), unknownLine+"1 payment ID(s) seen on l1 for the first time since the gateway started: payment_id="+gap+" (tx_id=8, amount_utari=2000).") {
+		t.Errorf("a live event for the payment did not log it:\n%s", logged)
 	}
 }
 
