@@ -209,3 +209,61 @@ func TestWarnings_PlainHTTPWebhookToAnotherMachine(t *testing.T) {
 		}
 	}
 }
+
+// With Ootle on, a missing API key means the daemon in use must run with
+// authentication "none", which gives anyone who can reach it full control of the
+// account; and a plain-http URL to another machine sends the key in clear. Both are
+// INSECURE. A single-label host (a container on the gateway's Docker network) and
+// this machine are not warned about for the transport.
+func TestWarnings_OotleWalletd(t *testing.T) {
+	base := Config{ConfirmationDepth: 1, PaymentSettleGraceMinutes: 60}
+	for _, tc := range []struct {
+		url, key  string
+		noKey     bool
+		transport string // the host the transport warning names, if any
+	}{
+		{"", "", false, ""}, // Ootle off
+		{"http://127.0.0.1:5100", "k", false, ""},
+		{"http://localhost:5100", "k", false, ""},
+		{"http://[::1]:5100", "k", false, ""},
+		{"http://walletd:5100", "k", false, ""},
+		{"http://walletd.:5100", "k", false, ""},
+		{"https://ootle.example/rpc", "k", false, ""},
+		{"http://walletd:5100", "", true, ""},
+		{"http://10.0.0.5:5100/proxy-secret", "k", false, "10.0.0.5"},
+		{"http://[fd00::5]:5100", "k", false, "fd00::5"},
+		{"http://ootle.internal.example:5100", "k", false, "ootle.internal.example"},
+		{"http://gw:pw-secret@ootle.example:5100", "", true, "ootle.example"},
+	} {
+		cfg := base
+		cfg.OotleWalletdURL, cfg.OotleWalletdAPIKey = tc.url, tc.key
+		got := cfg.Warnings()
+		want := 0
+		if tc.noKey {
+			want++
+		}
+		if tc.transport != "" {
+			want++
+		}
+		if len(got) != want {
+			t.Errorf("%q, key %q: Warnings() = %q, want %d warning(s)", tc.url, tc.key, got, want)
+			continue
+		}
+		for _, w := range got {
+			if !strings.HasPrefix(w, "INSECURE: ") {
+				t.Errorf("%q: warning %q, want INSECURE", tc.url, w)
+			}
+			for _, secret := range []string{"proxy-secret", "pw-secret", "gw:"} {
+				if strings.Contains(w, secret) {
+					t.Errorf("%q: warning %q repeats %q", tc.url, w, secret)
+				}
+			}
+		}
+		if tc.noKey && !strings.Contains(got[0], envOotleWalletdAPIKey) {
+			t.Errorf("%q: warning %q, want it to name %s", tc.url, got[0], envOotleWalletdAPIKey)
+		}
+		if tc.transport != "" && !strings.Contains(got[len(got)-1], `"`+tc.transport+`"`) {
+			t.Errorf("%q: warning %q, want it to name the host %q", tc.url, got[len(got)-1], tc.transport)
+		}
+	}
+}

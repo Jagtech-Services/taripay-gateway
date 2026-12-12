@@ -454,3 +454,72 @@ func TestClient_ErrorsDoNotRevealTheURL(t *testing.T) {
 		}
 	}
 }
+
+// A daemon with authentication "none" hands a token to anyone who asks without
+// credentials, with any permission they ask for: AnonymousAuthAccepted tells the
+// gateway so it can warn, whether or not it has an API key itself. The probe asks
+// for nothing beyond the two read permissions the gateway uses.
+func TestClient_AnonymousAuthAccepted(t *testing.T) {
+	ctx := context.Background()
+
+	open := &fakeWalletd{t: t, results: map[string]string{"auth.request": `{"token":"anyone"}`}}
+	srv := httptest.NewServer(open)
+	accepted, err := NewClient(srv.URL, "a-real-key").AnonymousAuthAccepted(ctx)
+	srv.Close()
+	if err != nil || !accepted {
+		t.Errorf("AnonymousAuthAccepted() against a none-mode daemon = %v, %v; want true, nil", accepted, err)
+	}
+	if len(open.requests) != 1 || open.requests[0].Auth != "" || open.requests[0].Params["credentials"] != "None" {
+		t.Fatalf("probe requests = %+v, want one auth.request without credentials", open.requests)
+	}
+	perms, _ := json.Marshal(open.requests[0].Params["permissions"])
+	if string(perms) != `[{"StealthUtxos":["Read",null]},{"Accounts":["Read",null]}]` {
+		t.Errorf("probe asked for permissions %s, want only the two read permissions", perms)
+	}
+
+	refusing := &fakeWalletd{t: t} // every method answers with a JSON-RPC error
+	srv = httptest.NewServer(refusing)
+	accepted, err = NewClient(srv.URL, "").AnonymousAuthAccepted(ctx)
+	srv.Close()
+	if err != nil || accepted {
+		t.Errorf("AnonymousAuthAccepted() against a daemon that refuses = %v, %v; want false, nil", accepted, err)
+	}
+
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, "bad gateway")
+	}))
+	accepted, err = NewClient(srv.URL, "").AnonymousAuthAccepted(ctx)
+	srv.Close()
+	if err == nil || accepted {
+		t.Errorf("AnonymousAuthAccepted() against a non-JSON-RPC answer = %v, %v; want false and an error", accepted, err)
+	}
+	accepted, err = NewClient(srv.URL, "").AnonymousAuthAccepted(ctx) // closed: nothing listening
+	if err == nil || accepted {
+		t.Errorf("AnonymousAuthAccepted() with the daemon down = %v, %v; want false and an error", accepted, err)
+	}
+}
+
+// The client never follows a redirect: it would send the request (with its bearer
+// token and, for a 307 or 308, its body) on to whatever address the redirect names.
+func TestClient_DoesNotFollowRedirects(t *testing.T) {
+	landed := 0
+	landing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		landed++
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"token":"t","utxos":[]}}`)
+	}))
+	defer landing.Close()
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, landing.URL+"/json_rpc", code)
+		}))
+		_, err := NewClient(redirect.URL, "the-api-key").ListOutputs(context.Background(), NativeTariResourceAddress, "", nil)
+		redirect.Close()
+		if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("HTTP %d", code)) {
+			t.Errorf("HTTP %d: ListOutputs() error = %v, want one naming the redirect status", code, err)
+		}
+	}
+	if landed != 0 {
+		t.Errorf("%d request(s) followed a redirect, want none", landed)
+	}
+}

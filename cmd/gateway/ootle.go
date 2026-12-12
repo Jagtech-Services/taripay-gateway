@@ -277,7 +277,10 @@ func (o *ootleWallet) check(ctx context.Context) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.cached != nil && *o.cached != acct {
-		log.Printf("gateway: the Ootle wallet daemon now serves account %s (address %s) under the configured name, not %s (address %s): it is used once no open Ootle invoice was issued for another account", acct.ComponentAddress, acct.Address, o.cached.ComponentAddress, o.cached.Address)
+		// A WARNING: nobody should be changing the receiving account under a
+		// running gateway, and if somebody did, new Ootle invoices will be
+		// addressed to an account the merchant may not control.
+		log.Printf("gateway: WARNING: the Ootle wallet daemon now serves account %s (address %s) under the configured name, not %s (address %s): it is used once no open Ootle invoice was issued for another account, and new Ootle invoices are then addressed to it. If you did not change the account, stop the gateway and check the wallet daemon", acct.ComponentAddress, acct.Address, o.cached.ComponentAddress, o.cached.Address)
 	}
 	_, _, err = o.validate(ctx, acct)
 	return err
@@ -333,6 +336,31 @@ func guardOotleResolver(health ootleHealthFunc, resolve invoice.ResolveAddressFu
 	}
 }
 
+// ootleAuthProber is implemented by ootle.Client: it asks the daemon whether it
+// hands out tokens without credentials.
+type ootleAuthProber interface {
+	AnonymousAuthAccepted(ctx context.Context) (bool, error)
+}
+
+// The client main builds is always asked.
+var _ ootleAuthProber = (*ootle.Client)(nil)
+
+// warnIfOotleAuthIsOpen logs an INSECURE line when the wallet daemon hands a token
+// to a caller with no credentials (authentication "none"): it then gives anyone who
+// can reach its JSON-RPC port any permission they ask for, spending the account's
+// funds included. That holds whether or not the gateway has an API key, so the
+// daemon is asked either way (an API key does not make such a daemon ask for one).
+// A daemon that does not answer is logged as unchecked, and Ootle carries on.
+func warnIfOotleAuthIsOpen(ctx context.Context, prober ootleAuthProber) {
+	open, err := prober.AnonymousAuthAccepted(ctx)
+	switch {
+	case err != nil:
+		log.Printf("gateway: WARNING: could not check whether the Ootle wallet daemon asks for credentials: %v", err)
+	case open:
+		log.Printf("gateway: INSECURE: the Ootle wallet daemon gave the gateway a token without any credentials: its authentication is \"none\", so anyone who can reach its JSON-RPC port can get any permission they ask for, spending the Ootle account's funds included. Turn on the daemon's authentication and give the gateway a read-only API key (TARIPAY_OOTLE_WALLETD_API_KEY; see docs/DEPLOYMENT.md, \"Give the gateway a read-only API key\")")
+	}
+}
+
 // startOotle turns Ootle (layer 2) invoices on, against the wallet daemon client
 // talks to. It looks the receiving account up once, so the log says which account
 // and address payments go to; a daemon whose account is on another network than
@@ -341,7 +369,8 @@ func guardOotleResolver(health ootleHealthFunc, resolve invoice.ResolveAddressFu
 // logged, and Ootle invoices are then held open and not issued until it is put
 // right (ootleWallet.account), as are Ootle invoices issued in another resource
 // than cfg.OotleResourceAddress; layer-1 invoices carry on. It records that
-// resource on new Ootle invoices (invoice.Store's WithOotleResource), then polls
+// resource on new Ootle invoices (invoice.Store's WithOotleResource), warns if
+// the daemon hands out tokens without credentials (warnIfOotleAuthIsOpen), then polls
 // the daemon for payments every pollInterval until ctx ends, allowing listLag for the daemon
 // to list an output (main passes eventwatcher.DefaultOotleListLag), lets store
 // issue Ootle invoices only while polls are completing, and returns the check GET
@@ -360,6 +389,11 @@ func startOotle(ctx context.Context, client ootleWalletClient, cfg *config.Confi
 		log.Printf("gateway: WARNING: ootle wallet daemon not reachable yet, ootle invoices will fail until it is: %v", err)
 	default:
 		log.Printf("gateway: ootle invoices enabled: network %s, account %s, address %s, resource %s", cfg.Network, acct.ComponentAddress, acct.Address, cfg.OotleResourceAddress)
+	}
+	if prober, ok := client.(ootleAuthProber); ok {
+		probeCtx, cancel := context.WithTimeout(ctx, ootleCallTimeout)
+		warnIfOotleAuthIsOpen(probeCtx, prober)
+		cancel()
 	}
 
 	store.WithOotleResource(cfg.OotleResourceAddress)
