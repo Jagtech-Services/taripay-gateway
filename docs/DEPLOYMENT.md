@@ -12,9 +12,11 @@ Know the status of what you are deploying:
 - No container image of the gateway has been published yet. The example builds the
   image from this repository.
 - Where this guide says a payment, a wallet or an outage was **tested**, it was observed
-  on the Esmeralda test network on 2026-12-11 and 2026-12-12. The example Compose file
-  was checked separately, without wallets. Nothing was tested on mainnet.
-  [What was tested](#what-was-tested) lists all of it in one place.
+  on the Esmeralda test network on 2026-12-11 and 2026-12-12, with builds of the
+  gateway from shortly before the version this guide describes. The example Compose
+  file was checked separately, with a wallet but without a network to sync from.
+  Nothing was tested on mainnet. [What was tested](#what-was-tested) lists all of it
+  in one place, and says which build each result comes from.
 - Rehearse your own deployment on a test network before you take real payments.
 
 Contents:
@@ -114,6 +116,8 @@ The README describes the [invoice API](../README.md#invoice-api) and the
 - A store that can reach `https://pay.example.com`, and that has an HTTPS address where
   it receives webhooks. The gateway must be able to reach that address.
 - Outbound internet access for the wallets, so they can reach the Tari networks.
+- `minotari_console_wallet` 6.3.0 or later, the first version that can limit its gRPC
+  port to the methods the gateway uses. See [Step 3](#step-3-the-layer-1-wallet).
 - A clock kept in sync (NTP). Invoice expiry is decided by the clock.
 - For each wallet: its seed words and its password, stored somewhere safe and offline.
 - A second wallet with a small balance on the same network, to make test payments.
@@ -600,7 +604,8 @@ To change the wallet gRPC password later, repeat steps 1, 3 and 4 without
 
 These commands were rehearsed on 2026-12-12 with the example's compose file, the
 image above and a new wallet with no internet access. With the settings above, the
-gateway answered all eight methods and started. The same image and settings were
+wallet answered all eight of the gateway's methods, and the gateway started. The same
+image and settings were
 used, with a wallet on Esmeralda, in the tests listed under
 [What was tested](#what-was-tested).
 
@@ -749,8 +754,9 @@ and looks like this. Its shape was checked against the daemon's source code on
   (`127.0.0.1:5100:5100`), which you could reach through an SSH tunnel. That was not
   tested here either. Remove such an entry again once the key exists. Never publish
   the port on a public address, and never while authentication is `none`.
-- If you give the key an expiry date, the gateway stops seeing Ootle payments when it
-  expires, until you replace the key.
+- If you give the key an expiry date, then from that date until you replace the key the
+  gateway sees no Ootle payments, holds Ootle invoices past their deadline open, and
+  issues no new Ootle invoices (see [Held invoices](#held-invoices)).
 - To replace a key, create a new one, put it in `.env`, run `docker compose up -d`, and
   then revoke the old one in the daemon.
 
@@ -1642,11 +1648,19 @@ certificate, and replace `wallet_ca.pem` next to `compose.yml`.
 
 Wallets:
 
-- [ ] The layer-1 wallet image is the build for the network you take payments on,
-      `TARI_NETWORK` agrees with it, and the wallet reports itself online.
-- [ ] If you take Ootle payments: the daemon is on the right network, the image is
-      pinned by digest, its authentication is `webauthn`, and the gateway uses a
-      read-only API key.
+- [ ] The layer-1 wallet image is the build for the network you take payments on, at
+      version 6.3.0 or later, `TARI_NETWORK` agrees with it, `TARIPAY_NETWORK` names
+      the same network, and the wallet reports itself online.
+- [ ] The layer-1 wallet is locked down as in [Step 3](#step-3-the-layer-1-wallet):
+      `grpc_authentication` with a password of at least 32 characters,
+      `grpc_tls_enabled = true`, and a `grpc_server_allow_methods` list that you have
+      read back and that holds exactly the eight methods.
+- [ ] `wallet_ca.pem` next to `compose.yml` is the wallet's CA certificate and nothing
+      else, `server.key` has never left the wallet's volume, and `wallet-config.toml`
+      is deleted or kept with your other secrets.
+- [ ] If you take Ootle payments: the daemon is on the network in `TARIPAY_NETWORK`,
+      the image is pinned by digest, its authentication is `webauthn`, and the gateway
+      uses a read-only API key.
 - [ ] Seed words and passwords of every wallet are stored offline, and you have tried a
       restore on a test network.
 - [ ] No wallet port is published. `docker compose ps` shows a host port for the
@@ -1654,26 +1668,32 @@ Wallets:
 
 Gateway:
 
-- [ ] Every secret was generated for production and is not shared with a test
-      deployment.
+- [ ] Every secret was generated for production with `openssl rand -hex 32` and is not
+      shared with a test deployment.
 - [ ] `.env`, `wallet.env` and `walletd.env` are readable only by you, sit outside the
       repository checkout, and are not committed anywhere.
 - [ ] No secret is passed as a command-line flag, including `-admin-auth-token`.
-- [ ] The startup log shows no `WARNING`, the confirmation depth you expect, and
-      `ootle invoices enabled` if you take Ootle payments.
-- [ ] `GET /health` answers `200` and reports the version you intended to deploy.
+- [ ] The startup log's configuration line shows the values you intended: the
+      network, the confirmation depth, the invoice lifetime, the grace period, the
+      webhook address, and `set` for every secret.
+- [ ] The startup log shows `layer-1 wallet answered every gRPC method the gateway uses`,
+      `layer-1 wallet is on <your network>`, `ootle invoices enabled: network <your network>, ...`
+      if you take Ootle payments, and no line with `WARNING` or `INSECURE`.
+- [ ] `GET /health` answers `200`, every field in it is `true`, and it reports the
+      version you intended to deploy.
 - [ ] You have reviewed the confirmation depth, the invoice lifetime and the grace
-      period. With the defaults a payment must be seen within 30 minutes, and a
-      payment seen in time has until 60 minutes after that deadline to reach 10
-      confirmations. On layer 1 a payment is seen only once it is mined, so the store
-      tells customers to pay well before the deadline.
+      period, and the provisional values listed under [Known limits](#known-limits).
+      With the defaults a payment must be made within 30 minutes (on layer 1: mined),
+      and a payment made in time has until 60 minutes after that deadline to reach 10
+      confirmations.
 
 Network:
 
 - [ ] `docker version --format '{{.Server.Version}}'` prints 28.0.1 or later. See
       [Why the Docker Engine version matters](#why-the-docker-engine-version-matters).
 - [ ] The reverse proxy has a valid certificate, forwards only `/invoice` and
-      `/invoice/*`, and the store and the checkout pages use its `https://` address.
+      `/invoice/*`, sets `X-Forwarded-For`, and the store and the checkout pages use
+      its `https://` address.
 - [ ] From outside, `https://pay.example.com/admin` and
       `https://pay.example.com/health` answer `404`.
 - [ ] From outside, port 8090 on the server's public address does not connect.
@@ -1683,23 +1703,30 @@ Store:
 
 - [ ] The store has the API token and the webhook secret, verifies every webhook's
       signature, and ignores a `delivery_id` it has already handled.
-- [ ] The webhook address uses `https://` and answers a `POST` directly with a `2xx`,
-      without a redirect.
+- [ ] The webhook address is a full `https://` address and answers a `POST` directly
+      with a `2xx`, without a redirect.
+- [ ] The store handles a `pending` invoice past its `expires_at`: `POST /invoice` for
+      its order answers `409` with `"reason": "overdue"`, and the store does not bill
+      the order again until the invoice has closed.
+- [ ] The store never releases goods on `amount_seen_utari`, only on the status
+      `confirmed`.
 - [ ] On each network you accept, a small real payment went all the way: invoice
       created, paid, `seen`, `confirmed`, and the webhooks show as delivered in the
       admin UI.
-- [ ] You have also tried a payment that is too small and an invoice that expires, and
-      the store handled both.
+- [ ] You have also tried a payment that is too small and an invoice that expires
+      unpaid, and the store handled both. You know how long the expiry took.
 
 Operations:
 
 - [ ] A database backup runs on a schedule, is copied off the server, and you have
       rehearsed a restore.
-- [ ] Something alerts you when `GET /health` fails, when a webhook stays `failed`, and
-      when the log lines listed under [What to watch](#what-to-watch) appear.
+- [ ] Something alerts you when `GET /health` fails (and says which field), when a
+      webhook is abandoned, and when the log lines listed under
+      [What to watch](#what-to-watch) appear.
 - [ ] The server's clock is synchronised.
-- [ ] Whoever handles an outage knows to restart the gateway after any Postgres outage.
-      See [When a piece stops](#when-a-piece-stops).
+- [ ] Whoever handles an outage knows that held invoices are expected while a wallet
+      is down, that the fix is to restore what changed, and never to cancel held
+      invoices to clear an error. See [Held invoices](#held-invoices).
 - [ ] You have rehearsed an upgrade, and going back from one, on your test deployment.
 - [ ] Someone is responsible for payments that arrive late, twice or in excess.
       Refunds are made by hand from the wallet.
@@ -1715,18 +1742,21 @@ Payments and accounting:
 - A change in the chain after a payment was confirmed (a reorganisation) is logged but
   not handled. The payment stays confirmed in the ledger.
 - Payments are only as visible as the wallet. While a wallet is down or behind, nothing
-  is detected, and an invoice whose deadline passes in that time is closed as expired.
-- An invoice's deadline is for a payment to be seen, not sent. On layer 1 that means
-  mined, so a payment sent shortly before the deadline can be reported as
-  `payment.late`. See [When a payment is on time](#when-a-payment-is-on-time).
-- A layer-1 payment that the wallet reports while Postgres is down is not retried. It
-  is recorded only at the wallet's next report for it, or when the gateway next
-  connects to the wallet. Restart the gateway after every Postgres outage. See
-  [When a piece stops](#when-a-piece-stops).
-- A layer-1 payment for an invoice that was already closed (paid, expired or
-  cancelled) is only reliably noticed while the gateway is running. If it arrives while
-  the gateway is stopped, it is recorded only if the wallet reports a further change to
-  it after the restart. The money is in the wallet either way.
+  is detected, and invoices past their deadline are held for as long as that lasts. The
+  store cannot bill those orders again until the wallet is back.
+- On layer 1 an invoice's deadline is for the payment to be mined, so a payment sent
+  shortly before the deadline can be reported as `payment.late`. See
+  [When a payment is on time](#when-a-payment-is-on-time).
+- The layer-1 expiry check cannot tell a wallet catching up slower than about 10 blocks
+  per check from one at the chain's tip, nor a base node following a fork that still
+  makes blocks from a healthy one. The README describes this under
+  [Invoice lifecycle and webhook events](../README.md#invoice-lifecycle-and-webhook-events).
+- On a healthy chain, two long gaps between blocks in a row can turn `wallet_checked`
+  `false` for a few minutes. The README puts this at about once in 30 to 40 years on
+  mainnet, and from about once a week to a couple of times a day on a test network.
+- A layer-1 payment to an invoice that closed more than 24 hours earlier is only
+  noticed if it arrives while the gateway is connected to the wallet's event stream.
+  The money is in the wallet either way.
 
 Ootle:
 
@@ -1737,98 +1767,114 @@ Ootle:
 - Only payments that carry the invoice's tag are matched, and the wallet daemon does
   not report when a payment arrived. The README lists these limits under
   [Ootle (layer 2) invoices](../README.md#ootle-layer-2-invoices).
-- `GET /health` does not cover the Ootle wallet daemon.
+- Because of that, a payment made a little after the deadline, or during an outage
+  that began before it, can count as on time. The time the ledger records for a
+  payment found after an outage or a restart is the earliest it can have been made,
+  and can be earlier than the invoice's creation.
 
 Webhooks:
 
 - Webhooks go to one address.
-- A failed attempt is not written to the log, and the dashboard lists only the 20 most
-  recent deliveries.
-- Automatic retries stop when a webhook is 24 hours old, also when the gateway itself
-  was stopped for that long.
+- Automatic retries stop when a webhook is 24 hours old or has been tried 40 times,
+  also when the gateway itself was stopped for that long. An abandoned webhook needs a
+  person.
 
 Operations:
 
 - There is no metrics endpoint.
 - A layer-1 wallet is always required. A gateway for Ootle payments only would report
   itself as unavailable.
-- The gateway connects to the layer-1 wallet without TLS and without credentials, and
-  has no setting for either.
-- The gateway has no TLS, no rate limiting, no request log and no CORS headers of its
-  own. The reverse proxy has to provide them.
+- The startup check confirms that the wallet allows the eight methods the gateway uses.
+  It cannot tell whether the wallet refuses the others.
+- The gateway has no TLS, no rate limiting, no CORS headers and no request log of its
+  own (it logs only refused requests). The reverse proxy has to provide them.
 - One gateway per database. Running several for load or failover is not supported.
 - Migrations only go forward, and an older gateway does not detect a newer database.
-- Several timings are fixed in the program and cannot be configured: the webhook retry
-  schedule, the 30-second re-check of payments waiting for confirmations, the 60-second
-  check for expired invoices, and the time limits on wallet calls and on the health
-  check. The code marks all of them as provisional values that the project owner has
-  not yet approved.
+- Several values are fixed in the program and cannot be configured: the webhook retry
+  schedule; the 30-second re-check of payments waiting for confirmations; the
+  60-second expiry sweep; the two-minute wallet check; the 30-minute, 24-hour look-back
+  over closed invoices; the expiry rule's one-minute margin, two-minute recovery time,
+  20-minute stuck limit and 10-block catch-up allowance; the 40-minute `wallet_checked`
+  limit; Ootle's two-minute allowance for the daemon's scan; the 3-second health
+  checks; the 10-minute repeat of failing checks in the log; the one-second limit on
+  refused-request lines; and the 32-character secret minimum. The code marks all of
+  them, and the `mainnet` default network, as provisional values that the project
+  owner has not yet approved.
 
 ## What was tested
 
 ### Payments and outages on Esmeralda
 
 Everything in this table was observed on the **Esmeralda test network on 2026-12-11 and
-2026-12-12**.
+2026-12-12**. Up to 2026-12-11 the gateway was an earlier build. The results of
+2026-12-12 come from three builds made during the work this guide describes:
+
+- **A**, before the wallet credentials and the fixed expiry rules;
+- **B**, build A with wallet credentials, TLS and the method check added;
+- **C**, the expiry rules after their review, without the wallet credentials.
+
+Fixes made after build C (among them the seeding of `ootle_poll_state` by migration
+`0009`), and the wallet credentials combined with them, were not run on a live
+network.
 
 | Area | Result |
 |---|---|
-| Layer-1 wallet | `quay.io/tarilabs/minotari_console_wallet:v6.3.0-pre.8-esme`, started with `--non-interactive-mode --grpc-enabled --grpc-address /ip4/0.0.0.0/tcp/18143`, with `MINOTARI_WALLET_PASSWORD` and `TARI_NETWORK` set and its data under `/var/tari`. Its gRPC port had no authentication. |
-| Layer-1 payment | Seen within about 40 seconds. Confirmed at exactly 10 confirmations, roughly 8 to 9 minutes after it was sent. |
-| Layer-1 wallet outage | With the wallet stopped while a payment was mined, the gateway recorded the payment about 70 seconds after the wallet came back, dated at the block's time, and confirmed it at depth. |
-| Outages under a running gateway | Postgres, the layer-1 wallet and the Ootle wallet daemon were each stopped and restarted. The gateway recovered each time without a restart. `GET /health` answered `503` during the layer-1 wallet and Postgres outages. |
-| Webhook receiver outage | Deliveries were retried with backoff. Once the receiver was back they arrived in order, with valid signatures. |
+| Layer-1 wallet | `quay.io/tarilabs/minotari_console_wallet:v6.3.0-pre.8-esme`, started with `--non-interactive-mode --grpc-enabled --grpc-address /ip4/0.0.0.0/tcp/18143`, with `MINOTARI_WALLET_PASSWORD` and `TARI_NETWORK` set and its data under `/var/tari`. From build B on, locked down with `grpc_authentication`, the README's eight methods and TLS from `create-tls-certs`. |
+| Layer-1 payment | Seen within about 40 seconds. Confirmed at exactly 10 confirmations, roughly 7 to 9 minutes after it was sent. |
+| Wallet lock-down (B) | Without credentials, with a wrong password, with `get_balance` missing from the method list, with a CA from elsewhere, with a server name the certificate does not carry, and with a CA file holding a private key, the gateway refused to start, naming what to fix. Without TLS against a wallet serving TLS, it started with a warning. Locked down, a payment was seen and confirmed and both webhooks delivered. With the gateway's own valid credentials, `Transfer`, `CoinSplit` and `GetVersion` were refused with `PermissionDenied`; build A, which sends no credentials, got `Unauthenticated` on every call. |
+| Layer-1 wallet outage across the deadline (A and C) | The wallet was stopped and a payment mined while it was down; the invoices' deadline passed during the outage. Nothing expired while it was down, and `GET /health` answered `503`. Afterwards the payment was recorded with its block's time, before the deadline, and confirmed, with no `payment.late`. The unpaid invoice expired after the wallet came back: 4 minutes 46 seconds after (A), 574 seconds after (C). With build C the log summarised the outage instead of repeating it, and said when expiry resumed. |
+| Unpaid layer-1 invoice (C) | Expired 393 and 449 seconds after its deadline. |
+| Overdue order (C) | `POST /invoice` for an order whose invoice was past `expires_at` but not closed answered `409` for a different amount and for the identical body, with the invoice. Once it expired, the same request got `201` and a new invoice. |
+| Ootle daemon outage across the deadline (A) | A payment was sent as the daemon stopped. `ootle_connected` turned `false` about 1 minute 45 seconds after the last complete poll, and an Ootle invoice requested meanwhile got `502`. Nothing expired during the outage. Once the daemon was back, the payment was confirmed, dated before the deadline, with no `payment.late`; the unpaid invoice expired within about a minute and a half. |
+| Ootle payment while the gateway was stopped (C) | The gateway was started again three minutes after the invoice's deadline. The payment was confirmed as on time, with no `payment.late` and no `invoice.expired`. Its recorded first-seen time was earlier than the invoice's creation. |
+| Gateway killed (B) | Killed with `SIGKILL` while a payment was waiting for confirmations, and started 4.5 minutes later. The payment was confirmed at depth, and the store got exactly one `payment.seen` and one `payment.confirmed`. |
+| Webhook receiver outage (B) | Deliveries were retried with backoff. The later webhook for the same invoice waited behind the earlier one. Once the receiver was back they arrived in order, with valid signatures. |
+| Load (A) | 60 concurrent layer-1 invoices and 30 concurrent Ootle invoices: all created, the slowest in 20 milliseconds. 20 concurrent identical requests for one order: one `201` and 19 `200`, one invoice. 20 concurrent requests for one order with different amounts: one `201` and 19 `409`. 20 invoices paid in one transfer: all confirmed in about 7 minutes, with one `payment.seen` and one `payment.confirmed` each. |
+| Upgrade (C) | Migrations `0008` to `0010` were applied at startup to a test database of 118 invoices without errors, and `GET /health` answered `200` with the new `wallet_checked` field. |
+| Outages under a running gateway (2026-12-11) | Postgres, the layer-1 wallet and the Ootle wallet daemon were each stopped and restarted. The gateway recovered each time without a restart. |
 | Ootle wallet daemon | `ghcr.io/tari-project/ootle-walletd:development`, reporting version 0.57.0, JSON-RPC on port 5100, data under `/data`, with authentication `none`. A host name missing from `OOTLE_WALLETD_ALLOWED_HOSTS` got `421` on every call. |
 | Ootle API key | A key with `stealth_utxos:read` and `accounts:read` let the gateway read the account and its payments and confirm a payment. A transfer with that key was refused. An invalid key was refused. |
 | Ootle payment timing | Confirmed 40 to 70 seconds after being sent. |
-| Ootle payment cases | An exact payment. A part payment followed by a top-up. An overpayment. A payment with the sender's address attached. A payment to a cancelled invoice, reported as late. A payment that arrived while the gateway was stopped: picked up at startup, recorded once, one webhook. The merchant spending received funds: no effect on recorded totals, no extra webhooks. |
+| Ootle payment cases (2026-12-11) | An exact payment. A part payment followed by a top-up. An overpayment. A payment with the sender's address attached. A payment to a cancelled invoice, reported as late. A payment that arrived while the gateway was stopped: picked up at startup, recorded once, one webhook. The merchant spending received funds: no effect on recorded totals, no extra webhooks. |
 | Ootle payer fee | A transfer needed a fee of about 0.016 tXTM. A wallet with a lower fee limit had its payment rejected. |
 
 ### The example Compose file
 
-On 2026-12-12 (UTC) the example Compose file was started on a single machine (Docker
-Engine 29.6.1, Docker Compose v5.3.0) as Steps 1, 2 and 5 describe: in its own
-directory with the build context set to the checkout, every secret in `.env` set, and
-a webhook address where nothing listens. The wallet services stayed commented out, so
-no wallet ran in this stack. Only the published host port was changed, to avoid a clash
-on that machine. Observed:
+On 2026-12-12 (UTC), on a single machine with Docker Engine 29.6.1 and Docker Compose
+v5.3.0:
 
-- The image built, and the gateway started as a non-root user with the `read_only`,
-  `cap_drop` and `no-new-privileges` options. It applied its seven migrations to the
-  empty database and logged no `WARNING`.
-- With no wallet, `GET /health` answered `503` with `"wallet_connected":false` and
-  `"db_connected":true`. After about a minute and a half Docker reported the gateway as
-  `unhealthy`, and did not restart it.
-- `POST /invoice` without the API token got `401`. With the token, read from `.env` by
-  the command in Step 5, it passed the token check and got `502` with a
-  `correlation_id`, because there was no wallet to supply an address. The same ID was
-  in the gateway's log. A request for `"chain": "ootle"` got `400`, because Ootle was
-  not set up.
-- The admin UI answered `401` without the token, and `200` with the token sent as a
-  Basic password or as a bearer token.
-- An invoice written straight into the database with a deadline in the past was closed
-  as `expired` by the gateway within a minute. Its webhook to the address where nothing
-  listens was marked `failed`. The query and the re-send command under
-  [Failed and abandoned webhooks](#failed-and-abandoned-webhooks) worked.
-- The backup and restore commands under [Backups](#backups) worked: an invoice created
-  after the backup was gone after the restore, and the gateway started normally on the
-  restored database. Restoring on a new, empty database volume worked too.
-- The backup command in [Upgrading](#upgrading) and the steps in
-  [Going back](#going-back) were tried against a newer version simulated by hand: a
-  table that references `invoices`, recorded as an eighth migration, and an invoice
-  added after the backup. The restore command from [Backups](#backups) refused to
-  restore over it and changed nothing. The going-back steps restored the backup
-  exactly: the extra table, its migration record and the later invoice were gone, and
-  the gateway started normally. No real older version of the gateway was involved.
-- `docker compose config` stops with `required variable POSTGRES_PASSWORD is missing a
-  value` when there is no `.env`. With both wallet services uncommented, the file still
-  passes `docker compose config`.
+- `docker compose config` passes with only `POSTGRES_PASSWORD` set, and with both
+  wallet services uncommented. Without it, it stops with
+  `required variable POSTGRES_PASSWORD is missing a value`.
+- The commands in [Lock the wallet's gRPC port down](#lock-the-wallets-grpc-port-down)
+  were rehearsed with the example file, the wallet service uncommented and the image
+  it names, in a project of its own. An extra Compose file cut the wallet off from the
+  internet, so it never synced, and replaced the gateway's image, which cannot be
+  built without downloads, with the same gateway code built for Linux and run in a
+  stock image as a non-root user with the example's `read_only`, `cap_drop` and
+  `no-new-privileges` options. Every command worked as written. The gateway logged
+  `layer-1 wallet answered every gRPC method the gateway uses` and
+  `layer-1 wallet is on esmeralda`, applied its migrations to the empty database, and
+  answered `GET /health` with `503`, `"wallet_connected":false` (the wallet had no
+  network) and `"db_connected":true`.
+- Without `wallet_ca.pem`, Docker refused to create a container with the example's
+  mount (`bind source path does not exist`) and created nothing on the host. That
+  machine was a Mac, whose Docker showed the container a host file of mode `600` as
+  readable too, so the need for `chmod 644 wallet_ca.pem` on Linux was not tested.
 
-No wallet and no payment were part of this check. The wallets in
-[Payments and outages on Esmeralda](#payments-and-outages-on-esmeralda) ran as separate
-containers, not from the example Compose file. The layer-1 wallet had the image,
-arguments and environment variables shown in Step 3. The Ootle wallet daemon had the
-image shown in Step 4, but ran with authentication `none`.
+Earlier the same day, with the previous version of the gateway and of the example file
+(no wallet, no `wallet_ca.pem`), the image was built and the gateway ran as a non-root
+user with those options. `POST /invoice` without the API token got `401`, and the admin
+UI answered `401` without its token and `200` with it. The backup and restore commands
+under [Backups](#backups) and the steps in [Going back](#going-back) worked, the
+latter against a newer database simulated by hand. The commands in those sections have
+not changed since.
+
+Separately, on 2026-12-12, the version on `main` at commit `29c75b7` and the version
+this guide describes were started in turn against one test database, with no wallet
+reachable: the newer version applied migrations `0008` to `0010` and seeded
+`ootle_poll_state`, the older one then ran on the migrated database as described under
+[Going back](#going-back), and the newer one started again on it.
 
 ### Not tested
 
@@ -1837,18 +1883,16 @@ projects' own documentation and source code as they were on 2026-12-11 (Tari at 
 `v6.3.0-pre.8`, Tari Ootle's `development` branch at commit `1413d2a`):
 
 - Anything on mainnet. The 20-minute figure for 10 confirmations follows from mainnet's
-  two-minute target block time.
+  two-minute target block time, and the expiry timings from the README's analysis.
 - The nginx example.
-- The wallet services of the example Compose file.
+- The gateway image built from this version, and the example's wallet services syncing
+  with a network.
 - An Ootle wallet daemon with authentication `webauthn`: signing in to it to create the
   API key, and the gateway reading it with that key.
 - Backing up and restoring a wallet's seed words.
-- What happens to a payment whose invoice expired while the layer-1 wallet was down,
-  what happens to payments after an older database backup is restored, and how layer-1
-  payments are caught up after the gateway itself was stopped.
-- What happens to a layer-1 payment that the wallet reports while Postgres is down,
-  and when a layer-1 payment sent shortly before an invoice's deadline is reported as
-  late.
+- What happens to layer-1 payments that the wallet reports while Postgres is down, and
+  to payments after an older database backup is restored.
+- Deleting `ootle_poll_state` before upgrading again after going back.
 
 What [Why the Docker Engine version matters](#why-the-docker-engine-version-matters)
 says about engines older than 28.0 comes from Docker's own announcement of Docker
