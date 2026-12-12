@@ -40,15 +40,22 @@ type OotlePoller struct {
 	// heldBack remembers, per output ID, the date the poll that first saw an output
 	// gave it, for an output held back because its invoice was waiting for a wallet
 	// check (errHeldForWallet). Later polls date it the same way, not as an output
-	// they have just found: on the first poll after the gateway starts, dated now,
-	// it would otherwise be re-dated the list lag before that poll by the next one,
-	// which could turn a late payment into an on-time one.
+	// they have just found: the poll that counts and releases the invoice moves the
+	// date new outputs get later, and the output had been listed before that.
 	heldBack map[string]time.Time
-	// lastComplete is when the pass new outputs are dated by started: the last
-	// pass that listed and recorded every output and counted (see Poll), or until
-	// one has counted, the first such pass since the gateway started; zero before
-	// that.
+	// lastComplete is when the pass new outputs are dated by started (see Poll): the
+	// last pass that listed and recorded every output and counted, in this run of
+	// the gateway or (stored in the database) an earlier one; until one has, the
+	// first pass since the gateway started that listed the wallet's outputs; zero
+	// before that.
 	lastComplete time.Time
+	// loaded reports that the start of the last counted pass of an earlier run has
+	// been read from the database; fromEarlierRun, that lastComplete is still that
+	// value (for the log).
+	loaded, fromEarlierRun bool
+	// completedBefore reports that a pass has completed since the gateway started
+	// (for the log).
+	completedBefore bool
 	// answeringSince is when the first pass of the current run of passes in which
 	// the daemon answered started; zero after a pass in which it did not.
 	answeringSince time.Time
@@ -105,19 +112,32 @@ func ootleOutputStatus(o ootle.Output) string {
 // no earlier than the list lag before that pass started, and it is dated then, the
 // earliest it can have committed: a payment made before an invoice's deadline is
 // not turned into a late one because polls were failing, or because the daemon
-// had not scanned it yet. On the first pass after the gateway starts there is no
-// earlier pass, and new outputs are dated now.
+// had not scanned it yet. The start of the last pass that counted is kept in the
+// database (invoice.Store's SetLastCountedOotlePoll), so the same holds across a
+// restart of the gateway: the payer gets the benefit of the doubt for the length
+// of the downtime, as for an outage of the daemon. A pass whose start cannot be
+// stored does not count.
+//
+// With no pass that counted to go by (the first run of the gateway with Ootle on,
+// or the first after an upgrade from a version that did not store it), new outputs
+// are dated the list lag before the first pass since the gateway started that
+// listed the wallet's outputs, the date the next pass would give an output it found
+// for the first time. An output the first pass lists may have committed long
+// before; dating it by that pass's start instead would date a payer whose output
+// the daemon had already listed later than one whose output it lists next.
 //
 // A list that fails may mean the daemon was restarted, and a restarted daemon
 // answers before it has finished scanning for outputs it missed. So after a pass
 // in which the list failed, complete passes count (move the date new outputs get,
 // and count as a look at the wallet for the expiry sweep) only once the daemon has
 // answered for the list lag. The same holds when the gateway starts, since the
-// daemon may have started with it (a host restart). Until a pass has counted
-// since then, new outputs are dated by the first complete pass: not necessarily
-// the earliest they can have committed if the daemon had only just started, but
-// never later than when they are first seen.
+// daemon may have started with it (a host restart).
 func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
+	if !p.loaded {
+		if err := p.loadLastCounted(ctx); err != nil {
+			return 0, err
+		}
+	}
 	start := time.Now()
 	lag := p.watcher.OotleListLag()
 	outputs, err := p.list(ctx)
@@ -128,11 +148,11 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 	if p.answeringSince.IsZero() {
 		p.answeringSince = start
 	}
-
-	observedAt := p.lastComplete
-	if !observedAt.IsZero() {
-		observedAt = observedAt.Add(-lag)
+	if p.lastComplete.IsZero() {
+		p.lastComplete = start
 	}
+
+	observedAt := p.lastComplete.Add(-lag)
 	applied, failed := 0, 0
 	var firstFailure error
 	for _, o := range outputs {
@@ -160,11 +180,8 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 			// Late on an invoice expiry is holding: left (uncached) for a
 			// poll after the invoice has been decided. Not a failure, or the
 			// poll that decides it could never complete. It keeps the date
-			// this poll gave it (zero: now).
+			// this poll gave it.
 			if !heldBack {
-				if dated.IsZero() {
-					dated = time.Now()
-				}
 				p.heldBack[o.ID] = dated
 			}
 			continue
@@ -196,6 +213,11 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 		return applied, fmt.Errorf("eventwatcher: poll ootle: %d output(s) could not be recorded and will be retried on the next poll (first: %w)", failed, firstFailure)
 	}
 	counts := start.Sub(p.answeringSince) >= lag
+	if counts {
+		if err := p.storeCounted(ctx, start); err != nil {
+			return applied, err
+		}
+	}
 	p.watcher.noteOotlePoll(start, time.Now(), counts)
 	switch {
 	case counts:
@@ -203,17 +225,51 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 			p.recovering = false
 			log.Printf("eventwatcher: poll ootle: the wallet daemon has answered for %s; Ootle polls count", lag)
 		}
-		p.lastComplete = start
+		if start.After(p.lastComplete) {
+			p.lastComplete, p.fromEarlierRun = start, false
+		}
 	case p.recovering:
-	case p.lastComplete.IsZero():
+	case !p.completedBefore:
 		p.recovering = true
-		p.lastComplete = start
-		log.Printf("eventwatcher: poll ootle: the wallet daemon answers, but may have started with the gateway and still be scanning for outputs: until it has answered for %s, Ootle invoices past their deadline stay open, and new outputs are dated by this poll", lag)
+		datedBy := "the first poll since the gateway started"
+		if p.fromEarlierRun {
+			datedBy = "the last poll that counted before the gateway started"
+		}
+		log.Printf("eventwatcher: poll ootle: the wallet daemon answers, but may have started with the gateway and still be scanning for outputs: until it has answered for %s, Ootle invoices past their deadline stay open, and new outputs are dated by %s (started %s)", lag, datedBy, p.lastComplete.UTC().Format(time.RFC3339))
 	default:
 		p.recovering = true
 		log.Printf("eventwatcher: poll ootle: the wallet daemon answers again, but may still be scanning for outputs it missed: until it has answered for %s, Ootle invoices past their deadline stay open, and new outputs are dated by the last poll that counted (started %s)", lag, p.lastComplete.UTC().Format(time.RFC3339))
 	}
+	p.completedBefore = true
 	return applied, nil
+}
+
+// loadLastCounted reads the start of the last pass that counted in an earlier run
+// of the gateway, if one was stored, as the time new outputs are dated by. A
+// watcher without an invoice store (tests of the poller's own logic) has none.
+func (p *OotlePoller) loadLastCounted(ctx context.Context) error {
+	if store := p.watcher.invoiceStore; store != nil {
+		at, err := store.LastCountedOotlePoll(ctx)
+		if err != nil {
+			return fmt.Errorf("eventwatcher: poll ootle: %w", err)
+		}
+		if !at.IsZero() {
+			p.lastComplete, p.fromEarlierRun = at, true
+		}
+	}
+	p.loaded = true
+	return nil
+}
+
+// storeCounted stores start as the start of the last pass that counted, so a later
+// run of the gateway dates new outputs by it.
+func (p *OotlePoller) storeCounted(ctx context.Context, start time.Time) error {
+	if store := p.watcher.invoiceStore; store != nil {
+		if err := store.SetLastCountedOotlePoll(ctx, start); err != nil {
+			return fmt.Errorf("eventwatcher: poll ootle: the poll is complete but does not count, as when it started could not be stored: %w", err)
+		}
+	}
+	return nil
 }
 
 // neverRecordable reports whether err, from recording one output, will recur however

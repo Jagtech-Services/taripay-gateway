@@ -35,7 +35,7 @@ func setupStore(t *testing.T, resolveAddress ResolveAddressFunc) *Store {
 	t.Cleanup(pool.Close)
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices, ootle_poll_state CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {
@@ -1114,5 +1114,24 @@ func TestListClosedPaymentIDsSince_KeysOnTheLaterOfDeadlineAndClose(t *testing.T
 		if got[i] != want[i] {
 			t.Fatalf("ListClosedPaymentIDsSince() = %v, want %v (cancelled-early, closed-before-closed-at, held-then-expired)", got, want)
 		}
+	}
+}
+
+// The start of the last counted Ootle poll is kept across restarts: none until one
+// is stored, then the latest stored, never an earlier one.
+func TestLastCountedOotlePoll(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+	if got, err := s.LastCountedOotlePoll(ctx); err != nil || !got.IsZero() {
+		t.Fatalf("LastCountedOotlePoll() before any is stored = %v, %v; want the zero time", got, err)
+	}
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	for _, at := range []time.Time{t0, t0.Add(time.Minute), t0.Add(30 * time.Second)} {
+		if err := s.SetLastCountedOotlePoll(ctx, at); err != nil {
+			t.Fatalf("SetLastCountedOotlePoll(%v) error = %v", at, err)
+		}
+	}
+	if got, err := s.LastCountedOotlePoll(ctx); err != nil || !got.Equal(t0.Add(time.Minute)) {
+		t.Errorf("LastCountedOotlePoll() = %v, %v; want %v (the latest stored)", got, err, t0.Add(time.Minute))
 	}
 }
