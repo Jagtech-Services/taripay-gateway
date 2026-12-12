@@ -1,0 +1,88 @@
+name: Release Please
+
+# Turns the Conventional Commits on main into releases. On every push to main,
+# Release Please does one of two things:
+#
+# 1. If a release pull request has been merged and not released yet, it creates
+#    the version tag (for example v0.1.0) and the GitHub release. The
+#    publish-image job below then builds and publishes the container image for
+#    that tag.
+# 2. Otherwise it opens the release pull request, or brings the open one up to
+#    date. That pull request holds the next version number and the changelog.
+#
+# The settings are in release-please-config.json, and the last released version
+# is recorded in .release-please-manifest.json. docs/RELEASING.md describes the
+# whole process and the repository settings it depends on; in particular,
+# Release Please cannot open its pull request until the repository allows
+# GitHub Actions to create pull requests.
+on:
+  push:
+    branches: [main]
+
+# Least privilege: without a permissions block, GITHUB_TOKEN gets whatever the
+# repository's default is, which may be read/write. Jobs only read the repository
+# unless they say otherwise; each job below lists what it needs on top of that.
+permissions:
+  contents: read
+
+jobs:
+  release-please:
+    # A fork that keeps its main branch in step with this repository should not
+    # open release pull requests or create releases of its own.
+    if: ${{ !github.event.repository.fork }}
+    runs-on: ubuntu-latest
+
+    # contents: write       push the release pull request's branch, create the
+    #                       tag and the GitHub release.
+    # pull-requests: write  open and update the release pull request.
+    # issues: write         create and apply the "autorelease: pending" and
+    #                       "autorelease: tagged" labels Release Please uses to
+    #                       track the release pull request. Labels belong to the
+    #                       issues API.
+    # These are the three permissions the action's own documentation asks for.
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+
+    # One Release Please run at a time. Two pushes to main in quick succession
+    # would otherwise race to update the same pull request or to create the same
+    # release. A waiting run that a newer push replaces is not lost: Release
+    # Please always works from the current state of main and of the release pull
+    # request, not from the push that started it.
+    concurrency:
+      group: release-please
+      cancel-in-progress: false
+
+    # release_created is "true" only in the run that created a release.
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+
+    steps:
+      # Pinned to the full commit SHA of the release named in the comment, so a
+      # moved or re-pushed tag cannot change what runs here. No token is passed,
+      # so the action uses this job's GITHUB_TOKEN.
+      - name: Run Release Please
+        id: release
+        uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a  # v5.0.2
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  # Builds the image from the new release's tag and pushes it to the GitHub
+  # Container Registry. This job calls the Docker Build workflow directly because
+  # the tag above was created with GITHUB_TOKEN, and GitHub does not start
+  # workflow runs for events caused by that token: a workflow that waits for a
+  # tag to be pushed, or for a release to be published, would never run.
+  publish-image:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    # The most the called workflow may use: read the repository, push the image.
+    # Inside it, only the job that pushes asks for packages: write.
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker-build.yml
+    with:
+      release_tag: ${{ needs.release-please.outputs.tag_name }}

@@ -2,60 +2,60 @@
 #
 # Multi-stage build for cmd/gateway, TariPay Gateway's single binary.
 #
-# Structure/reasoning copied from this org's established convention in
-# go-crypto-pool's docker/backend/Dockerfile (golang:<minor>-bookworm builder,
-# CGO_ENABLED=0 static build, distroless/static-debian12 nonroot runtime) — see
-# AGENTS.md for the pointer to that precedent. Adapted here to this repo's single
-# binary (cmd/gateway) instead of go-crypto-pool's four.
+# The layout follows this organisation's other Go services (go-crypto-pool's
+# docker/backend/Dockerfile): a golang Debian builder, a static CGO_ENABLED=0
+# build, and a distroless static runtime image that runs as a non-root user.
 #
-# Builder Go version pinned to golang:1.25-bookworm to match this repo's go.mod
-# `go 1.25.14` directive's minor version (checked directly, not assumed) — bump
-# this alongside any future go.mod bump.
-FROM golang:1.25-bookworm AS builder
+# The builder's Go version is pinned to the exact version go.mod asks for: its
+# "go" directive, 1.25.14 (a "toolchain" directive, if one is ever added, takes
+# precedence). The CI workflows install that same version from go.mod to run the
+# tests, so the binary in the image is built by the toolchain the tests ran on.
+# The Docker Build workflow fails if this line and go.mod disagree, so update
+# both together.
+FROM golang:1.25.14-bookworm AS builder
 
 WORKDIR /src
 
-# Cache module downloads separately from source so `go build` reruns don't
-# re-fetch dependencies on every source change.
+# Download modules in their own layer, so that a change to the source alone does
+# not download every dependency again.
 COPY go.mod go.sum ./
 RUN go mod download
 
-# COPY . . must happen before `go build` below so cmd/gateway's transitive
-# dependency on internal/admin's `//go:embed templates/*.html` (internal/admin/
-# admin.go) can actually see internal/admin/templates/*.html at build time — Go's
-# embed directive resolves relative to the package directory on disk at compile
-# time, so the templates must already be present in this build context.
+# The whole source tree has to be present before the build: internal/admin embeds
+# its HTML templates with //go:embed, which reads them from disk at compile time.
 COPY . .
 
-# APP_VERSION is a build ARG (task brief part 4, I13/I27's version-stamp fix) —
-# defaults to "dev" for a plain `docker build` with no override, expected to be
-# set via `--build-arg APP_VERSION=<value>` (e.g. a git describe/tag) by CI. Baked
-# into the binary via -ldflags -X main.version=..., not a runtime env var, since a
-# version stamp describes what was BUILT, not how it's currently configured.
+# The version stamped into the gateway binary. A plain "docker build" gets "dev".
+# The Docker Build workflow passes the release's version number (for example
+# 0.1.0) when it builds a release, and the short commit SHA for every other build.
+# It is compiled in with -ldflags rather than read from the environment at run
+# time, because it describes what was built, not how the gateway is configured.
 ARG APP_VERSION=dev
 
-# CGO_ENABLED=0 + GOOS=linux: fully static binary, no libc dependency, so it runs
-# unmodified on the distroless static runtime base below. -trimpath drops local
-# build-path strings from the binary; -ldflags="-s -w" strips the symbol table and
-# DWARF debug info to shrink the final image; -X main.version=$APP_VERSION stamps
-# the version var cmd/gateway/main.go prints at startup and exposes via GET
-# /health.
+# CGO_ENABLED=0 and GOOS=linux give a fully static binary with no libc
+# dependency, which runs unmodified on the distroless static image below.
+# -trimpath removes local build paths from the binary, -s -w strip the symbol
+# table and debug information to make the image smaller, and
+# -X main.version=... sets the version that the gateway logs at startup, reports
+# from GET /health and prints for "gateway -version".
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=${APP_VERSION}" -o /out/gateway ./cmd/gateway
 
-# cmd/healthcheck (task brief part 4, I13/I27): a tiny standalone binary built
-# alongside gateway specifically for the HEALTHCHECK directive below — see that
-# command's own doc comment for why (distroless has no shell/curl to shell out to
-# instead). No version stamp needed on this one; it's an internal plumbing detail,
-# not a user-facing binary.
+# cmd/healthcheck is a small helper for the HEALTHCHECK instruction below: the
+# distroless image has no shell, curl or wget to call /health with. It carries no
+# version stamp because it is never run by hand.
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/healthcheck ./cmd/healthcheck
 
-# Runtime stage: distroless static, nonroot. cmd/gateway makes outbound HTTPS
-# webhook-delivery calls (internal/webhook.Sender) and outbound wallet gRPC calls
-# (github.com/Snipa22/go-tari-lib's walletGRPC package) — both need the system CA
-# bundle to verify TLS certificates, which is why distroless's "static" variant
-# (not "static" stripped of ca-certificates, and not "scratch") is used: it ships
-# /etc/ssl/certs's CA bundle out of the box, same justification as go-crypto-pool's
-# backend Dockerfile.
+# Runtime image: distroless static, running as the non-root user. The gateway
+# makes outbound HTTPS calls to deliver webhooks, and can use TLS for the Ootle
+# wallet daemon's JSON-RPC (an https:// URL) and for Postgres (the DSN's
+# sslmode). Verifying those certificates needs the system CA bundle, which the
+# distroless static image includes and "scratch" does not.
+#
+# The layer-1 wallet's gRPC connection is never encrypted. The gateway opens it
+# with github.com/Jagtech-Services/go-tari-lib/v3's walletGRPC.New and no dial
+# options, and that package then uses plaintext (insecure) transport
+# credentials. Keep the console wallet on the same host as the gateway or on a
+# private network, never across the internet.
 FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=builder /out/gateway /usr/local/bin/gateway
@@ -63,33 +63,25 @@ COPY --from=builder /out/healthcheck /usr/local/bin/healthcheck
 
 USER nonroot:nonroot
 
-# No default TARIPAY_HTTP_LISTEN_ADDR is baked in here — per AGENTS.md's
-# no-hardcoded-defaults rule, the listen address is config.DefaultHTTPListenAddr
-# (see internal/config/config.go) unless overridden by flag/env/config file at
-# runtime. EXPOSE below documents that default without hardcoding a redefinition
-# of it here.
+# The image sets no configuration of its own. The listen address is the gateway's
+# built-in default (config.DefaultHTTPListenAddr in internal/config/config.go,
+# ":8090") unless a flag, environment variable or config file changes it; EXPOSE
+# only documents that default.
 #
-# TARIPAY_ADMIN_AUTH_TOKEN has no default at all (not even a placeholder) and MUST be
-# set for the admin UI (/admin, /admin/invoices, /admin/webhooks/*/retry) to be
-# reachable — if unset, cmd/gateway logs a startup warning and does not register
-# those routes on the mux (they 404), per the S1/I19 admin-auth fix. The
-# merchant-facing /invoice API is unaffected either way.
+# TARIPAY_ADMIN_AUTH_TOKEN has no default. Without it the gateway logs a warning
+# at startup and does not register the admin UI's routes at all (/admin,
+# /admin/invoices, /admin/webhooks/*/retry). The invoice API does not depend on
+# it.
 EXPOSE 8090
 
-# HEALTHCHECK (task brief part 4, I13/I27): hits cmd/gateway's GET /health via the
-# cmd/healthcheck binary copied in above, since distroless has no shell/curl for
-# Docker's usual shell-out-to-curl HEALTHCHECK pattern — see that command's doc
-# comment. cmd/healthcheck defaults to http://127.0.0.1:8090/health, matching
-# config.DefaultHTTPListenAddr; if TARIPAY_HTTP_LISTEN_ADDR is overridden away from
-# that default at runtime, also set TARIPAY_HEALTHCHECK_URL to match (cmd/
-# healthcheck reads that env var — see its own doc comment), or this HEALTHCHECK
-# will report unhealthy against the wrong address.
+# Runs cmd/healthcheck, which calls the gateway's GET /health. It uses
+# http://127.0.0.1:8090/health, matching the default listen address. If
+# TARIPAY_HTTP_LISTEN_ADDR moves the gateway to another port, set
+# TARIPAY_HEALTHCHECK_URL to match, or the container will be reported unhealthy.
 #
-# --interval/--timeout/--start-period/--retries are all PLACEHOLDER, UNCONFIRMED
-# values, same "reasonable-sounding guess, not project-owner-approved" caveat as
-# this repo's other tunables (see cmd/gateway/main.go's ttlSweepTickerInterval
-# etc.) — a generous but bounded guess for a small self-hosted gateway process,
-# not load-tested or project-owner-approved.
+# The interval, timeout, start period and retry count are provisional values that
+# the project owner has not yet confirmed. They are a generous but bounded guess
+# for a small self-hosted service and have not been load-tested.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/healthcheck"]
 
