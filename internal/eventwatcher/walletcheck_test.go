@@ -1054,6 +1054,50 @@ func TestExpiryGate_LiveEventFallbackDoesNotMakeAnOnTimePaymentLate(t *testing.T
 	}
 }
 
+// While expiry holds an invoice past its deadline (the wallet is down), the store
+// asks for its order again. The held invoice is not closed: a payment made on time
+// may still confirm it, so the request must not mint a second invoice and address
+// for the order. When the wallet comes back with the on-time payment, the order has
+// one invoice, paid.
+func TestExpiryGate_HeldInvoiceIsNotBilledAgain(t *testing.T) {
+	wallet := newFakeWallet(100)
+	store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	held := heldOverdueInvoice(t, store, w, wallet, "order-rebill")
+	// heldOverdueInvoice brought the wallet back; it is down again.
+	wallet.statusErr = errors.New("connection refused")
+	wallet.lookupErr = errors.New("connection refused")
+	if _, err := w.Reconcile(ctx, wallet.lookup); err == nil {
+		t.Fatalf("Reconcile() with the wallet down: error = nil, want an incomplete pass")
+	}
+	mustExpire(t, w, 0)
+
+	again, created, err := store.CreateOrGetOn(ctx, invoice.ChainL1, "order-rebill", 1000, time.Hour)
+	if !errors.Is(err, invoice.ErrOrderRefOverdue) || created || again == nil || again.ID != held.ID {
+		t.Fatalf("CreateOrGetOn() for the held invoice's order = %+v, created %v, err %v; want the held invoice back with ErrOrderRefOverdue, nothing created", again, created, err)
+	}
+
+	// The wallet comes back holding the customer's on-time payment.
+	wallet.statusErr, wallet.lookupErr = nil, nil
+	txn := minedTxn(oneSidedConfirmed, 7, 1000, 90)
+	txn.Timestamp = uint64(time.Now().Add(-5 * time.Minute).Unix())
+	wallet.txns[held.PaymentID] = []*tari_generated.TransactionInfo{txn}
+	if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if got := mustInvoice(t, store, held.ID); got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 1000 {
+		t.Fatalf("held invoice: status %q received %d, want confirmed / 1000", got.Status, got.AmountReceivedUTari)
+	}
+	var invoices int
+	if err := store.Pool().QueryRow(ctx, `SELECT count(*) FROM invoices WHERE order_ref = 'order-rebill'`).Scan(&invoices); err != nil {
+		t.Fatalf("count invoices: %v", err)
+	}
+	if invoices != 1 {
+		t.Errorf("the order has %d invoices, want 1: it was billed again while its invoice was held", invoices)
+	}
+	wantWebhooks(EventPaymentConfirmed)
+}
+
 // A rejected transaction says nothing about whether the invoice was paid on time,
 // so it must not close an invoice that expiry is holding.
 func TestExpiryGate_RejectedEventDoesNotCloseAHeldInvoice(t *testing.T) {

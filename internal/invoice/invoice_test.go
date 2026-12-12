@@ -644,17 +644,30 @@ func TestCreateOrGet(t *testing.T) {
 		t.Errorf("CreateOrGet() with a different amount = %+v, created %v; want the existing invoice %s, not created", conflicting, created, first.ID)
 	}
 
-	// A pending invoice past its expires_at is about to be swept: it must not
-	// be handed back, and a different amount is then not a conflict either.
+	// A pending invoice past its expires_at is not closed yet: the expiry sweep
+	// waits for a wallet check, and a payment made on time may still confirm it.
+	// It is a conflict whatever is asked for, so the order is not billed twice and
+	// its address is not handed out again.
 	if _, err := s.db.Exec(ctx, `UPDATE invoices SET expires_at = now() - interval '1 minute' WHERE id = $1`, first.ID); err != nil {
 		t.Fatalf("backdate expires_at: %v", err)
 	}
-	fresh, created, err := s.CreateOrGet(ctx, "order-cog", 999, time.Hour)
-	if err != nil || !created {
-		t.Fatalf("CreateOrGet() over an overdue pending invoice = created %v, err %v; want created, nil", created, err)
+	for _, amount := range []uint64{1000, 999} {
+		held, created, err := s.CreateOrGet(ctx, "order-cog", amount, time.Hour)
+		if !errors.Is(err, ErrOrderRefOverdue) || !errors.Is(err, ErrOrderRefConflict) {
+			t.Errorf("CreateOrGet(%d) over an overdue pending invoice: error = %v, want ErrOrderRefOverdue (an ErrOrderRefConflict)", amount, err)
+		}
+		if held == nil || held.ID != first.ID || created {
+			t.Errorf("CreateOrGet(%d) over an overdue pending invoice = %+v, created %v; want the overdue invoice %s, not created", amount, held, created, first.ID)
+		}
 	}
-	if fresh.ID == first.ID {
-		t.Error("CreateOrGet() returned the overdue pending invoice, want a new one")
+
+	// Once it is expired, the order can be billed again.
+	if err := s.UpdateStatus(ctx, first.ID, StatusExpired, nil); err != nil {
+		t.Fatalf("UpdateStatus() error = %v", err)
+	}
+	fresh, created, err := s.CreateOrGet(ctx, "order-cog", 999, time.Hour)
+	if err != nil || !created || fresh.ID == first.ID {
+		t.Fatalf("CreateOrGet() after the invoice expired = %+v, created %v, err %v; want a new invoice", fresh, created, err)
 	}
 }
 

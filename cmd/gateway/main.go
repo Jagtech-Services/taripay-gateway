@@ -1114,6 +1114,13 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 		snap, created, err := store.CreateOrGetSnapshot(r.Context(), req.Chain, req.OrderRef, req.AmountUTari, defaultTTL)
 		if err != nil {
 			switch {
+			case errors.Is(err, invoice.ErrOrderRefOverdue):
+				// Not closed yet: the expiry sweep waits for a wallet check,
+				// and a payment made on time may still confirm it.
+				writeJSON(w, http.StatusConflict, conflictResponse{
+					Error:   "order_ref's invoice is past its expires_at but not closed yet: a payment made on time may still confirm it, so do not bill the order again (or show the invoice's address again) until it is expired",
+					Invoice: toInvoiceResponse(snap),
+				})
 			case errors.Is(err, invoice.ErrOrderRefConflict):
 				// The order's open invoice comes back with the error, so a
 				// store that lost the first response can still find it.

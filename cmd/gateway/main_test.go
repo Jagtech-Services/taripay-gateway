@@ -1806,6 +1806,57 @@ func TestPostInvoice_ConflictReturnsTheOpenInvoice(t *testing.T) {
 	}
 }
 
+// A pending invoice past its expires_at is not closed until the expiry sweep marks
+// it expired, which waits for a wallet check: a payment made on time may still
+// confirm it. Until then POST /invoice for its order is a 409 carrying that
+// invoice, whatever the amount or chain, so the store neither bills the order
+// again nor shows the old address; once it is expired, the order can be billed
+// again.
+func TestPostInvoice_OverduePendingInvoiceIsAConflictUntilExpired(t *testing.T) {
+	srv, store := setupTestServerAndStore(t)
+	first := createTestInvoice(t, srv.URL, "order-overdue")
+	if _, err := store.Pool().Exec(context.Background(), `UPDATE invoices SET expires_at = now() - interval '1 minute' WHERE id = $1`, first.ID); err != nil {
+		t.Fatalf("backdate expires_at: %v", err)
+	}
+
+	for _, req := range []createInvoiceRequest{
+		{OrderRef: "order-overdue", AmountUTari: 1000},
+		{OrderRef: "order-overdue", AmountUTari: 1},
+		{OrderRef: "order-overdue", AmountUTari: 1000, Chain: invoice.ChainOotle},
+	} {
+		body, _ := json.Marshal(req)
+		status, respBody := doAPI(t, http.MethodPost, srv.URL+"/invoice", body)
+		if status != http.StatusConflict {
+			t.Errorf("%+v: status = %d, want 409 (body %s)", req, status, respBody)
+			continue
+		}
+		var got conflictResponse
+		if err := json.Unmarshal(respBody, &got); err != nil {
+			t.Fatalf("decode 409 body: %v (body %s)", err, respBody)
+		}
+		if got.Invoice.ID != first.ID || got.Invoice.Status != invoice.StatusPending {
+			t.Errorf("%+v: invoice = %+v, want the overdue invoice %s, pending", req, got.Invoice, first.ID)
+		}
+		if !strings.Contains(got.Error, "expires_at") {
+			t.Errorf("%+v: error = %q, want it to say the invoice is past its expires_at", req, got.Error)
+		}
+	}
+	var rows int
+	if err := store.Pool().QueryRow(context.Background(), `SELECT count(*) FROM invoices WHERE order_ref = 'order-overdue'`).Scan(&rows); err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if rows != 1 {
+		t.Errorf("invoices for the order = %d, want 1", rows)
+	}
+
+	if err := store.UpdateStatus(context.Background(), uuid.MustParse(first.ID), invoice.StatusExpired, nil); err != nil {
+		t.Fatalf("expire the invoice: %v", err)
+	}
+	if again := createTestInvoice(t, srv.URL, "order-overdue"); again.ID == first.ID {
+		t.Error("creating an invoice once the overdue one expired returned it again")
+	}
+}
+
 // A failure of the gateway's own database is a 500, not the wallet's 502, and its
 // detail stays in the log.
 func TestPostInvoice_DatabaseFailureIs500(t *testing.T) {
