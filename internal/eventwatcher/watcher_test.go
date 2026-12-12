@@ -1452,6 +1452,65 @@ func TestExpireDue(t *testing.T) {
 	}
 }
 
+// An invoice the sweep cannot decide is left for the next sweep without stopping
+// the others, and is reported once in the sweep's error (the number left and the
+// first failure), not in a log line of its own on every sweep: the gateway passes
+// that error to a failure log that does not repeat it once a minute.
+func TestExpireDue_FailuresAreReturnedNotLoggedOneByOne(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	logged := captureLog(t)
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil)
+
+	refused, err := invoiceStore.Create(ctx, "order-sweep-refused", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	ok, err := invoiceStore.Create(ctx, "order-sweep-ok", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	makeOverdue(t, invoiceStore, refused)
+	makeOverdue(t, invoiceStore, ok)
+	// The database refuses to change the first invoice (a stand-in for any failure
+	// of its transaction).
+	pool := invoiceStore.Pool()
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DROP FUNCTION IF EXISTS taripay_test_refuse_update() CASCADE`)
+	})
+	for _, stmt := range []string{
+		`CREATE OR REPLACE FUNCTION taripay_test_refuse_update() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'test: update refused'; END $$ LANGUAGE plpgsql`,
+		`CREATE TRIGGER taripay_test_refuse_update BEFORE UPDATE ON invoices FOR EACH ROW WHEN (OLD.order_ref = 'order-sweep-refused') EXECUTE FUNCTION taripay_test_refuse_update()`,
+	} {
+		if _, err := pool.Exec(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	for i := 0; i < 3; i++ {
+		expired, err := w.ExpireDue(ctx)
+		wantExpired := 0
+		if i == 0 {
+			wantExpired = 1
+		}
+		if expired != wantExpired {
+			t.Errorf("sweep %d: expired %d, want %d", i+1, expired, wantExpired)
+		}
+		if err == nil || !strings.Contains(err.Error(), "1 invoice(s) could not be decided and are left for the next sweep (first: invoice "+refused.ID.String()+": ") || !strings.Contains(err.Error(), "test: update refused") {
+			t.Errorf("sweep %d: error = %v; want the one invoice left and why", i+1, err)
+		}
+	}
+	if got := mustInvoice(t, invoiceStore, ok.ID).Status; got != invoice.StatusExpired {
+		t.Errorf("the other invoice is %q, want expired", got)
+	}
+	if got := mustInvoice(t, invoiceStore, refused.ID).Status; got != invoice.StatusPending {
+		t.Errorf("the refused invoice is %q, want still pending", got)
+	}
+	if strings.Contains(logged.String(), refused.ID.String()) {
+		t.Errorf("the failure was logged by the sweep itself:\n%s", logged)
+	}
+}
+
 // Observed on Esmeralda (2026-12-10): a top-up payment being merely seen moved an
 // underpaid invoice back to "seen" and re-fired payment.seen.
 func TestLifecycle_TopUpDoesNotMoveUnderpaidBackwards(t *testing.T) {

@@ -598,13 +598,19 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 // on a stale view of it. A payment the gateway saw while the invoice was held for a
 // wallet check, and so did not record then, is recorded in the same transaction
 // (closeInvoiceTx).
+//
+// An invoice that cannot be decided (its database transaction fails) is left for the
+// next sweep, and the others are still decided. The returned error then gives the
+// number left and the first failure, rather than a log line for each on every
+// sweep; the count of invoices expired is returned with it.
 func (w *Watcher) ExpireDue(ctx context.Context) (int, error) {
 	ids, err := w.invoiceStore.ListExpiryCandidates(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("eventwatcher: expire due: %w", err)
 	}
 
-	expired := 0
+	expired, failed := 0, 0
+	var firstFailure error
 	held := map[string]int{}
 	for _, id := range ids {
 		if ctx.Err() != nil {
@@ -617,7 +623,10 @@ func (w *Watcher) ExpireDue(ctx context.Context) (int, error) {
 			deliveries, outcome, err = w.expireOne(ctx, id, false)
 		}
 		if err != nil {
-			log.Printf("eventwatcher: expire due: invoice %s: %v (skipping)", id, err)
+			failed++
+			if firstFailure == nil {
+				firstFailure = fmt.Errorf("invoice %s: %w", id, err)
+			}
 			continue
 		}
 		switch outcome.result {
@@ -629,6 +638,9 @@ func (w *Watcher) ExpireDue(ctx context.Context) (int, error) {
 		w.attemptAll(ctx, deliveries)
 	}
 	w.logHeld(held)
+	if failed > 0 {
+		return expired, fmt.Errorf("eventwatcher: expire due: %d invoice(s) could not be decided and are left for the next sweep (first: %w)", failed, firstFailure)
+	}
 	return expired, nil
 }
 

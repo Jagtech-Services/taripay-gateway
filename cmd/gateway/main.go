@@ -790,24 +790,24 @@ func runStream(ctx context.Context, run func(ctx context.Context) error, streamL
 }
 
 // runTTLSweepLoop calls expireDue (eventwatcher.Watcher.ExpireDue in production)
-// once per interval until ctx is cancelled, logging the outcome. Checking ctx.Done()
-// in the select means an already-cancelled context returns promptly without waiting
-// for a tick.
+// once per interval until ctx is cancelled, logging the invoices it expired.
+// Failures go through a failureLog, like the wallet checks': while the database is
+// down every sweep fails the same way, once a minute, and that is logged when it
+// starts, when the failure changes and every failureLogEvery, not on every sweep.
+// A sweep that expired some invoices and failed on others logs both. Checking
+// ctx.Done() in the select means an already-cancelled context returns promptly
+// without waiting for a tick.
 func runTTLSweepLoop(ctx context.Context, expireDue func(ctx context.Context) (int, error), interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	sweep := loggedCheck{run: expireDue, log: newFailureLog("gateway: ttl sweep loop")}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			count, err := expireDue(ctx)
-			if err != nil {
-				log.Printf("gateway: ttl sweep loop: %v", err)
-				continue
-			}
-			if count > 0 {
+			if count, _ := sweep.do(ctx); count > 0 {
 				log.Printf("gateway: ttl sweep loop: expired %d invoice(s)", count)
 			}
 		}
