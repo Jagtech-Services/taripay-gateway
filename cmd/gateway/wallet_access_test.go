@@ -467,8 +467,8 @@ func TestGatewayMainChild(t *testing.T) {
 }
 
 // runGatewayMain runs main in a child process (this test binary, running
-// TestGatewayMainChild) whose only TARIPAY_ variables are settings, and returns its
-// combined output and its exit error.
+// TestGatewayMainChild) whose only TARIPAY_ and GRPC_GO_LOG_ variables are
+// settings, and returns its combined output and its exit error.
 func runGatewayMain(t *testing.T, settings ...string) (string, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -478,11 +478,13 @@ func runGatewayMain(t *testing.T, settings ...string) (string, error) {
 }
 
 // gatewayMainCommand is the command runGatewayMain runs: this test binary, running
-// main in TestGatewayMainChild, with settings as its only TARIPAY_ variables.
+// main in TestGatewayMainChild, with settings as its only TARIPAY_ variables, and
+// its only GRPC_GO_LOG_ ones (gRPC's logging, which would otherwise change what
+// main writes with whatever the environment running the tests has set).
 func gatewayMainCommand(ctx context.Context, settings ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGatewayMainChild$")
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "TARIPAY_") && !strings.HasPrefix(kv, runMainEnv+"=") {
+		if !strings.HasPrefix(kv, "TARIPAY_") && !strings.HasPrefix(kv, "GRPC_GO_LOG_") && !strings.HasPrefix(kv, runMainEnv+"=") {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
