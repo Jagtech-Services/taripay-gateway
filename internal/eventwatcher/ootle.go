@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
 	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
@@ -72,10 +74,12 @@ func ootleOutputStatus(o ootle.Output) string {
 // outputs and ones whose state changed since the last pass). A failure on one
 // output is logged and retried on the next pass; the pass then returns an error
 // after trying every output, and does not count as a complete look at the wallet
-// for the expiry sweep (see walletcheck.go). A failure to list the wallet's
-// outputs is returned at once. An output first seen after the deadline of an
-// invoice the expiry sweep is holding is not a failure: it is left for a pass
-// after the invoice has been decided (errHeldForWallet).
+// for the expiry sweep (see walletcheck.go). An output the ledger can never record
+// (neverRecordable) is the exception: it is logged for manual review and skipped,
+// and does not stop the pass counting. An output first seen after the deadline of
+// an invoice the expiry sweep is holding is not a failure either: it is left for a
+// pass after the invoice has been decided (errHeldForWallet). A failure to list
+// the wallet's outputs is returned at once.
 //
 // An output this pass sees for the first time was not in the wallet when the last
 // complete pass listed its outputs, so it arrived after that pass started. It is
@@ -115,6 +119,16 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 			// poll that decides it could never complete.
 			continue
 		}
+		if err != nil && neverRecordable(err) {
+			// Retrying cannot help, and counting it as a failure would leave every
+			// later poll incomplete: no overdue Ootle invoice would ever expire,
+			// none would be issued, and Ootle would be reported down for good. It
+			// is reported once per run of the gateway (and again if its state
+			// changes) and otherwise left alone.
+			log.Printf("eventwatcher: poll ootle: output %s (payment_id=%q, value %d, %s) can never be recorded and is skipped: %v — NEEDS MANUAL REVIEW", o.ID, paymentID, o.Value, walletStatus, err)
+			p.applied[o.ID] = state
+			continue
+		}
 		if err != nil {
 			failed++
 			log.Printf("eventwatcher: poll ootle: apply output %s (payment_id=%q): %v (will retry next pass)", o.ID, paymentID, err)
@@ -130,6 +144,23 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 	p.lastComplete = start
 	p.watcher.noteOotlePoll(start)
 	return applied, nil
+}
+
+// neverRecordable reports whether err, from recording one output, will recur however
+// often the output is retried, so the output must be set aside rather than leave
+// every later poll incomplete. That is so when the ledger refuses the transaction
+// itself (invoice.ErrInvalidTransaction: a value beyond the BIGINT column, which a
+// 64-bit Ootle output in a resource with many decimals can carry), or when the
+// database rejects a value the output brings (SQLSTATE class 22, "data exception":
+// for example an invoice total that would overflow BIGINT, or text it cannot
+// store). Anything else (the database unreachable, a missing table, a timeout, a
+// serialization failure) may pass on a later poll.
+func neverRecordable(err error) bool {
+	if errors.Is(err, invoice.ErrInvalidTransaction) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && strings.HasPrefix(pgErr.Code, "22")
 }
 
 // isInvoicePaymentID reports whether s can be an invoice's payment ID: the

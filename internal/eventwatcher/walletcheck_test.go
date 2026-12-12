@@ -1,10 +1,8 @@
 package eventwatcher
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"log"
 	"strings"
 	"testing"
 	"time"
@@ -895,17 +893,6 @@ func TestOotlePoll_LateOutputLeavesAHeldInvoiceOpen(t *testing.T) {
 		t.Fatalf("status %q received %d, want expired / 1000", got.Status, got.AmountReceivedUTari)
 	}
 	wantWebhooks(EventInvoiceExpired, EventPaymentLate)
-}
-
-// captureLog sends the standard logger's output to a buffer for the rest of the
-// test.
-func captureLog(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var buf bytes.Buffer
-	prev := log.Writer()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(prev) })
-	return &buf
 }
 
 // linesMentioning counts the log lines that mention any of the invoices.
