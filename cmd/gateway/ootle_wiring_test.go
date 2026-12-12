@@ -46,7 +46,7 @@ func (f *syncOotleClient) GetAccount(ctx context.Context, _ string) (ootle.Accou
 	return f.account, nil
 }
 
-func (f *syncOotleClient) ListOutputs(ctx context.Context, _, _ string) ([]ootle.Output, error) {
+func (f *syncOotleClient) ListOutputs(ctx context.Context, _, _ string, _ func(ootle.Output) bool) ([]ootle.Output, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.listCalls++
@@ -487,7 +487,7 @@ func TestStartOotle_WrongNetworkIsFatal(t *testing.T) {
 func TestGuardOotleResolver(t *testing.T) {
 	watcher := eventwatcher.NewWatcher(nil, nil, nil, "", nil)
 	var listErr error
-	poller := watcher.NewOotlePoller(func(context.Context) ([]ootle.Output, error) { return nil, listErr })
+	poller := watcher.NewOotlePoller(func(context.Context, func(ootle.Output) bool) ([]ootle.Output, error) { return nil, listErr })
 	interval := 15 * time.Second
 	now := time.Now()
 	health := ootlePollHealth(watcher, interval, func() time.Time { return now })

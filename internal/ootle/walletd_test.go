@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -96,7 +97,7 @@ func TestClient_ListOutputs(t *testing.T) {
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
 
-	outputs, err := NewClient(srv.URL+"/", "").ListOutputs(context.Background(), NativeTariResourceAddress, "component_ab")
+	outputs, err := NewClient(srv.URL+"/", "").ListOutputs(context.Background(), NativeTariResourceAddress, "component_ab", nil)
 	if err != nil {
 		t.Fatalf("ListOutputs() error = %v", err)
 	}
@@ -158,7 +159,7 @@ func TestClient_ListOutputs_SpendAuthorization(t *testing.T) {
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
 
-	outputs, err := NewClient(srv.URL, "k").ListOutputs(context.Background(), NativeTariResourceAddress, "")
+	outputs, err := NewClient(srv.URL, "k").ListOutputs(context.Background(), NativeTariResourceAddress, "", nil)
 	if err != nil {
 		t.Fatalf("ListOutputs() error = %v", err)
 	}
@@ -241,7 +242,7 @@ func TestClient_Errors(t *testing.T) {
 	fake := &fakeWalletd{t: t, results: map[string]string{"auth.request": `{"token":"t"}`}}
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
-	if _, err := NewClient(srv.URL, "").ListOutputs(ctx, NativeTariResourceAddress, ""); err == nil || !strings.Contains(err.Error(), "method not found") {
+	if _, err := NewClient(srv.URL, "").ListOutputs(ctx, NativeTariResourceAddress, "", nil); err == nil || !strings.Contains(err.Error(), "method not found") {
 		t.Errorf("JSON-RPC error: got %v", err)
 	}
 
@@ -252,7 +253,7 @@ func TestClient_Errors(t *testing.T) {
 	} {
 		f := &fakeWalletd{t: t, results: map[string]string{"stealth_utxos.list": result}}
 		s := httptest.NewServer(f)
-		if _, err := NewClient(s.URL, "k").ListOutputs(ctx, NativeTariResourceAddress, ""); err == nil {
+		if _, err := NewClient(s.URL, "k").ListOutputs(ctx, NativeTariResourceAddress, "", nil); err == nil {
 			t.Errorf("%s: ListOutputs() succeeded, want an error", name)
 		}
 		s.Close()
@@ -315,5 +316,111 @@ func TestReadLimited(t *testing.T) {
 	}
 	if _, err := readLimited(strings.NewReader("123456"), 5); !errors.Is(err, errResponseTooLarge) {
 		t.Errorf("readLimited over the limit error = %v, want errResponseTooLarge", err)
+	}
+}
+
+// Anyone who knows the merchant's Ootle address can add outputs to the account's
+// list (dust payments), and every poll lists all of them, spent ones included. A
+// list larger than the 64 MiB the gateway reads of other answers must still be
+// read, and what the gateway holds while reading it must grow with the outputs it
+// keeps, not with the list: an attacker could otherwise stop Ootle payments for
+// good, or push the gateway's memory up by hundreds of MiB on every poll.
+func TestClient_ListOutputs_StreamsAListLargerThanAnyCap(t *testing.T) {
+	tag := "0d8f7a0e-6f0b-4c53-9d0e-2f1f5f7f1a11"
+	tagged := string(memoJSON("DestinationTagAndBytes", append([]byte{byte(len(tag))}, tag...)))
+	// A dust output with a long memo that carries no tag: about 1 KiB each.
+	dustMemo := string(memoJSON("Bytes", make([]byte, 400)))
+	entry := func(id, memo string) string {
+		return `{"address":{"resource_address":"` + NativeTariResourceAddress + `","id":"` + id + `"},"value":"1","status":"Unspent","memo":` + memo + `,"sender_address":null,"auth":{"Key":"` + strings.Repeat("ab", 32) + `"},"is_burnt":false,"is_frozen":false,"is_on_chain":true}`
+	}
+	total := maxResponseBytes + 8<<20
+	var written int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		written = 0
+		write := func(s string) bool {
+			n, err := io.WriteString(w, s)
+			written += n
+			return err == nil
+		}
+		write(`{"jsonrpc":"2.0","id":1,"result":{"utxos":[`)
+		write(entry("tagged-first", tagged))
+		for i := 0; written < total; i++ {
+			if !write("," + entry(fmt.Sprintf("dust-%08d", i), dustMemo)) {
+				return
+			}
+		}
+		write("," + entry("tagged-last", tagged) + `]}}`)
+	}))
+	defer srv.Close()
+
+	var before runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	var peak uint64
+	seen := 0
+	keep := func(o Output) bool {
+		seen++
+		if seen%20000 == 0 {
+			var m runtime.MemStats
+			runtime.ReadMemStats(&m)
+			peak = max(peak, m.HeapInuse)
+		}
+		return o.DestinationTag != nil
+	}
+	outputs, err := NewClient(srv.URL, "k").ListOutputs(context.Background(), NativeTariResourceAddress, "", keep)
+	if err != nil {
+		t.Fatalf("ListOutputs() of a %d-byte list error = %v, want it read", written, err)
+	}
+	if written <= maxResponseBytes {
+		t.Fatalf("the list was only %d bytes; the test needs more than %d", written, maxResponseBytes)
+	}
+	if len(outputs) != 2 || outputs[0].ID != "tagged-first" || outputs[1].ID != "tagged-last" || string(outputs[1].DestinationTag) != tag {
+		t.Fatalf("kept %d output(s) (%+v), want the two tagged ones", len(outputs), outputs)
+	}
+	if seen < 60000 {
+		t.Errorf("keep saw %d outputs, want every one listed", seen)
+	}
+	// PLACEHOLDER bound for this test only: far below the list's size.
+	const heapGrowthLimit = 32 << 20
+	if peak > before.HeapInuse+heapGrowthLimit {
+		t.Errorf("heap in use reached %d MiB while reading a %d MiB list (from %d MiB), want it to stay within %d MiB of the start", peak>>20, written>>20, before.HeapInuse>>20, heapGrowthLimit>>20)
+	}
+}
+
+func TestClient_ListOutputs_ResponseErrors(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+		want   string
+	}{
+		"daemon error":         {200, `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Unauthorized"}}`, "wallet daemon error -32001: Unauthorized"},
+		"error after result":   {200, `{"jsonrpc":"2.0","result":{"utxos":[]},"error":{"code":5,"message":"late"}}`, "wallet daemon error 5: late"},
+		"not JSON":             {502, `<html>bad gateway</html>`, "HTTP 502, response is not JSON-RPC"},
+		"no result":            {200, `{"jsonrpc":"2.0","id":1}`, "response has no result"},
+		"null result":          {200, `{"jsonrpc":"2.0","id":1,"result":null}`, "decode result"},
+		"no utxos":             {200, `{"jsonrpc":"2.0","id":1,"result":{}}`, "no utxos"},
+		"truncated":            {200, `{"jsonrpc":"2.0","id":1,"result":{"utxos":[{"address":{"id":"a"},"value":"1"`, "utxos"},
+		"output without an id": {200, `{"result":{"utxos":[{"address":{},"value":"1","status":"Unspent"}]}}`, "without an id"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(tc.status)
+			_, _ = io.WriteString(w, tc.body)
+		}))
+		_, err := NewClient(srv.URL, "k").ListOutputs(ctx, NativeTariResourceAddress, "", nil)
+		srv.Close()
+		if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.HasPrefix(err.Error(), "ootle: stealth_utxos.list: ") {
+			t.Errorf("%s: ListOutputs() error = %v, want one containing %q", name, err, tc.want)
+		}
+	}
+
+	// Members the gateway does not use, nested or not, are skipped.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","extra":{"a":[1,{"b":null}],"c":"d"},"id":1,"result":{"page":[[]],"utxos":[{"address":{"id":"a","resource_address":"r"},"value":"5","status":"Unspent","memo":null,"unused":{"x":[1,2]},"is_on_chain":true}],"total":1},"error":null}`)
+	}))
+	defer srv.Close()
+	outputs, err := NewClient(srv.URL, "k").ListOutputs(ctx, "r", "", nil)
+	if err != nil || len(outputs) != 1 || outputs[0].ID != "a" || outputs[0].Value != 5 || outputs[0].Resource != "r" {
+		t.Errorf("ListOutputs() = %+v, %v; want the one output", outputs, err)
 	}
 }

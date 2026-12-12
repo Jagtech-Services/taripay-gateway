@@ -23,7 +23,7 @@ const ootleCallTimeout = 30 * time.Second
 // ootleWalletClient is the part of ootle.Client the gateway uses.
 type ootleWalletClient interface {
 	GetAccount(ctx context.Context, name string) (ootle.Account, error)
-	ListOutputs(ctx context.Context, resourceAddress, accountComponentAddress string) ([]ootle.Output, error)
+	ListOutputs(ctx context.Context, resourceAddress, accountComponentAddress string, keep func(ootle.Output) bool) ([]ootle.Output, error)
 }
 
 // ootleWallet binds the Ootle wallet daemon client to the configured account and
@@ -299,14 +299,14 @@ func (o *ootleWallet) invoiceAddress(paymentID string) (string, error) {
 	return tagged.String(), nil
 }
 
-// listOutputs returns everything the account has received in the configured
-// resource.
-func (o *ootleWallet) listOutputs(ctx context.Context) ([]ootle.Output, error) {
+// listOutputs returns what the account has received in the configured resource,
+// the outputs keep accepts (see eventwatcher.ListOotleOutputsFunc).
+func (o *ootleWallet) listOutputs(ctx context.Context, keep func(ootle.Output) bool) ([]ootle.Output, error) {
 	acct, err := o.account(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return o.client.ListOutputs(ctx, o.resourceAddress, acct.ComponentAddress)
+	return o.client.ListOutputs(ctx, o.resourceAddress, acct.ComponentAddress, keep)
 }
 
 // pollOutputs is the eventwatcher.ListOotleOutputsFunc the poller runs: check, then
@@ -314,11 +314,11 @@ func (o *ootleWallet) listOutputs(ctx context.Context) ([]ootle.Output, error) {
 // look at the wallet (the expiry sweep holds Ootle invoices, GET /health and
 // invoice creation see the poller go stale) and the poller knows the daemon did
 // not answer.
-func (o *ootleWallet) pollOutputs(ctx context.Context) ([]ootle.Output, error) {
+func (o *ootleWallet) pollOutputs(ctx context.Context, keep func(ootle.Output) bool) ([]ootle.Output, error) {
 	if err := o.check(ctx); err != nil {
 		return nil, fmt.Errorf("ootle wallet daemon check: %w", err)
 	}
-	return o.listOutputs(ctx)
+	return o.listOutputs(ctx, keep)
 }
 
 // guardOotleResolver is the invoice.ResolveAddressFunc for Ootle invoices: it hands

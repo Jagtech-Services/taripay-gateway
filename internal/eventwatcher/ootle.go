@@ -15,10 +15,14 @@ import (
 	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 )
 
-// ListOotleOutputsFunc returns every output the merchant's Ootle wallet has
-// received in the resource invoices are paid in (ootle.Client.ListOutputs bound to
-// the configured resource and account).
-type ListOotleOutputsFunc func(ctx context.Context) ([]ootle.Output, error)
+// ListOotleOutputsFunc returns the outputs the merchant's Ootle wallet has received
+// in the resource invoices are paid in (ootle.Client.ListOutputs bound to the
+// configured resource and account) for which keep returns true. The poller's keep
+// drops, as the list is read, every output it would skip anyway: one that carries no
+// invoice payment ID, has no value, or is unchanged since the poller last fed it
+// through the ledger. Anyone can add outputs to the wallet's list, so what a poll
+// holds must not grow with it. A nil keep keeps every output.
+type ListOotleOutputsFunc func(ctx context.Context, keep func(ootle.Output) bool) ([]ootle.Output, error)
 
 // OotlePoller finds payments to Ootle invoices. The Ootle wallet daemon has no
 // per-payment lookup, so each pass lists the wallet's received outputs and feeds
@@ -177,7 +181,7 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 	}
 	start := time.Now()
 	lag := p.watcher.OotleListLag()
-	outputs, err := p.list(ctx)
+	outputs, err := p.list(ctx, p.wanted)
 	if err != nil {
 		p.answeringSince = time.Time{}
 		return 0, fmt.Errorf("eventwatcher: poll ootle: list outputs: %w", err)
@@ -205,18 +209,14 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 		if ctx.Err() != nil {
 			return applied, ctx.Err()
 		}
+		if !p.wanted(o) {
+			// The list function is asked to drop these as it reads them; a
+			// second check costs nothing.
+			continue
+		}
 		paymentID := string(o.DestinationTag)
-		if !isInvoicePaymentID(paymentID) || o.Value == 0 {
-			// Not addressed to an invoice (or nothing to record). Every payment
-			// ID the gateway issues is a canonical UUID string, so anything else
-			// is skipped before it costs a database call.
-			continue
-		}
 		problem := o.CreditProblem(p.resource)
-		state := fmt.Sprintf("%s/%t/%s", o.Status, o.OnChain, problem)
-		if p.applied[o.ID] == state {
-			continue
-		}
+		state := outputState(o, problem)
 		walletStatus := fmt.Sprintf("ootle output %s, on chain: %t", o.Status, o.OnChain)
 		if problem != "" {
 			// Recorded as rejected (ootleOutputStatus), so the ledger and the
@@ -291,6 +291,24 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 	}
 	p.completedBefore = true
 	return applied, nil
+}
+
+// wanted reports whether a pass has anything to do with o: it carries an invoice's
+// payment ID and a value, and it is new or its state has changed since the poller
+// last fed it through the ledger. Every payment ID the gateway issues is a
+// canonical UUID string, so anything else is skipped before it costs a database
+// call. It is the keep function Poll passes to the list function.
+func (p *OotlePoller) wanted(o ootle.Output) bool {
+	if !isInvoicePaymentID(string(o.DestinationTag)) || o.Value == 0 {
+		return false
+	}
+	return p.applied[o.ID] != outputState(o, o.CreditProblem(p.resource))
+}
+
+// outputState is what the poller remembers of an output it has fed through the
+// ledger (OotlePoller.applied): a change in any part is fed through again.
+func outputState(o ootle.Output, problem string) string {
+	return fmt.Sprintf("%s/%t/%s", o.Status, o.OnChain, problem)
 }
 
 // datedByText names the poll new outputs are dated by, for the log.

@@ -31,7 +31,9 @@ const (
 	OutputStatusBurnt             = "Burnt"
 )
 
-// maxResponseBytes bounds how much of a wallet daemon response is read.
+// maxResponseBytes bounds how much of a wallet daemon response is read whole (the
+// answers to auth.request and accounts.get, which are small). stealth_utxos.list,
+// which anyone can make longer, is read as a stream instead (ListOutputs).
 const maxResponseBytes = 64 << 20
 
 // Client talks to a tari_ootle_walletd over JSON-RPC. It only ever reads: it lists
@@ -73,14 +75,16 @@ type rpcResponse struct {
 	Error  *rpcError       `json:"error"`
 }
 
-func (c *Client) call(ctx context.Context, method string, params any, token string, out any) error {
+// post sends one JSON-RPC request and returns the response, whose body the caller
+// must close.
+func (c *Client) post(ctx context.Context, method string, params any, token string) (*http.Response, error) {
 	body, err := json.Marshal(rpcRequest{JSONRPC: "2.0", ID: 1, Method: method, Params: params})
 	if err != nil {
-		return fmt.Errorf("ootle: %s: encode request: %w", method, err)
+		return nil, fmt.Errorf("ootle: %s: encode request: %w", method, err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/json_rpc", bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("ootle: %s: build request: %w", method, err)
+		return nil, fmt.Errorf("ootle: %s: build request: %w", method, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
@@ -88,7 +92,15 @@ func (c *Client) call(ctx context.Context, method string, params any, token stri
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("ootle: %s: %w", method, err)
+		return nil, fmt.Errorf("ootle: %s: %w", method, err)
+	}
+	return resp, nil
+}
+
+func (c *Client) call(ctx context.Context, method string, params any, token string, out any) error {
+	resp, err := c.post(ctx, method, params, token)
+	if err != nil {
+		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := readLimited(resp.Body, maxResponseBytes)
@@ -299,9 +311,19 @@ func (o Output) CreditProblem(resource string) string {
 	return ""
 }
 
-// ListOutputs returns every stealth output of resourceAddress the wallet knows for
-// the account, spent ones included.
-func (c *Client) ListOutputs(ctx context.Context, resourceAddress, accountComponentAddress string) ([]Output, error) {
+// ListOutputs returns the stealth outputs of resourceAddress the wallet knows for
+// the account, spent ones included, for which keep returns true (every one when
+// keep is nil).
+//
+// The daemon has no paging or "changed since" query: every call lists every output
+// the account has ever received, and anyone who knows the account's address (every
+// Ootle invoice carries it) can add outputs to that list for the price of a fee. So
+// the answer is decoded as a stream, one output at a time, and an output keep
+// refuses is dropped as soon as it is read: what the gateway holds in memory grows
+// with the outputs it keeps, not with the size of the list. No byte limit applies to
+// this answer, unlike the others (maxResponseBytes); the client's timeout bounds
+// how long the daemon may take to send it.
+func (c *Client) ListOutputs(ctx context.Context, resourceAddress, accountComponentAddress string, keep func(Output) bool) ([]Output, error) {
 	token, err := c.token(ctx)
 	if err != nil {
 		return nil, err
@@ -310,44 +332,205 @@ func (c *Client) ListOutputs(ctx context.Context, resourceAddress, accountCompon
 	if accountComponentAddress != "" {
 		params["account_address"] = accountComponentAddress
 	}
-	var result struct {
-		Utxos []struct {
-			Address struct {
-				ResourceAddress string `json:"resource_address"`
-				ID              string `json:"id"`
-			} `json:"address"`
-			Value     json.RawMessage `json:"value"`
-			Status    string          `json:"status"`
-			Memo      json.RawMessage `json:"memo"`
-			Auth      json.RawMessage `json:"auth"`
-			IsFrozen  bool            `json:"is_frozen"`
-			IsOnChain bool            `json:"is_on_chain"`
-		} `json:"utxos"`
-	}
-	if err := c.call(ctx, "stealth_utxos.list", params, token, &result); err != nil {
+	const method = "stealth_utxos.list"
+	resp, err := c.post(ctx, method, params, token)
+	if err != nil {
 		return nil, err
 	}
-	outputs := make([]Output, 0, len(result.Utxos))
-	for _, u := range result.Utxos {
-		if u.Address.ID == "" {
-			return nil, errors.New("ootle: stealth_utxos.list returned an output without an id")
-		}
-		value, err := parseAmount(u.Value)
-		if err != nil {
-			return nil, fmt.Errorf("ootle: output %s: %w", u.Address.ID, err)
-		}
-		outputs = append(outputs, Output{
-			ID:             u.Address.ID,
-			Value:          value,
-			Status:         u.Status,
-			OnChain:        u.IsOnChain,
-			DestinationTag: MemoDestinationTag(u.Memo),
-			Auth:           parseSpendAuth(u.Auth),
-			Frozen:         u.IsFrozen,
-			Resource:       u.Address.ResourceAddress,
-		})
+	defer func() { _ = resp.Body.Close() }()
+	outputs, err := decodeOutputList(json.NewDecoder(resp.Body), resp.StatusCode, resourceAddress, keep)
+	if err != nil {
+		return nil, fmt.Errorf("ootle: %s: %w", method, err)
 	}
 	return outputs, nil
+}
+
+func (e *rpcError) Error() string {
+	return fmt.Sprintf("wallet daemon error %d: %s", e.Code, e.Message)
+}
+
+// listedOutput is one entry of stealth_utxos.list's "utxos" (UtxoInfo in tari-ootle
+// clients/wallet_daemon_client/src/types.rs), only the fields the gateway uses.
+type listedOutput struct {
+	Address struct {
+		ResourceAddress string `json:"resource_address"`
+		ID              string `json:"id"`
+	} `json:"address"`
+	Value     json.RawMessage `json:"value"`
+	Status    string          `json:"status"`
+	Memo      json.RawMessage `json:"memo"`
+	Auth      json.RawMessage `json:"auth"`
+	IsFrozen  bool            `json:"is_frozen"`
+	IsOnChain bool            `json:"is_on_chain"`
+}
+
+// decodeOutputList reads a stealth_utxos.list JSON-RPC response from dec: the
+// envelope's members in any order, an "error" member as an *rpcError, and the
+// result's "utxos" array one entry at a time, keeping the outputs keep accepts.
+// resource is the resource that was asked for: an output listed in it shares that
+// string rather than holding a copy.
+func decodeOutputList(dec *json.Decoder, httpStatus int, resource string, keep func(Output) bool) ([]Output, error) {
+	notJSONRPC := func(err error) error {
+		return fmt.Errorf("HTTP %d, response is not JSON-RPC: %w", httpStatus, err)
+	}
+	if err := expectDelim(dec, '{'); err != nil {
+		return nil, notJSONRPC(err)
+	}
+	var (
+		outputs   []Output
+		sawResult bool
+		rpcErr    *rpcError
+	)
+	for dec.More() {
+		key, err := objectKey(dec)
+		if err != nil {
+			return nil, notJSONRPC(err)
+		}
+		switch key {
+		case "error":
+			if err := dec.Decode(&rpcErr); err != nil {
+				return nil, notJSONRPC(err)
+			}
+		case "result":
+			if outputs, err = decodeListResult(dec, resource, keep); err != nil {
+				return nil, err
+			}
+			sawResult = true
+		default:
+			if err := skipValue(dec); err != nil {
+				return nil, notJSONRPC(err)
+			}
+		}
+	}
+	if err := expectDelim(dec, '}'); err != nil {
+		return nil, notJSONRPC(err)
+	}
+	switch {
+	case rpcErr != nil:
+		return nil, rpcErr
+	case !sawResult:
+		return nil, fmt.Errorf("HTTP %d, response has no result", httpStatus)
+	}
+	return outputs, nil
+}
+
+// decodeListResult reads stealth_utxos.list's result object from dec.
+func decodeListResult(dec *json.Decoder, resource string, keep func(Output) bool) ([]Output, error) {
+	if err := expectDelim(dec, '{'); err != nil {
+		return nil, fmt.Errorf("decode result: %w", err)
+	}
+	var outputs []Output
+	sawUtxos := false
+	for dec.More() {
+		key, err := objectKey(dec)
+		if err != nil {
+			return nil, fmt.Errorf("decode result: %w", err)
+		}
+		if key != "utxos" {
+			if err := skipValue(dec); err != nil {
+				return nil, fmt.Errorf("decode result: %w", err)
+			}
+			continue
+		}
+		sawUtxos = true
+		if err := expectDelim(dec, '['); err != nil {
+			return nil, fmt.Errorf("decode result: utxos: %w", err)
+		}
+		for dec.More() {
+			var u listedOutput
+			if err := dec.Decode(&u); err != nil {
+				return nil, fmt.Errorf("decode result: utxos: %w", err)
+			}
+			o, err := u.output(resource)
+			if err != nil {
+				return nil, err
+			}
+			if keep == nil || keep(o) {
+				outputs = append(outputs, o)
+			}
+		}
+		if err := expectDelim(dec, ']'); err != nil {
+			return nil, fmt.Errorf("decode result: utxos: %w", err)
+		}
+	}
+	if err := expectDelim(dec, '}'); err != nil {
+		return nil, fmt.Errorf("decode result: %w", err)
+	}
+	if !sawUtxos {
+		return nil, errors.New("decode result: no utxos")
+	}
+	return outputs, nil
+}
+
+// output converts u into an Output.
+func (u *listedOutput) output(resource string) (Output, error) {
+	if u.Address.ID == "" {
+		return Output{}, errors.New("returned an output without an id")
+	}
+	value, err := parseAmount(u.Value)
+	if err != nil {
+		return Output{}, fmt.Errorf("output %s: %w", u.Address.ID, err)
+	}
+	listedIn := u.Address.ResourceAddress
+	if listedIn == resource {
+		listedIn = resource
+	}
+	return Output{
+		ID:             u.Address.ID,
+		Value:          value,
+		Status:         u.Status,
+		OnChain:        u.IsOnChain,
+		DestinationTag: MemoDestinationTag(u.Memo),
+		Auth:           parseSpendAuth(u.Auth),
+		Frozen:         u.IsFrozen,
+		Resource:       listedIn,
+	}, nil
+}
+
+// expectDelim reads the next token from dec and fails unless it is want.
+func expectDelim(dec *json.Decoder, want json.Delim) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != want {
+		return fmt.Errorf("expected %q, got %v", want, tok)
+	}
+	return nil
+}
+
+// objectKey reads the next member name of the object dec is in.
+func objectKey(dec *json.Decoder) (string, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return "", err
+	}
+	key, ok := tok.(string)
+	if !ok {
+		return "", fmt.Errorf("expected a member name, got %v", tok)
+	}
+	return key, nil
+}
+
+// skipValue reads past the next value in dec, however deeply nested, without
+// keeping it.
+func skipValue(dec *json.Decoder) error {
+	depth := 0
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch tok {
+		case json.Delim('{'), json.Delim('['):
+			depth++
+		case json.Delim('}'), json.Delim(']'):
+			depth--
+		}
+		if depth == 0 {
+			return nil
+		}
+	}
 }
 
 // parseAmount reads an amount the wallet daemon sends as a decimal string (and

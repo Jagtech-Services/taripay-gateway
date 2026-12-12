@@ -608,7 +608,7 @@ func TestOotlePoll_DatesFromTheStartNotTheEndOfTheLastCompletePoll(t *testing.T)
 	inv := ootleInvoice(t, store, "order-ootle-dating-start", 1000)
 	var outputs []ootle.Output
 	first := true
-	p := w.NewOotlePoller(func(context.Context) ([]ootle.Output, error) {
+	p := w.NewOotlePoller(func(context.Context, func(ootle.Output) bool) ([]ootle.Output, error) {
 		if first {
 			first = false
 			time.Sleep(20 * time.Millisecond)

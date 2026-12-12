@@ -45,7 +45,7 @@ func (f *fakeOotleClient) GetAccount(_ context.Context, _ string) (ootle.Account
 	return f.account, nil
 }
 
-func (f *fakeOotleClient) ListOutputs(_ context.Context, resourceAddress, accountComponentAddress string) ([]ootle.Output, error) {
+func (f *fakeOotleClient) ListOutputs(_ context.Context, resourceAddress, accountComponentAddress string, _ func(ootle.Output) bool) ([]ootle.Output, error) {
 	f.listResource, f.listAccount = resourceAddress, accountComponentAddress
 	return f.outputs, nil
 }
@@ -81,7 +81,7 @@ func TestOotleWallet_InvoiceAddressCarriesThePaymentID(t *testing.T) {
 		t.Errorf("GetAccount calls = %d, want 1 (cached)", client.accountCalls)
 	}
 
-	if _, err := w.listOutputs(context.Background()); err != nil {
+	if _, err := w.listOutputs(context.Background(), nil); err != nil {
 		t.Fatalf("listOutputs() error = %v", err)
 	}
 	if client.listResource != ootle.NativeTariResourceAddress || client.listAccount != "component_ab" {
@@ -95,7 +95,7 @@ func TestOotleWallet_RetriesTheAccountLookupAfterAFailure(t *testing.T) {
 	if _, err := w.invoiceAddress("pid"); err == nil {
 		t.Fatal("invoiceAddress() succeeded with the wallet daemon down")
 	}
-	if _, err := w.listOutputs(context.Background()); err == nil {
+	if _, err := w.listOutputs(context.Background(), nil); err == nil {
 		t.Fatal("listOutputs() succeeded with the wallet daemon down")
 	}
 
@@ -130,7 +130,7 @@ func TestOotleWallet_RefusesAnAccountOnAnotherNetwork(t *testing.T) {
 			t.Errorf("error %q does not mention %q", err, want)
 		}
 	}
-	if _, err := w.listOutputs(context.Background()); !errors.Is(err, config.ErrWrongNetwork) {
+	if _, err := w.listOutputs(context.Background(), nil); !errors.Is(err, config.ErrWrongNetwork) {
 		t.Errorf("listOutputs() error = %v, want ErrWrongNetwork", err)
 	}
 	if _, err := w.account(context.Background()); !errors.Is(err, config.ErrWrongNetwork) {
@@ -182,7 +182,7 @@ func TestOotleWallet_RefusesAnAccountOpenInvoicesWereNotIssuedFor(t *testing.T) 
 			t.Errorf("error %q does not mention %q", err, want)
 		}
 	}
-	if _, err := after.pollOutputs(ctx); !errors.Is(err, errOotleAccountChanged) {
+	if _, err := after.pollOutputs(ctx, nil); !errors.Is(err, errOotleAccountChanged) {
 		t.Errorf("pollOutputs() error = %v, want errOotleAccountChanged", err)
 	}
 	if _, err := after.invoiceAddress("pid"); !errors.Is(err, errOotleAccountChanged) {
@@ -372,7 +372,7 @@ func TestOotleWallet_Check(t *testing.T) {
 	if !parsed.SameAccount(other) {
 		t.Errorf("invoice address %q is not the new account's", addr)
 	}
-	if _, err := w.listOutputs(ctx); err != nil || client.listAccount != "component_cd" {
+	if _, err := w.listOutputs(ctx, nil); err != nil || client.listAccount != "component_cd" {
 		t.Errorf("listOutputs() = %v, listed account %q; want component_cd", err, client.listAccount)
 	}
 
@@ -414,7 +414,7 @@ func TestOotleWallet_RefusesAResourceOpenInvoicesWereNotIssuedFor(t *testing.T) 
 			t.Errorf("error %q does not mention %q", err, want)
 		}
 	}
-	if _, err := after.pollOutputs(ctx); !errors.Is(err, errOotleResourceChanged) {
+	if _, err := after.pollOutputs(ctx, nil); !errors.Is(err, errOotleResourceChanged) {
 		t.Errorf("pollOutputs() error = %v, want errOotleResourceChanged", err)
 	}
 	if _, err := after.invoiceAddress("pid"); !errors.Is(err, errOotleResourceChanged) {
