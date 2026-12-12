@@ -3,8 +3,10 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -25,6 +27,9 @@ type walletGRPCSettings struct {
 // password from env var or config file only) and checks them. Every error names
 // the settings involved and never repeats the password or the username.
 func resolveWalletGRPC(flags Flags, file fileConfig, walletAddr string) (walletGRPCSettings, error) {
+	if err := checkWalletGRPCTarget(walletAddr); err != nil {
+		return walletGRPCSettings{}, err
+	}
 	s := walletGRPCSettings{
 		username:   firstNonEmpty(flags.WalletGRPCUsername, os.Getenv(envWalletGRPCUsername), file.WalletGRPCUsername),
 		password:   firstNonEmpty(os.Getenv(envWalletGRPCPassword), file.WalletGRPCPassword),
@@ -90,12 +95,72 @@ func checkWalletGRPCCredentials(username, password string) error {
 	return nil
 }
 
+// checkWalletGRPCTarget refuses a wallet gRPC address that gRPC can never dial, so
+// that a typo stops the gateway at startup with an error naming the setting. gRPC
+// itself accepts such an address and fails every call on it with the code
+// Unavailable (grpc-go v1.86.0; v1.72.0 used Unknown), the same code a wallet that
+// is down gets, so the gateway would report a typo as a wallet outage and keep
+// retrying.
+//
+// The rules are gRPC's own (grpc-go v1.86.0): the scheme must be one of its
+// built-in resolvers (see splitWalletGRPCTarget); a unix socket needs a path; and
+// a host:port endpoint is read as the dns resolver's parseTarget
+// (internal/resolver/dns/dns_resolver.go) reads it, so a trailing colon with no port
+// ("wallet:") is refused, and a host with no port at all is dialled on port 443.
+// The passthrough resolver hands the endpoint to net.Dial, which needs a port. One
+// rule is the gateway's own: a port must be a number from 1 to 65535, where net.Dial
+// would also take a service name from /etc/services.
+func checkWalletGRPCTarget(target string) error {
+	bad := func(why string) error {
+		return fmt.Errorf("config: %s (wallet_grpc_address) %q %s; use host:port, such as %s",
+			envWalletGRPCAddress, target, why, DefaultWalletGRPCAddress)
+	}
+	scheme, endpoint := splitWalletGRPCTarget(target)
+	switch scheme {
+	case "unix", "unix-abstract":
+		if endpoint == "" {
+			return bad("names no socket")
+		}
+		return nil
+	case "dns", "passthrough":
+	default:
+		return bad(fmt.Sprintf("uses the scheme %q, which gRPC has no resolver for (it knows dns, passthrough, unix and unix-abstract)", scheme))
+	}
+	if endpoint == "" {
+		return bad("has no host or port")
+	}
+	if _, err := netip.ParseAddr(endpoint); err == nil {
+		// An IP address without a port, IPv6 without brackets included.
+		if scheme == "passthrough" {
+			return bad("has no port")
+		}
+		return nil
+	}
+	_, port, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		if _, _, err2 := net.SplitHostPort(endpoint + ":443"); err2 == nil && scheme == "dns" {
+			return nil // a host with no port: gRPC dials port 443
+		}
+		if scheme == "passthrough" {
+			return bad("has no port, or is not host:port")
+		}
+		return bad("is not host:port")
+	}
+	if port == "" {
+		return bad("ends with a colon but has no port")
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return bad(fmt.Sprintf("has the port %q, which is not a number from 1 to 65535", port))
+	}
+	return nil
+}
+
 // splitWalletGRPCTarget reads a gRPC dial target the way grpc-go does
 // (ClientConn.initParsedTargetAndResolverBuilder and resolver.Target.Endpoint,
-// checked at v1.72.0): the target is parsed as a URL, and when its scheme names one
-// of gRPC's built-in resolvers ("dns", "passthrough", "unix", "unix-abstract"; the
-// gateway registers no others) the endpoint is the URL's path, or its opaque part,
-// without a leading "/". That covers "dns:///wallet:18143",
+// checked at v1.72.0 and again at v1.86.0): the target is parsed as a URL, and
+// when its scheme names one of gRPC's built-in resolvers ("dns", "passthrough",
+// "unix", "unix-abstract"; the gateway registers no others) the endpoint is the
+// URL's path, or its opaque part, without a leading "/". That covers "dns:///wallet:18143",
 // "dns://8.8.8.8/wallet:18143" and the opaque "dns:wallet:18143" alike. Any other
 // target, including "wallet:18143" (which parses with the scheme "wallet"), is
 // dialled as host:port through gRPC's default dns resolver, so it is returned whole
