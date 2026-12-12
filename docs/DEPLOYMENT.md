@@ -1248,16 +1248,19 @@ logged at startup, for the first attempt after a connection fails, and after eve
 connection that ends cleanly; not for the retries while the stream keeps failing.
 
 Other lines that would repeat are logged once: `the layer-1 wallet reports no chain
-height yet` until the wallet reports one, and each payment ID that matches no invoice
-(see `no invoice found for` below). Refused requests to the admin UI and the invoice
-API are logged at most about once a second, with a count of the refusals in between.
-Lines that are not limited are tied to a single event rather than a timer: a failed
-webhook delivery attempt (`webhook: ... attempt N failed`; each delivery's retries are
-spaced from 30 seconds up to an hour), a live wallet event the gateway could not
-record (`apply transaction ... (not recorded: a later wallet check finds it ...)`;
-a later wallet check finds it only if its payment ID is an open or recently closed
-invoice's), and an error
-on an admin page (one per page request).
+height yet` until the wallet reports one, each payment ID that matches no invoice
+(see `no invoice found for` below), and each payment first seen after the deadline of
+an invoice held for a wallet check (`is left for a later wallet check`; logged again
+only if its status, amount or date changes, or after a restart of the gateway). Refused requests to the admin UI and the invoice API are logged at most about
+once a second, with a count of the refusals in between. Most lines that are not
+limited are tied to a single event rather than a timer: a failed webhook delivery
+attempt (`webhook: ... attempt N failed`; each delivery's retries are spaced from 30
+seconds up to an hour), a live wallet event the gateway could not record
+(`apply transaction ... (not recorded: a later wallet check finds it ...)`; a later
+wallet check finds it only if its payment ID is an open or recently closed
+invoice's), and an error on an admin page (one per page request). Two rare layer-1
+lines repeat on every wallet check that reads their transaction, for as long as the
+condition lasts: `possible reorg` and `unrecognised wallet status`.
 
 The 10 minutes, the one minute and the one second are provisional.
 

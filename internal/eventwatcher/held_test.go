@@ -334,3 +334,126 @@ func TestCancel_PaymentSentJustBeforeACancelIsReportedLate(t *testing.T) {
 		check(t, store, inv, replacement, wantWebhooks)
 	})
 }
+
+const heldLateLine = "is left for a later wallet check, which records it once the invoice has been decided"
+
+// heldTxs.note reports news only: a transaction not held before, or one whose
+// ledger status, amount or date changed, not one held again unchanged or with
+// only a new confirmation count in the wallet's status text.
+func TestHeldTxs_NoteReportsNewsOnly(t *testing.T) {
+	var h heldTxs
+	at := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	tx := heldTx{txID: "8", txStatus: invoice.StatusSeen, walletStatus: "Mined Unconfirmed (3 confirmations)", amount: 1000, observedAt: at}
+	if !h.note("p", tx) {
+		t.Error("a new transaction is not news")
+	}
+	tx.walletStatus = "Mined Unconfirmed (4 confirmations)"
+	if h.note("p", tx) {
+		t.Error("the same transaction held again, with one more confirmation, is news")
+	}
+	undated := tx
+	undated.observedAt = time.Time{}
+	if h.note("p", undated) {
+		t.Error("an undated live event for a dated held transaction is news; it keeps the date")
+	}
+	if got := h.list("p"); len(got) != 1 || !got[0].observedAt.Equal(at) {
+		t.Errorf("held = %+v, want tx 8 dated %v", got, at)
+	}
+	tx.txStatus = invoice.StatusConfirmed
+	if !h.note("p", tx) {
+		t.Error("a change of ledger status is not news")
+	}
+	tx.observedAt = at.Add(-time.Minute)
+	if !h.note("p", tx) {
+		t.Error("a change of date is not news")
+	}
+	if !h.note("p", heldTx{txID: "9", txStatus: invoice.StatusSeen, amount: 5}) {
+		t.Error("a second transaction on the same payment ID is not news")
+	}
+	h.forget("p", "8")
+	if !h.note("p", tx) {
+		t.Error("a transaction held again after it was forgotten is not news")
+	}
+}
+
+// While the wallet answers but has no base node, no layer-1 check counts and an
+// overdue invoice stays held; every Reconcile pass (every two minutes in the
+// gateway) reads the late payment in its history again. It is logged once, not
+// on every pass.
+func TestExpiryGate_HeldLatePaymentIsLoggedOnce(t *testing.T) {
+	wallet := newFakeWallet(100)
+	store, w, _ := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	inv := heldOverdueInvoice(t, store, w, wallet, "order-held-logged-once")
+	wallet.online = false
+	late := minedTxn(oneSidedConfirmed, 8, 1000, 80)
+	late.Timestamp = uint64(time.Now().Add(-10 * time.Second).Unix()) // after the deadline
+	wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{late}
+	logged := captureLog(t)
+
+	for i := 0; i < 5; i++ {
+		_, _ = w.Reconcile(ctx, wallet.lookup) // incomplete: the wallet is offline
+		if _, err := w.ConfirmDue(ctx, wallet.lookup); err != nil {
+			t.Fatalf("ConfirmDue() error = %v", err)
+		}
+		mustExpire(t, w, 0)
+	}
+	if n := strings.Count(logged.String(), heldLateLine); n != 1 {
+		t.Fatalf("the held late payment was logged %d time(s) over five passes, want 1:\n%s", n, logged)
+	}
+	if !strings.Contains(logged.String(), "tx_id=8, first seen ") {
+		t.Errorf("the line does not name the transaction:\n%s", logged)
+	}
+	if got := w.held.list(inv.PaymentID); len(got) != 1 || got[0].txID != "8" {
+		t.Errorf("held = %+v, want tx 8", got)
+	}
+
+	// The wallet is back: the invoice is decided with the payment on it.
+	wallet.online = true
+	if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	mustExpire(t, w, 1)
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 1000 {
+		t.Errorf("after release: status %q received %d, want expired / 1000", got.Status, got.AmountReceivedUTari)
+	}
+	if n := strings.Count(logged.String(), heldLateLine); n != 1 {
+		t.Errorf("the held late payment was logged %d time(s) in all, want 1:\n%s", n, logged)
+	}
+}
+
+// The same on Ootle: right after a restart no poll counts until the daemon has
+// answered for the list lag, so an overdue invoice stays held, and every poll
+// (every 15 seconds in the gateway) feeds its late output through again. It is
+// logged once, and the invoice is expired with the amount once released.
+func TestOotlePoll_HeldLateOutputIsLoggedOnce(t *testing.T) {
+	store, w, _ := ootleStores(t)
+	ctx := context.Background()
+	w.WithExpiryGate(nil, DefaultWalletCheckMargin, 0, 0).WithOotleListLag(DefaultOotleListLag)
+	inv := ootleInvoice(t, store, "order-ootle-held-logged-once", 1000)
+	backdateCreatedAt(t, store, inv, time.Hour)
+	setExpiresAt(t, store, inv, time.Now().Add(-5*time.Minute))
+	// The earlier run's last counted poll: new outputs are dated by it, after the
+	// deadline.
+	if err := store.SetLastCountedOotlePoll(ctx, time.Now().Add(-30*time.Second)); err != nil {
+		t.Fatalf("SetLastCountedOotlePoll() error = %v", err)
+	}
+	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-late", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	p := w.NewOotlePoller(wallet.list)
+	logged := captureLog(t)
+
+	for i := 0; i < 5; i++ {
+		mustPoll(t, p, 0)
+		mustExpire(t, w, 0)
+	}
+	if n := strings.Count(logged.String(), heldLateLine); n != 1 {
+		t.Fatalf("the held late output was logged %d time(s) over five polls, want 1:\n%s", n, logged)
+	}
+
+	answeredFor(p, DefaultOotleListLag)
+	mustPoll(t, p, 0) // counts, and releases the invoice
+	mustExpire(t, w, 1)
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 1000 {
+		t.Errorf("after release: status %q received %d, want expired / 1000", got.Status, got.AmountReceivedUTari)
+	}
+}

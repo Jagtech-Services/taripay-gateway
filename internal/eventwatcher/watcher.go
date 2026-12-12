@@ -545,10 +545,13 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 			// payment made on time may not have been recorded yet. Closing the
 			// invoice now would turn that payment into a late one, so nothing
 			// is recorded; the deferred Rollback undoes the ledger write.
-			log.Printf("eventwatcher: invoice %s is past its deadline and waiting for a wallet check; tx_id=%s, first seen %s (after the deadline), is left for a later wallet check, which records it once the invoice has been decided", inv.ID, txID, summary.TxFirstSeenAt.UTC().Format(time.RFC3339))
 			// Remembered, so that it is recorded together with whatever
-			// closes the invoice (closeInvoiceTx).
-			w.held.note(paymentID, heldTx{txID: txID, txStatus: txStatus, walletStatus: status, amount: amount, observedAt: observedAt})
+			// closes the invoice (closeInvoiceTx). Every wallet check holds it
+			// again while the invoice is held, so it is logged once, and again
+			// only if what would be recorded for it changes (heldTxs.note).
+			if w.held.note(paymentID, heldTx{txID: txID, txStatus: txStatus, walletStatus: status, amount: amount, observedAt: observedAt}) {
+				log.Printf("eventwatcher: invoice %s is past its deadline and waiting for a wallet check; tx_id=%s, first seen %s (after the deadline), is left for a later wallet check, which records it once the invoice has been decided", inv.ID, txID, summary.TxFirstSeenAt.UTC().Format(time.RFC3339))
+			}
 			return nil, errHeldForWallet
 		}
 		if err := w.invoiceStore.UpdateStatusTx(ctx, tx, inv.ID, invoice.StatusExpired, nil); err != nil {
