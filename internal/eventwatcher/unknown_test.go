@@ -151,8 +151,9 @@ func TestOotlePoll_UnknownPaymentIDsAreSummarised(t *testing.T) {
 	wallet.outputs = append(wallet.outputs, out("utxo-paid", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true))
 	logged := captureLog(t)
 
-	mustPoll(t, w.NewOotlePoller(wallet.list), 12)
-	mustPoll(t, w.NewOotlePoller(wallet.list), 12)
+	// Only the known invoice's output is fed through the ledger.
+	mustPoll(t, w.NewOotlePoller(wallet.list), 1)
+	mustPoll(t, w.NewOotlePoller(wallet.list), 1)
 	if n := strings.Count(logged.String(), unknownLine); n != 1 {
 		t.Fatalf("%d unknown-payment line(s) over two passes, want 1:\n%s", n, logged)
 	}
@@ -188,7 +189,7 @@ func TestOotlePoll_RestoreNamesEveryLostPaymentOnce(t *testing.T) {
 	logged := captureLog(t)
 
 	poller := w.NewOotlePoller(wallet.list)
-	mustPoll(t, poller, lostCount+1)
+	mustPoll(t, poller, 1) // the lost payments are not fed through the ledger
 	mustPoll(t, poller, 0)
 	mustPoll(t, poller, 0)
 	// The outputs reach the chain, and one more lost payment arrives.
@@ -197,7 +198,7 @@ func TestOotlePoll_RestoreNamesEveryLostPaymentOnce(t *testing.T) {
 	}
 	late := uuid.NewString()
 	wallet.outputs = append(wallet.outputs, out("lost-late", 700, late, ootle.OutputStatusUnspent, true))
-	mustPoll(t, poller, lostCount+2)
+	mustPoll(t, poller, 1)
 	mustPoll(t, poller, 0)
 	mustPoll(t, poller, 0)
 
@@ -324,4 +325,60 @@ func logLinesOf(s string) []string {
 		return nil
 	}
 	return strings.Split(s, "\n")
+}
+
+// A pass that meets more unknown payment IDs than it names (perPass) names that
+// many and counts the rest, so a flood of made-up payment IDs neither grows what a
+// pass holds nor floods the log. The ones it did not name are not taken as logged:
+// a later pass that meets them names them.
+func TestUnknownPayments_PassNamesABoundedNumber(t *testing.T) {
+	logged := captureLog(t)
+	u := unknownPayments{perLine: 5, perPass: 10}
+	ids := make([]string, 25)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("00000000-0000-4000-8000-%012d", i)
+		u.note(invoice.ChainOotle, ids[i], fmt.Sprintf("utxo-%d", i), 1)
+	}
+	if n := len(u.pending[invoice.ChainOotle]); n != 10 {
+		t.Fatalf("the pass holds %d payment IDs, want 10", n)
+	}
+	u.note(invoice.ChainL1, "00000000-0000-4000-8000-ffffffffffff", "1", 1) // another chain's pass has its own bound
+	u.flush(invoice.ChainOotle)
+
+	lines := logLinesOf(logged.String())
+	if len(lines) != 3 {
+		t.Fatalf("logged %d line(s), want 2 naming 10 IDs and 1 counting 15:\n%s", len(lines), logged)
+	}
+	for _, id := range ids[:10] {
+		if !strings.Contains(logged.String(), "payment_id="+id) {
+			t.Errorf("%s is not named", id)
+		}
+	}
+	for _, id := range ids[10:] {
+		if strings.Contains(logged.String(), id) {
+			t.Errorf("%s is named past the bound", id)
+		}
+	}
+	if want := "eventwatcher: WARNING: no invoice found for 15 more payment ID(s) seen on ootle in the same pass, not named here: one pass names at most 10."; !strings.Contains(lines[2], want) {
+		t.Errorf("the last line does not count the rest (%q):\n%s", want, lines[2])
+	}
+
+	// The next pass names the next ten, and counts the five it cannot.
+	logged = captureLog(t)
+	for i, id := range ids {
+		u.note(invoice.ChainOotle, id, fmt.Sprintf("utxo-%d", i), 1)
+	}
+	u.flush(invoice.ChainOotle)
+	for _, id := range ids[10:20] {
+		if !strings.Contains(logged.String(), "payment_id="+id) {
+			t.Errorf("%s is not named by the next pass", id)
+		}
+	}
+	if !strings.Contains(logged.String(), "no invoice found for 5 more payment ID(s)") {
+		t.Errorf("the next pass does not count the rest:\n%s", logged)
+	}
+	u.flush(invoice.ChainL1)
+	if !strings.Contains(logged.String(), "ffffffffffff") {
+		t.Errorf("the l1 ID was not named:\n%s", logged)
+	}
 }

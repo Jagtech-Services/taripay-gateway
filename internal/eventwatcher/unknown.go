@@ -27,6 +27,16 @@ const maxUnknownPaymentIDsRemembered = 10_000
 // a few dozen lines.
 const unknownPaymentsPerLine = 20
 
+// maxUnknownPaymentsPerPass bounds how many payment IDs that match no invoice one
+// pass on a chain collects to name (unknownPayments.pending). Anyone can tag Ootle
+// outputs to the merchant's account with made-up payment IDs of the right form,
+// and the first poll after every restart meets them all: unbounded, a poll held
+// one entry per ID and then logged a line per 20 of them. Past the bound a pass
+// only counts them, and its log ends with a line giving that count. PLACEHOLDER,
+// UNCONFIRMED: the same 10,000 as maxUnknownPaymentIDsRemembered (about 1.5 MB, 500
+// lines), far more than a restored database is expected to meet.
+const maxUnknownPaymentsPerPass = maxUnknownPaymentIDsRemembered
+
 // unknownPayment is one wallet record (layer 1) or output (Ootle) whose payment ID
 // matches no invoice in this database.
 type unknownPayment struct {
@@ -50,7 +60,10 @@ type unknownPayment struct {
 // meets for the first time (note) and logs them when it ends (flush), on lines of
 // at most unknownPaymentsPerLine, each ID with the transaction or output and amount
 // it was first seen with. Every one is a payment the wallet holds, which can be
-// looked up there by its payment ID.
+// looked up there by its payment ID. A pass that meets more than
+// maxUnknownPaymentsPerPass of them names that many and gives the number of the
+// others, which are not remembered as logged: a later pass that meets one of them
+// names it.
 //
 // On layer 1 the periodic wallet checks only look up the payment IDs of invoices
 // in the database, so only a live wallet event, received while the gateway and its
@@ -71,10 +84,16 @@ type unknownPayments struct {
 	next   int
 	// pending holds, per chain, the payments collected since that chain's last
 	// flush. An ID is added only when it is not already remembered, so it grows
-	// with the distinct IDs a pass meets, not with every payment to them.
+	// with the distinct IDs a pass meets, not with every payment to them, and at
+	// most to maxUnknownPaymentsPerPass; unnamed counts, per chain, the IDs met
+	// past that bound.
 	pending map[string][]unknownPayment
+	unnamed map[string]int
 	// max is the bound; zero means maxUnknownPaymentIDsRemembered (tests set less).
 	max int
+	// perPass is the bound on pending; zero means maxUnknownPaymentsPerPass (tests
+	// set less).
+	perPass int
 	// perLine is the number of IDs per line; zero means unknownPaymentsPerLine
 	// (tests set less).
 	perLine int
@@ -86,6 +105,17 @@ func (u *unknownPayments) note(chain, paymentID, txID string, amount uint64) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if _, seen := u.logged[paymentID]; seen {
+		return
+	}
+	perPass := u.perPass
+	if perPass <= 0 {
+		perPass = maxUnknownPaymentsPerPass
+	}
+	if len(u.pending[chain]) >= perPass {
+		if u.unnamed == nil {
+			u.unnamed = map[string]int{}
+		}
+		u.unnamed[chain]++
 		return
 	}
 	u.remember(paymentID)
@@ -124,6 +154,8 @@ func (u *unknownPayments) flush(chain string) {
 	u.mu.Lock()
 	batch := u.pending[chain]
 	delete(u.pending, chain)
+	unnamed := u.unnamed[chain]
+	delete(u.unnamed, chain)
 	perLine := u.perLine
 	u.mu.Unlock()
 	if len(batch) == 0 {
@@ -149,5 +181,9 @@ func (u *unknownPayments) flush(chain string) {
 		}
 		log.Printf("eventwatcher: no invoice found for %d payment ID(s) seen on %s for the first time since the gateway started%s: %s. These carry payment IDs of the form this gateway issues for invoices, but no invoice in this database has them: expected after a database restore (payments to invoices created after the backup) or with a database other than the one that issued them. Check each against the store's orders; each payment ID is logged once per run of the gateway, and its payments can be looked up in the wallet by it",
 			total, chain, part, strings.Join(names, ", "))
+	}
+	if unnamed > 0 {
+		log.Printf("eventwatcher: WARNING: no invoice found for %d more payment ID(s) seen on %s in the same pass, not named here: one pass names at most %d. So many are unlikely to come from a database restore: someone may be sending the wallet payments tagged with made-up payment IDs (each costs them a fee), which pay no invoice. A later pass names those it meets again",
+			unnamed, chain, total)
 	}
 }

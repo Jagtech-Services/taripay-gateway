@@ -593,10 +593,14 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
 - Every poll lists all of the account's outputs in the resource, spent ones
   included; the daemon has no incremental query. Anyone who knows the address in an
   Ootle invoice can make that list longer with dust payments, so the gateway reads it
-  as a stream and keeps only outputs that carry an invoice payment ID and are new or
-  changed since its last poll: its memory does not grow with the list, and no size
-  refuses it. A poll still fails if the daemon takes more than 60 seconds to send the
-  list (see DEPLOYMENT.md, Known limits).
+  as a stream and keeps only outputs that are new or changed since its last poll and
+  whose payment ID belongs to one of its invoices: its memory does not grow with the
+  list, and no size refuses it. Outputs tagged with payment IDs no invoice has (which
+  anyone can make up) are looked up a thousand to a database query as the list is
+  read, and only logged; the gateway does not record them, so after a restart they
+  cost one query per thousand, not a database transaction each. A poll still fails
+  if the daemon takes more than 60 seconds to send the list (see DEPLOYMENT.md,
+  Known limits).
 
 ## Invoice lifecycle and webhook events
 

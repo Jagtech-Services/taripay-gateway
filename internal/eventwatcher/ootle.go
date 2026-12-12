@@ -17,12 +17,25 @@ import (
 
 // ListOotleOutputsFunc returns the outputs the merchant's Ootle wallet has received
 // in the resource invoices are paid in (ootle.Client.ListOutputs bound to the
-// configured resource and account) for which keep returns true. The poller's keep
-// drops, as the list is read, every output it would skip anyway: one that carries no
-// invoice payment ID, has no value, or is unchanged since the poller last fed it
-// through the ledger. Anyone can add outputs to the wallet's list, so what a poll
-// holds must not grow with it. A nil keep keeps every output.
+// configured resource and account) for which keep returns true, calling keep once
+// for each output in the order it reads them. A nil keep keeps every output.
+//
+// Anyone can add outputs to the wallet's list, so what a poll holds must not grow
+// with it. The poller's keep (outputSieve) drops, as the list is read, every output
+// it would skip anyway: one that carries no invoice payment ID, has no value, or is
+// unchanged since the poller last fed it through the ledger. It takes the others
+// itself, in batches, and returns false for them too: a batch is checked against
+// the database in one query, and only outputs whose payment ID belongs to an
+// invoice are kept. So the list function returns nothing to the poller, and holds
+// nothing for it.
 type ListOotleOutputsFunc func(ctx context.Context, keep func(ootle.Output) bool) ([]ootle.Output, error)
+
+// ootleLookupBatch is how many listed outputs the poller collects before it asks
+// the database, in one query, which of their payment IDs belong to an invoice
+// (outputSieve). It bounds the outputs a poll holds that may turn out to match no
+// invoice. Not a policy value: a few hundred kilobytes of outputs, one query of a
+// thousand indexed IDs.
+const ootleLookupBatch = 1000
 
 // OotlePoller finds payments to Ootle invoices. The Ootle wallet daemon has no
 // per-payment lookup, so each pass lists the wallet's received outputs and feeds
@@ -119,7 +132,8 @@ func ootleOutputStatus(o ootle.Output, resource string) string {
 }
 
 // Poll runs one pass. It returns how many outputs it fed through the ledger (new
-// outputs and ones whose state changed since the last pass). A failure on one
+// outputs and ones whose state changed since the last pass, among those whose
+// payment ID belongs to an invoice: see outputSieve). A failure on one
 // output is retried on the next pass; the pass tries every output, then returns
 // one error giving the number that failed and the first failure (like Reconcile,
 // so a database outage is not a log line per output per poll), and does not count
@@ -130,8 +144,11 @@ func ootleOutputStatus(o ootle.Output, resource string) string {
 // grace keeps open for an on-time payment, is not a failure either: it is left for
 // a pass after the invoice has been decided (errHeldForWallet), and keeps the date
 // the pass that first saw it gave it. Nor is an output whose payment ID matches no
-// invoice in this database: it is skipped, and its payment ID is logged once per
-// run of the gateway, together with the others the pass met (unknownPayments). A failure to list the wallet's outputs is returned at once.
+// invoice in this database: it is set aside as the list is read (outputSieve,
+// which looks payment IDs up a batch at a time), and its payment ID is logged once
+// per run of the gateway, together with the others the pass met (unknownPayments).
+// A failure to list the wallet's outputs, or to look their payment IDs up, fails
+// the pass before anything is recorded.
 //
 // An output this pass sees for the first time was not listed when the last
 // complete pass that counted listed the wallet's outputs, so it reached the
@@ -182,11 +199,15 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 	}
 	start := time.Now()
 	lag := p.watcher.OotleListLag()
-	outputs, err := p.list(ctx, p.wanted)
+	sieve := &outputSieve{p: p, ctx: ctx}
+	listed, err := p.list(ctx, sieve.keep)
 	if err != nil {
 		p.answeringSince = time.Time{}
 		return 0, fmt.Errorf("eventwatcher: poll ootle: list outputs: %w", err)
 	}
+	sieve.flush()
+	// A list function that ignores keep returns the outputs itself.
+	outputs := append(sieve.kept, listed...)
 	if p.answeringSince.IsZero() || p.answeringSince.After(start) {
 		p.answeringSince = start
 	}
@@ -201,6 +222,12 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 		// would stay until real time passed it.
 		log.Printf("eventwatcher: poll ootle: WARNING: the date new outputs are dated by, the start of %s (%s), is after this poll started (%s): the clock has been set back since. New outputs are dated by this poll instead; a payment the daemon listed in between may be dated later than it was made", p.datedByText(), p.lastComplete.UTC().Format(time.RFC3339), start.UTC().Format(time.RFC3339))
 		p.lastComplete, p.fromEarlierRun = start, false
+	}
+
+	if sieve.err != nil {
+		// Like an output that could not be recorded: retried on the next poll,
+		// which then has the whole list to go through again.
+		return 0, fmt.Errorf("eventwatcher: poll ootle: look up which listed outputs carry an invoice's payment ID: %w", sieve.err)
 	}
 
 	observedAt := p.lastComplete.Add(-lag)
@@ -304,6 +331,77 @@ func (p *OotlePoller) wanted(o ootle.Output) bool {
 		return false
 	}
 	return p.applied[o.ID] != outputState(o, o.CreditProblem(p.resource))
+}
+
+// outputSieve is the keep function of one poll (see ListOotleOutputsFunc). It
+// collects the outputs the poll wants (OotlePoller.wanted) in batches of
+// ootleLookupBatch, asks the database which of their payment IDs belong to an
+// invoice (invoice.Store.KnownPaymentIDs), keeps those outputs, and settles the
+// others as feeding them through the ledger would have: their payment IDs go to
+// the unknown-payment log (unknownPayments) and they are remembered as applied, so
+// later polls skip them. Before, every such output was held in full until the list
+// had been read and then cost a database transaction of its own, after every
+// restart of the gateway: anyone can tag outputs to the merchant's account with
+// made-up payment IDs of the right form, and a list of some hundred thousand of
+// them took longer than the poll's time limit, so Ootle polls failed (Ootle
+// invoices held, none issued, GET /health reporting Ootle down) until enough polls
+// had worked through them. Now a poll holds at most one batch of outputs that
+// match no invoice, and spends one query per batch on them.
+//
+// A failed lookup stops the sieve: it takes nothing more, and the poll fails (err)
+// and is retried. A poller without an invoice store (tests of the poller's own
+// logic) keeps every output it wants.
+type outputSieve struct {
+	p     *OotlePoller
+	ctx   context.Context
+	batch []ootle.Output
+	kept  []ootle.Output
+	err   error
+}
+
+// keep takes o if the poll wants it, and always returns false: the sieve holds
+// what it keeps itself.
+func (s *outputSieve) keep(o ootle.Output) bool {
+	if s.err != nil || !s.p.wanted(o) {
+		return false
+	}
+	s.batch = append(s.batch, o)
+	if len(s.batch) >= ootleLookupBatch {
+		s.flush()
+	}
+	return false
+}
+
+// flush settles the batch: see outputSieve.
+func (s *outputSieve) flush() {
+	if len(s.batch) == 0 || s.err != nil {
+		return
+	}
+	defer func() { s.batch = s.batch[:0] }()
+	store := s.p.watcher.invoiceStore
+	if store == nil {
+		s.kept = append(s.kept, s.batch...)
+		return
+	}
+	ids := make([]string, 0, len(s.batch))
+	for _, o := range s.batch {
+		ids = append(ids, string(o.DestinationTag))
+	}
+	known, err := store.KnownPaymentIDs(s.ctx, ids)
+	if err != nil {
+		s.err = err
+		return
+	}
+	for _, o := range s.batch {
+		paymentID := string(o.DestinationTag)
+		if known[paymentID] {
+			s.kept = append(s.kept, o)
+			continue
+		}
+		s.p.watcher.unknown.note(invoice.ChainOotle, paymentID, o.ID, o.Value)
+		s.p.applied[o.ID] = outputState(o, o.CreditProblem(s.p.resource))
+		delete(s.p.heldBack, o.ID)
+	}
 }
 
 // outputState is what the poller remembers of an output it has fed through the

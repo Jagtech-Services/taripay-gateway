@@ -876,6 +876,34 @@ func (s *Store) ListUnsettledPaymentIDs(ctx context.Context, chain string) ([]st
 	return out, nil
 }
 
+// KnownPaymentIDs reports which of paymentIDs are the payment ID of an invoice in
+// this database, on either chain, in one query: the Ootle poller asks it for a
+// batch of listed outputs at a time, so that an output whose payment ID matches no
+// invoice (anyone can tag outputs to the merchant's account with made-up IDs)
+// costs no database transaction of its own.
+func (s *Store) KnownPaymentIDs(ctx context.Context, paymentIDs []string) (map[string]bool, error) {
+	known := make(map[string]bool, len(paymentIDs))
+	if len(paymentIDs) == 0 {
+		return known, nil
+	}
+	rows, err := s.db.Query(ctx, `SELECT payment_id FROM invoices WHERE payment_id = ANY($1::text[])`, paymentIDs)
+	if err != nil {
+		return nil, fmt.Errorf("invoice: look up payment ids: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var paymentID string
+		if err := rows.Scan(&paymentID); err != nil {
+			return nil, fmt.Errorf("invoice: look up payment ids: scan: %w", err)
+		}
+		known[paymentID] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("invoice: look up payment ids: rows: %w", err)
+	}
+	return known, nil
+}
+
 // ListClosedPaymentIDsSince returns the payment IDs of closed (terminal) invoices
 // on chain that closed, or whose expires_at passed, after since: the later of
 // closed_at and expires_at is after since. Oldest first. It feeds the look-back
