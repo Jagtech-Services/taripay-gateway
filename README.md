@@ -224,12 +224,12 @@ Every error from the invoice endpoints is a JSON object:
 |---|---|---|---|
 | `200` | The order's open invoice for the same amount and chain, unchanged. | The invoice is now cancelled, or already was. | The invoice. |
 | `201` | A new invoice. | | |
-| `400` | The body is larger than 64 KiB, or is not a single JSON object (including anything but whitespace after the object); `order_ref` is missing or longer than 255 bytes; `amount_utari` is missing, 0 or too large; or `chain` is not `l1` or `ootle`, or names a chain this gateway has not enabled. | The id is not a UUID. | The id is not a UUID. |
+| `400` | The body is larger than 64 KiB, or is not a single JSON object (including anything but whitespace after the object); `order_ref` is missing or longer than 255 bytes; `amount_utari` is missing, 0 or too large; or `chain` is not `l1` or `ootle`, or names a chain this gateway has not enabled and the order has no open invoice (an order whose open invoice is on a chain switched off since still gets `200` or `409` with it). | The id is not a UUID. | The id is not a UUID. |
 | `401` | The API token is missing or wrong. The body is `{"error":"unauthorized"}`. | The same. | |
 | `404` | | No invoice has this id. | No invoice has this id. |
 | `409` | The order already has an open invoice for a different amount or on a different chain, or its `pending` invoice is past its `expires_at` but not `expired` yet. | A payment has been seen for the invoice (`seen` or `underpaid`), or it is closed in another way (`confirmed`, `expired`, or `rejected` on an invoice from an older version). | |
 | `500` | The gateway's own database failed. | The same. | The same. |
-| `502` | The wallet could not supply an address, so no invoice was created. | | |
+| `502` | The wallet could not supply an address, so no invoice was created. On `ootle` this also means the gateway is not issuing Ootle invoices at the moment (see [Ootle invoices](#ootle-layer-2-invoices)), which can last until the operator acts (for example after the receiving account or resource was changed); `GET /health`'s `ootle_connected` tells that apart from a passing failure, and the store can offer layer 1 meanwhile. | | |
 | `503` | No API token is configured, so the endpoint is disabled. | The same. | |
 
 A `400`, `401` or `404` will happen again if the same request is sent unchanged. A `409`

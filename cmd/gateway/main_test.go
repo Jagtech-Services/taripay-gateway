@@ -1859,6 +1859,63 @@ func TestPostInvoice_OverduePendingInvoiceIsAConflictUntilExpired(t *testing.T) 
 
 // A failure of the gateway's own database is a 500, not the wallet's 502, and its
 // detail stays in the log.
+// With Ootle switched off while an Ootle invoice is open, POST /invoice for that
+// invoice's order still answers from the database, as the README documents: 200
+// for the same request, 409 with the invoice for a different amount or once it is
+// overdue. Only an order with no open invoice gets the 400 for a chain the gateway
+// has not enabled.
+func TestPostInvoice_OotleOffStillReturnsTheOrdersOpenOotleInvoice(t *testing.T) {
+	var store *invoice.Store
+	srv := setupTestServerWithStore(t, nil, func(s *invoice.Store) { store = s })
+	ctx := context.Background()
+	// Issued by an earlier run that had Ootle on.
+	earlier := invoice.NewStore(store.Pool(), func(string) (string, error) { return "unused", nil }).
+		WithChainResolver(invoice.ChainOotle, func(paymentID string) (string, error) { return "otl-" + paymentID, nil })
+	open, _, err := earlier.CreateOrGetOn(ctx, invoice.ChainOotle, "order-ootle-off", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create the Ootle invoice: %v", err)
+	}
+
+	post := func(orderRef string, amount uint64) (int, []byte) {
+		t.Helper()
+		body, _ := json.Marshal(createInvoiceRequest{OrderRef: orderRef, AmountUTari: amount, Chain: invoice.ChainOotle})
+		return doAPI(t, http.MethodPost, srv.URL+"/invoice", body)
+	}
+	wantInvoice := func(step string, wantStatus, status int, body []byte) {
+		t.Helper()
+		if status != wantStatus {
+			t.Fatalf("%s: status %d, want %d (body %s)", step, status, wantStatus, body)
+		}
+		var got struct {
+			ID      string          `json:"id"`
+			Invoice invoiceResponse `json:"invoice"`
+		}
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatalf("%s: decode body: %v (%s)", step, err, body)
+		}
+		id := got.ID
+		if wantStatus == http.StatusConflict {
+			id = got.Invoice.ID
+		}
+		if id != open.ID.String() {
+			t.Errorf("%s: invoice %q, want the open Ootle invoice %s (body %s)", step, id, open.ID, body)
+		}
+	}
+
+	status, body := post("order-ootle-off", 1000)
+	wantInvoice("same request", http.StatusOK, status, body)
+	status, body = post("order-ootle-off", 2000)
+	wantInvoice("different amount", http.StatusConflict, status, body)
+	if _, err := store.Pool().Exec(ctx, `UPDATE invoices SET expires_at = now() - interval '1 minute' WHERE id = $1`, open.ID); err != nil {
+		t.Fatalf("backdate expires_at: %v", err)
+	}
+	status, body = post("order-ootle-off", 1000)
+	wantInvoice("overdue", http.StatusConflict, status, body)
+	if status, body := post("order-ootle-new", 1000); status != http.StatusBadRequest {
+		t.Errorf("new order on ootle: status %d, want 400 (body %s)", status, body)
+	}
+}
+
 func TestPostInvoice_DatabaseFailureIs500(t *testing.T) {
 	srv, store := setupTestServerAndStore(t)
 	if _, err := store.Pool().Exec(context.Background(), `DROP TABLE invoices CASCADE`); err != nil {
