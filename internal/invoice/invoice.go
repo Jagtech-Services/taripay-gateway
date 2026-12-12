@@ -210,13 +210,24 @@ func (s *Store) Create(ctx context.Context, orderRef string, amountUTari uint64,
 }
 
 // ErrOrderRefConflict is returned by CreateOrGet when orderRef already has an open
-// invoice for a DIFFERENT amount. Returning that invoice would hand the caller an
-// address for the wrong amount; creating a second one would leave two open invoices
-// for one order.
+// invoice for a DIFFERENT amount or chain, or one that is past its expires_at but
+// not closed yet (ErrOrderRefOverdue). Returning that invoice would hand the caller
+// an address for the wrong amount; creating a second one would leave two open
+// invoices for one order.
 //
 // The conflicting invoice is returned alongside this error (as the invoice result,
 // not inside the error), so the caller can show it, read it later or cancel it.
 var ErrOrderRefConflict = errors.New("invoice: order_ref has an open invoice for a different amount or chain")
+
+// ErrOrderRefOverdue, an ErrOrderRefConflict, is returned by CreateOrGet when
+// orderRef's open invoice is still "pending" but past its expires_at, whatever
+// amount and chain are asked for. Such an invoice is not closed yet: the expiry
+// sweep waits until the gateway has checked the wallet since the deadline
+// (internal/eventwatcher's expiry gate), and a payment made on time may still
+// confirm it. A new invoice now could bill the order twice, and handing the old
+// address out again would invite a payment that is late. The invoice is returned
+// alongside this error, like any conflict.
+var ErrOrderRefOverdue = fmt.Errorf("%w: its pending invoice is past its expires_at but not closed yet", ErrOrderRefConflict)
 
 // ErrAddressUnavailable (wrapped) means the wallet could not supply an address for a
 // new invoice, so none was created. Any other error from CreateOrGet is a failure of
@@ -267,8 +278,11 @@ func (s *Store) GetSnapshot(ctx context.Context, id uuid.UUID) (*Snapshot, error
 //     as-is, so a retried request gets the same invoice and address.
 //   - An open invoice for orderRef with a different amount is ErrOrderRefConflict,
 //     returned together with that invoice.
-//   - An invoice that is still "pending" but already past its expires_at is about to
-//     be closed by the expiry sweep; it is not reused, and a new invoice is created.
+//   - An invoice that is still "pending" but already past its expires_at is
+//     ErrOrderRefOverdue (an ErrOrderRefConflict), returned together with that
+//     invoice, whatever the amount and chain: it stays open until the expiry sweep
+//     closes it, which waits for a wallet check, and a payment made on time may
+//     still confirm it. Once it is expired, a new invoice is created.
 //
 // See CreateOrGetSnapshot for how concurrent requests and the wallet call are
 // handled.
@@ -373,10 +387,11 @@ func (s *Store) CreateOrGetSnapshot(ctx context.Context, chain, orderRef string,
 // transaction) and decides what it means for a request for amountUTari on chain:
 //
 //   - (invoice, nil): the request is answered by this invoice;
-//   - (invoice, ErrOrderRefConflict): this invoice conflicts with the request;
-//   - (nil, nil): there is no usable open invoice, so a new one is to be created.
-//     A "pending" invoice already past its expires_at counts as none: the expiry
-//     sweep is about to close it;
+//   - (invoice, ErrOrderRefConflict): this invoice conflicts with the request.
+//     A "pending" invoice already past its expires_at always does
+//     (ErrOrderRefOverdue): it is still open, and may yet be confirmed by a payment
+//     made on time;
+//   - (nil, nil): there is no open invoice, so a new one is to be created;
 //   - (nil, other error): the lookup failed.
 func openInvoiceFor(ctx context.Context, db queryRower, chain, orderRef string, amountUTari uint64) (*Snapshot, error) {
 	existing, err := getActiveSnapshotByOrderRef(ctx, db, orderRef)
@@ -390,7 +405,7 @@ func openInvoiceFor(ctx context.Context, db queryRower, chain, orderRef string, 
 	inv := existing.Invoice
 	switch {
 	case inv.Status == StatusPending && time.Now().After(inv.ExpiresAt):
-		return nil, nil
+		return existing, fmt.Errorf("%w: order_ref %s, invoice %s expired at %s and is waiting to be closed", ErrOrderRefOverdue, orderRef, inv.ID, inv.ExpiresAt.UTC().Format(time.RFC3339))
 	case inv.Chain != chain:
 		return existing, fmt.Errorf("%w: order_ref %s, existing invoice %s is on chain %q, requested %q", ErrOrderRefConflict, orderRef, inv.ID, inv.Chain, chain)
 	case inv.AmountUTari != amountUTari:
