@@ -33,6 +33,7 @@ import (
 	"github.com/Jagtech-Services/taripay-gateway/internal/httpauth"
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
 	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
+	"github.com/Jagtech-Services/taripay-gateway/internal/walletconn"
 	"github.com/Jagtech-Services/taripay-gateway/internal/webhook"
 )
 
@@ -150,7 +151,9 @@ const walletRPCTimeout = 15 * time.Second
 // comment), so the returned config.Flags below simply never populates them (left at
 // their zero value ""), letting config.Load fall through to env/file for both.
 // -admin-auth-token is still registered (an earlier, documented decision); the env
-// var is the safer way to set it, for the same process-list reason.
+// var is the safer way to set it, for the same process-list reason. The wallet gRPC
+// password has no flag either (TARIPAY_WALLET_GRPC_PASSWORD or the config file
+// only), while its username, which is not secret, has -wallet-grpc-username.
 //
 // -confirmation-depth and -invoice-ttl-minutes fill config.Flags' pointer fields
 // only when they were actually given (fs.Visit), so an absent flag falls through to
@@ -159,6 +162,9 @@ func parseFlags(fs *flag.FlagSet, args []string) (flags config.Flags, printVersi
 	configFile := fs.String("config", "", "Path to a TOML config file (env: TARIPAY_CONFIG_FILE)")
 	network := fs.String("network", "", "Tari network the wallets must be on: "+strings.Join(config.Networks, ", ")+" (env: TARIPAY_NETWORK; default: "+config.DefaultNetwork+")")
 	walletGRPCAddr := fs.String("wallet-grpc-addr", "", "minotari_console_wallet gRPC address (env: TARIPAY_WALLET_GRPC_ADDR; default: "+config.DefaultWalletGRPCAddress+")")
+	walletGRPCUsername := fs.String("wallet-grpc-username", "", "Username of the wallet's grpc_authentication setting; the password is TARIPAY_WALLET_GRPC_PASSWORD, which has no flag (env: TARIPAY_WALLET_GRPC_USERNAME; no default, no credentials are sent if unset)")
+	walletGRPCTLSCAFile := fs.String("wallet-grpc-tls-ca-file", "", "PEM file of the CA certificate(s) the wallet's TLS certificate must chain to, such as the wallet's wallet_ca.pem; setting it turns TLS on (env: TARIPAY_WALLET_GRPC_TLS_CA_FILE; no default, plaintext if unset)")
+	walletGRPCTLSServerName := fs.String("wallet-grpc-tls-server-name", "", "Name the wallet's TLS certificate must carry; localhost for a certificate from the wallet's create-tls-certs reached by another name (env: TARIPAY_WALLET_GRPC_TLS_SERVER_NAME; default: the host in the wallet gRPC address)")
 	httpAddr := fs.String("http-addr", "", "HTTP listen address (env: TARIPAY_HTTP_LISTEN_ADDR; default: "+config.DefaultHTTPListenAddr+")")
 	confirmationDepth := fs.Int("confirmation-depth", 0, fmt.Sprintf("Confirmations a layer-1 payment needs, at least 1 (env: TARIPAY_CONFIRMATION_DEPTH; default: %d)", config.DefaultConfirmationDepth))
 	invoiceTTLMinutes := fs.Int("invoice-ttl-minutes", 0, fmt.Sprintf("Minutes a new invoice can be paid for, at least 1 (env: TARIPAY_INVOICE_TTL_MINUTES; default: %d)", config.DefaultInvoiceTTLMinutes))
@@ -172,13 +178,16 @@ func parseFlags(fs *flag.FlagSet, args []string) (flags config.Flags, printVersi
 	}
 
 	flags = config.Flags{
-		ConfigFile:         *configFile,
-		Network:            *network,
-		WalletGRPCAddress:  *walletGRPCAddr,
-		HTTPListenAddr:     *httpAddr,
-		WebhookCallbackURL: *webhookCallbackURL,
-		AdminAuthToken:     *adminAuthToken,
-		OotleWalletdURL:    *ootleWalletdURL,
+		ConfigFile:              *configFile,
+		Network:                 *network,
+		WalletGRPCAddress:       *walletGRPCAddr,
+		WalletGRPCUsername:      *walletGRPCUsername,
+		WalletGRPCTLSCAFile:     *walletGRPCTLSCAFile,
+		WalletGRPCTLSServerName: *walletGRPCTLSServerName,
+		HTTPListenAddr:          *httpAddr,
+		WebhookCallbackURL:      *webhookCallbackURL,
+		AdminAuthToken:          *adminAuthToken,
+		OotleWalletdURL:         *ootleWalletdURL,
 		// PostgresDSN/WebhookHMACSecret: intentionally left unset (see this
 		// function's doc comment above) — config.Load still resolves both
 		// from env var/config file.
@@ -253,12 +262,31 @@ func main() {
 	// One wallet gRPC client for the whole process (single-tenant: one gateway, one
 	// wallet). walletGRPC.New performs no I/O — the connection is established
 	// lazily on first use — so a wallet that is down at startup surfaces through
-	// the individual calls and GET /health, not here.
-	wallet, err := walletGRPC.New(cfg.WalletGRPCAddress)
+	// the individual calls and GET /health, not here. The dial options carry the
+	// TLS settings and credentials (see internal/walletconn); building them reads
+	// the CA file, so a bad one stops the gateway before anything talks to the
+	// wallet.
+	walletDialOpts, err := walletconn.DialOptions(walletconn.Settings{
+		Username:   cfg.WalletGRPCUsername,
+		Password:   cfg.WalletGRPCPassword,
+		CAFile:     cfg.WalletGRPCTLSCAFile,
+		ServerName: cfg.WalletGRPCTLSServerName,
+	})
+	if err != nil {
+		log.Fatalf("gateway: %v", err)
+	}
+	wallet, err := walletGRPC.New(cfg.WalletGRPCAddress, walletDialOpts...)
 	if err != nil {
 		log.Fatalf("gateway: wallet grpc client: %v", err)
 	}
 	defer func() { _ = wallet.Close() }()
+
+	// Does the layer-1 wallet accept the gateway's credentials and allow every
+	// method the gateway uses? A refusal stops the gateway here, naming what to
+	// fix; a wallet that is down only warns.
+	if err := checkWalletAccess(ctx, walletAccessProbes(wallet, eventStreamProbeWindow)); err != nil {
+		log.Fatalf("gateway: %v", err)
+	}
 
 	// Which network is the layer-1 wallet on? A wallet on another network than
 	// cfg.Network stops the gateway here, before the database is touched. A wallet
@@ -470,15 +498,20 @@ func newL1AddressResolver(ctx context.Context, getPaymentIDAddress paymentIDAddr
 // checkL1WalletNetwork asks the layer-1 wallet for its address at startup
 // (getAddresses is walletGRPC.Client.GetAddresses in production), within
 // walletRPCTimeout, and logs which network the wallet is on. It returns an error,
-// which stops the gateway, only when the wallet is on another network than
-// network. A wallet that cannot be reached, or whose address cannot be decoded, is
-// only warned about: newL1AddressResolver checks every invoice address again, so
-// no invoice is created with an unchecked address either way.
+// which stops the gateway, when the wallet is on another network than network, and
+// when the wallet refuses the call (the gateway's credentials, or the method under
+// its grpc_server_allow_methods): both are configuration errors, not outages. A
+// wallet that cannot be reached, or whose address cannot be decoded, is only warned
+// about: newL1AddressResolver checks every invoice address again, so no invoice is
+// created with an unchecked address either way.
 func checkL1WalletNetwork(ctx context.Context, getAddresses walletAddressesFunc, network string) error {
 	ctx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
 	defer cancel()
 	addrs, err := getAddresses(ctx)
 	if err != nil {
+		if walletconn.IsRefusal(err) {
+			return fmt.Errorf("layer-1 wallet: %w; refusing to start", err)
+		}
 		log.Printf("gateway: WARNING: layer-1 wallet not reachable yet, so its network could not be checked at startup (each invoice address is still checked against %s): %v", network, err)
 		return nil
 	}
