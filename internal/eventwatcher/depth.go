@@ -279,7 +279,8 @@ func (w *Watcher) handleGatedEvent(ctx context.Context, paymentID, txID, walletS
 
 	tip, err := w.chainTip(ctx)
 	if err != nil {
-		log.Printf("eventwatcher: %v (holding tx_id=%s as seen)", err, txID)
+		// chainTip's errors already start with "eventwatcher:".
+		log.Printf("%v (holding tx_id=%s as seen)", err, txID)
 	}
 	txns, err := w.lookup(paymentID)
 	if err != nil {

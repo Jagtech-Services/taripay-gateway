@@ -825,9 +825,24 @@ gateway: eventwatcher: opening the wallet's transaction event stream
 
 With Ootle switched on, the fifth line is instead
 `gateway: ootle invoices enabled: network ..., account ..., address ..., resource ...`.
-A new wallet that has not scanned any blocks yet adds one line,
-`the layer-1 wallet reports no chain height yet`, which is not repeated until the wallet
-has reported a height (and then lost it again).
+A new wallet that has not scanned any blocks yet adds two lines. Neither is repeated
+until the wallet has reported a height (and then lost it again):
+
+```
+eventwatcher: the layer-1 wallet reports no chain height yet; holding mined payments as seen until it does (logged once until the wallet reports a height)
+eventwatcher: layer-1 wallet check incomplete: the wallet reports no chain height yet — unpaid layer-1 invoices past their deadline are held open until the wallet has been checked again
+```
+
+Until the wallet reports a height:
+
+- each payment event it sends adds
+  `eventwatcher: wallet reports no chain height yet (holding tx_id=... as seen)`;
+- while payments are waiting for confirmations, the confirmation loop logs
+  `gateway: confirmation loop: eventwatcher: wallet reports no chain height yet` when
+  this starts and every 10 minutes;
+- after 40 minutes, `GET /health` answers `503` with `"wallet_checked":false`.
+
+To find all of these lines, search the log for `no chain height yet`.
 
 Each `WARNING` says what is missing or wrong and what is switched off because of it:
 an unrecognised `TARIPAY_` variable, a short secret, the webhook settings, the admin
