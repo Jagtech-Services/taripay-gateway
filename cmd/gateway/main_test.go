@@ -454,6 +454,75 @@ func TestPostInvoice_OversizedBodyReturns400(t *testing.T) {
 	verifyNoRowForOrderRef(t, "order-oversized")
 }
 
+// TestPostInvoice_BodyMustBeOneJSONObject covers what comes after the JSON object.
+// The whole body counts toward the size cap, and nothing but whitespace may follow
+// the object: a body whose object ends early but which carries more than
+// maxInvoiceBodyBytes in total is too large, and trailing garbage or a second JSON
+// value is not a valid body. Neither may create an invoice. A trailing newline,
+// which many HTTP clients add, is still accepted.
+func TestPostInvoice_BodyMustBeOneJSONObject(t *testing.T) {
+	srv := setupTestServer(t, nil)
+
+	object := func(orderRef string) string {
+		return `{"order_ref":"` + orderRef + `","amount_utari":1000}`
+	}
+
+	tests := []struct {
+		name       string
+		orderRef   string
+		trailer    string
+		wantStatus int
+		wantError  string
+	}{
+		{
+			name:       "whitespace after the object pushes the body over the cap",
+			orderRef:   "order-trailing-space-oversized",
+			trailer:    strings.Repeat(" ", maxInvoiceBodyBytes),
+			wantStatus: http.StatusBadRequest,
+			wantError:  "request body too large",
+		},
+		{
+			name:       "garbage after the object",
+			orderRef:   "order-trailing-garbage",
+			trailer:    "garbage",
+			wantStatus: http.StatusBadRequest,
+			wantError:  "invalid JSON body",
+		},
+		{
+			name:       "a second JSON object after the first",
+			orderRef:   "order-trailing-object",
+			trailer:    `{"order_ref":"other","amount_utari":1}`,
+			wantStatus: http.StatusBadRequest,
+			wantError:  "invalid JSON body",
+		},
+		{
+			name:       "a trailing newline is accepted",
+			orderRef:   "order-trailing-newline",
+			trailer:    "\n",
+			wantStatus: http.StatusCreated,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := doAPI(t, http.MethodPost, srv.URL+"/invoice", []byte(object(tc.orderRef)+tc.trailer))
+			if status != tc.wantStatus {
+				t.Fatalf("status = %d, want %d, body: %s", status, tc.wantStatus, body)
+			}
+			if tc.wantStatus == http.StatusCreated {
+				return
+			}
+			var got errorResponse
+			if err := json.Unmarshal(body, &got); err != nil {
+				t.Fatalf("decode error response: %v (body %s)", err, body)
+			}
+			if !strings.Contains(got.Error, tc.wantError) {
+				t.Errorf("error = %q, want it to contain %q", got.Error, tc.wantError)
+			}
+			verifyNoRowForOrderRef(t, tc.orderRef)
+		})
+	}
+}
+
 // ---- generic-error-response tests (task brief part 3, I4 security-boundaries
 // persona) ----
 

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/http"
@@ -857,16 +858,25 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 	// an unguessable UUID, and a customer-facing checkout page needs to poll it.
 	createInvoice := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Body-size cap: an unbounded request body is a memory-exhaustion
-		// vector. A body over
-		// the limit makes r.Body's next Read return an *http.MaxBytesError,
-		// which json.NewDecoder surfaces as a normal Decode error below —
-		// handled identically to any other malformed-body case, i.e. a
-		// clean 400, never a panic/500.
-		r.Body = http.MaxBytesReader(w, r.Body, maxInvoiceBodyBytes)
-
+		// vector. The whole body is read under the cap and must hold exactly
+		// one JSON value. A json.Decoder would stop at the end of the first
+		// value, so a body whose object ends early would slip past the cap
+		// however long it is, and trailing garbage would be ignored. Reading
+		// the body in full and then json.Unmarshal (which rejects anything
+		// but whitespace after the value) makes both a clean 400.
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxInvoiceBodyBytes))
+		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("request body too large: the limit is %d bytes", maxInvoiceBodyBytes))
+				return
+			}
+			writeError(w, http.StatusBadRequest, "could not read the request body: "+err.Error())
+			return
+		}
 		var req createInvoiceRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		if err := json.Unmarshal(raw, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body: the body must be a single JSON object: "+err.Error())
 			return
 		}
 		if req.OrderRef == "" {
