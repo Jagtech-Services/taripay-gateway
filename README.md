@@ -514,8 +514,9 @@ does not apply to an event is still present, as an empty string or `0`.
 
 One order can have several invoices over time. Once an order's invoice is closed
 (confirmed, expired or cancelled), `POST /invoice` with the same `order_ref` creates a
-new one, and an unpaid invoice that is already past its `expires_at` is replaced by a
-new one even before the gateway has marked it `expired`. Webhooks about the earlier
+new one. A `pending` invoice past its `expires_at` is not closed: it stays the order's
+invoice, and `POST /invoice` for the order answers `409` with it, until the gateway
+closes it (as `expired`, or as `confirmed` if an on-time payment turns up). Webhooks about the earlier
 invoice can still arrive after the new one exists: any webhook for it that was still
 being retried (including its `payment.confirmed`, if the store's endpoint was down
 when that was first sent), its `invoice.expired`, or a `payment.late` for money sent
@@ -540,9 +541,12 @@ money:
   expiring says nothing about the current one, which may already be paid.
 
 Before calling `POST /invoice` again for an order that already has an invoice (for
-example when the customer reloads the checkout page), the store can read that invoice
-with `GET /invoice/{id}`. If it is `confirmed`, the order is paid and needs no new
-invoice.
+example when the customer reloads the checkout page), the store must read that invoice
+with `GET /invoice/{id}` and follow
+[Retries and billing an order again](#retries-and-billing-an-order-again): do not bill
+the order again if it is `seen`, `underpaid` or `confirmed`, if it is `expired` or
+`cancelled` with money received or seen, or if it is still `pending` past its
+`expires_at`.
 
 ### Delivery
 
