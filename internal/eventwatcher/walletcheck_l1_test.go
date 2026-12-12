@@ -2,6 +2,7 @@ package eventwatcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -680,6 +681,63 @@ func TestL1CheckOverdue(t *testing.T) {
 		}
 		if err := s.w.L1CheckOverdue(s.at(81 * time.Minute)); err != nil {
 			t.Fatalf("after the wallet moved again: %v", err)
+		}
+	})
+}
+
+// GET /health logs a failure again when its kind changes, not when only its text
+// does (the text carries ages and heights that change on every probe). So the
+// errors L1CheckOverdue and OotlePollHealth return are HealthErrors whose Kind
+// stays the same while the reason does, and changes when it does.
+func TestHealthErrors_KindSaysWhatIsWrongNotForHowLong(t *testing.T) {
+	kind := func(t *testing.T, err error) string {
+		t.Helper()
+		var he *HealthError
+		if !errors.As(err, &he) || he.Kind == "" {
+			t.Fatalf("error %v is not a HealthError with a kind", err)
+		}
+		return he.Kind
+	}
+	t.Run("layer 1", func(t *testing.T) {
+		s := productionGate(t)
+		for at := time.Duration(0); at <= 50*time.Minute; at += 2 * time.Minute {
+			s.pass(at, 100)
+		}
+		stuck41, stuck45 := s.w.L1CheckOverdue(s.at(41*time.Minute)), s.w.L1CheckOverdue(s.at(45*time.Minute))
+		if stuck41.Error() == stuck45.Error() || kind(t, stuck41) != kind(t, stuck45) {
+			t.Errorf("stuck, four minutes apart: %q (%s) and %q (%s); want new text, same kind", stuck41, kind(t, stuck41), stuck45, kind(t, stuck45))
+		}
+		s.pass(52*time.Minute, 200) // 100 blocks in two minutes
+		catchingUp := s.w.L1CheckOverdue(s.at(53 * time.Minute))
+		if kind(t, catchingUp) == kind(t, stuck45) {
+			t.Errorf("stuck, then catching up: both of kind %q", kind(t, catchingUp))
+		}
+		s.pass(54*time.Minute, 201)
+		settling := s.w.L1CheckOverdue(s.at(55 * time.Minute))
+		if kind(t, settling) == kind(t, catchingUp) {
+			t.Errorf("catching up, then settling: both of kind %q", kind(t, settling))
+		}
+	})
+	t.Run("ootle", func(t *testing.T) {
+		const staleAfter, lag = time.Minute, 2 * time.Minute
+		w := (&Watcher{}).WithOotleListLag(lag)
+		t0 := time.Unix(1_800_000_000, 0)
+		none := w.OotlePollHealth(t0, staleAfter)
+		w.noteOotlePoll(t0, t0, true)
+		stale1, stale2 := w.OotlePollHealth(t0.Add(2*time.Minute), staleAfter), w.OotlePollHealth(t0.Add(3*time.Minute), staleAfter)
+		if stale1.Error() == stale2.Error() || kind(t, stale1) != kind(t, stale2) {
+			t.Errorf("stale, a minute apart: %q (%s) and %q (%s); want new text, same kind", stale1, kind(t, stale1), stale2, kind(t, stale2))
+		}
+		if kind(t, none) == kind(t, stale1) {
+			t.Errorf("no poll yet, then stale: both of kind %q", kind(t, none))
+		}
+		// Polls complete again but do not count for longer than staleAfter plus
+		// the list lag.
+		w.noteOotlePoll(t0.Add(4*time.Minute), t0.Add(4*time.Minute), false)
+		w.noteOotlePoll(t0.Add(8*time.Minute), t0.Add(8*time.Minute), false)
+		uncounted := w.OotlePollHealth(t0.Add(8*time.Minute), staleAfter)
+		if kind(t, uncounted) == kind(t, stale2) {
+			t.Errorf("stale, then not counting: both of kind %q (%v)", kind(t, uncounted), uncounted)
 		}
 	})
 }

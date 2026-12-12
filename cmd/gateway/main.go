@@ -389,8 +389,7 @@ func main() {
 		log.Fatalf("gateway: admin: %v", err)
 	}
 
-	walletChecked := func() error { return watcher.L1CheckOverdue(time.Now()) }
-	handler := newHandler(invoiceStore, time.Duration(cfg.InvoiceTTLMinutes)*time.Minute, database.Pool, getWalletConnectivity, ootleHealth, walletChecked, version, cfg.APIAuthToken, watcher.Cancel)
+	handler := gatewayHandler(invoiceStore, time.Duration(cfg.InvoiceTTLMinutes)*time.Minute, database.Pool, getWalletConnectivity, ootleHealth, watcher, version, cfg.APIAuthToken)
 	if cfg.APIAuthToken == "" {
 		log.Printf("gateway: WARNING: no API auth token configured (TARIPAY_API_AUTH_TOKEN / api_auth_token) — POST /invoice and POST /invoice/{id}/cancel are DISABLED and will answer 503 until one is set")
 	}
@@ -1012,6 +1011,28 @@ type ootleHealthFunc func(ctx context.Context) error
 // production). Nil means expiry does not wait for the wallet.
 type walletCheckedFunc func() error
 
+// healthFailureKind is the failureLog key for a failure of the Ootle or layer-1
+// check GET /health reports. Their text carries an age that changes on every
+// probe, so it cannot be the key, or every probe would be logged; the kind of
+// failure (eventwatcher.HealthError's Kind) is, so a change of reason is logged at
+// once. An error without a kind is keyed on a constant: one reason.
+func healthFailureKind(err error) string {
+	var he *eventwatcher.HealthError
+	if errors.As(err, &he) && he.Kind != "" {
+		return he.Kind
+	}
+	return "unavailable"
+}
+
+// gatewayHandler is the handler main serves: newHandler with GET /health reporting
+// the expiry gate's two signals that invoices are being held, watcher's layer-1
+// checks (wallet_checked, eventwatcher.Watcher.L1CheckOverdue) and ootleHealth
+// (ootle_connected; nil leaves it out), and with cancellation through watcher.
+func gatewayHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Pool, getWalletConnectivity getWalletConnectivityFunc, ootleHealth ootleHealthFunc, watcher *eventwatcher.Watcher, buildVersion, apiAuthToken string) *http.ServeMux {
+	walletChecked := func() error { return watcher.L1CheckOverdue(time.Now()) }
+	return newHandler(store, defaultTTL, pool, getWalletConnectivity, ootleHealth, walletChecked, buildVersion, apiAuthToken, watcher.Cancel)
+}
+
 // healthCheckTimeout bounds how long GET /health's handler will wait on the
 // wallet-connectivity/DB-ping checks below before giving up — task brief part 4
 // (I13/I27): a health/readiness probe must itself resolve quickly and
@@ -1302,7 +1323,7 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 				// Ootle is off and no Ootle invoice is open: nothing to report.
 				ootleHealthLog.ok()
 			case err != nil:
-				ootleHealthLog.fail("unavailable", err.Error())
+				ootleHealthLog.fail(healthFailureKind(err), err.Error())
 				ok = false
 				ootleConnected = &ok
 			default:
@@ -1314,8 +1335,7 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 		if walletChecked != nil {
 			ok := true
 			if err := walletChecked(); err != nil {
-				// Like Ootle's, the text carries an age that changes on every probe.
-				walletCheckedLog.fail("overdue", err.Error())
+				walletCheckedLog.fail(healthFailureKind(err), err.Error())
 				ok = false
 			} else {
 				walletCheckedLog.ok()
