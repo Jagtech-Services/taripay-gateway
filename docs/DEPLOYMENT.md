@@ -1329,8 +1329,9 @@ retry was delivered.
 There is no separate migration step. Every time the gateway starts, and before it
 accepts any request, it applies the database changes it has not applied yet:
 
-- The changes are SQL files built into the program. They run in order, each in its own
-  transaction, and each is recorded in the `schema_migrations` table.
+- The changes are SQL files built into the program, `0001` to `0010` at the time of
+  writing. They run in order, each in its own transaction, and each is recorded in
+  the `schema_migrations` table.
 - On an empty database the first start creates everything.
 - If a change fails, the gateway logs `migrate:` with the reason and exits. Nothing of
   that change is kept.
@@ -1362,53 +1363,135 @@ only for the project's automated tests, which delete and recreate the gateway's 
      > taripay-before-upgrade-$(git -C src rev-parse --short HEAD).dump
    ```
 
-3. Fetch the new code and rebuild:
+3. Compare your files with the new examples, and carry over what you need **before**
+   you start the new version. Settings can become required, as `TARIPAY_NETWORK` and
+   the wallet settings did (see below):
 
    ```sh
    git -C src pull --ff-only
-   APP_VERSION=$(git -C src rev-parse --short HEAD) docker compose up -d --build
-   ```
-
-4. Check the log for the `version` line and for `migrate:` errors, then check
-   `GET /health` and the version it reports.
-5. Compare your files with the examples, in case the examples changed, and carry over
-   what you need:
-
-   ```sh
    diff -u src/docker/compose.example.yml compose.yml
    diff -u src/docker/gateway.env.example .env
    ```
 
    The second command prints your secrets, so run it where nobody can read along.
 
+4. Rebuild and start:
+
+   ```sh
+   APP_VERSION=$(git -C src rev-parse --short HEAD) docker compose up -d --build
+   ```
+
+5. Check the log for the `version` line, for `migrate:` errors and for `WARNING` and
+   `INSECURE` lines, then check `GET /health` and the version it reports.
+
 While the gateway is stopped, the store cannot create invoices. `POST /invoice` is safe
 for the store to retry. Payments still arrive in the wallets, and the gateway catches
 up when it starts:
 
-- **Layer 1:** it re-reads the payments of every open invoice from the wallet before it
-  listens for new ones. A payment for an invoice that was already closed is only
-  recorded if the wallet reports a further change to it after the gateway is back. See
-  [Known limits](#known-limits).
-- **Ootle:** it reads all received payments at startup. Tested: a payment that arrived
-  while the gateway was stopped was picked up at startup, recorded once, and produced
-  one webhook. Because the wallet daemon does not say when a payment arrived, such a
-  payment is dated from the restart, and is reported as late if its invoice expired in
-  the meantime.
-- **Webhooks** waiting in the queue are sent after the restart, unless they are more
-  than 24 hours old by then. See [Failed and abandoned webhooks](#failed-and-abandoned-webhooks).
+- **Layer 1:** before it listens for new payments, it looks every open invoice up in
+  the wallet, and every invoice that closed, or whose deadline passed, in the last 24
+  hours. Payments are dated by their blocks, so one mined before its invoice's
+  deadline while the gateway was stopped is on time. The look-back runs again every
+  30 minutes. The 24 hours and the 30 minutes are provisional.
+- **Ootle:** new payments are dated from the last poll that counted before the gateway
+  stopped, which is kept in the database. Tested: with the gateway stopped, a payment
+  was sent, and the gateway was started again three minutes after the invoice's
+  deadline. The payment was confirmed as on time, with no `payment.late` and no
+  `invoice.expired`.
+- **Expiry** of invoices already past their deadline waits, after the start, for the
+  wallet checks described under [Held invoices](#held-invoices): about 6 to 13
+  minutes on layer 1, and about two minutes or more on Ootle.
+- **Webhooks** waiting in the queue are sent after the restart. A retry that fell due
+  while the gateway was stopped is still made, even if the webhook's 24 hours have run
+  out by then. See
+  [Failed and abandoned webhooks](#failed-and-abandoned-webhooks).
 
 Upgrade the wallets separately, following their own projects' instructions, and back
 them up first. Rehearse every upgrade on your test deployment.
 
+### Upgrading to a version with migrations 0008 to 0010
+
+Migrations `0008` to `0010` came with the expiry rules, wallet credentials and network
+check described in this guide. If your database was created by an earlier version,
+the first start of the new one applies them:
+
+| Migration | What it changes | What that means for existing data |
+|---|---|---|
+| `0008_invoice_closed_at` | Adds `invoices.closed_at`, when an invoice was closed. | Invoices closed before the upgrade keep it empty. The closed-invoice look-back then goes by their `expires_at`. |
+| `0009_ootle_poll_state` | Adds the table `ootle_poll_state`, one row with the start of the last Ootle poll that counted. | If Ootle invoices are open, the row is set to the creation time of the oldest of them. Ootle payments the new version finds before its first poll counts are dated from it, so they count as on time for every invoice that was open. |
+| `0010_invoice_ootle_resource` | Adds `invoices.ootle_resource_address`, the resource each Ootle invoice is paid in. | Ootle invoices created before the upgrade keep it empty, which means the configured resource. Do not change `TARIPAY_OOTLE_RESOURCE_ADDRESS` in the same step. |
+
+Before you start the new version:
+
+- **Set `TARIPAY_NETWORK`** if you are not on mainnet. The default, `mainnet`, makes
+  the new version refuse a test-network wallet.
+- **Stop the old gateway** (`docker compose stop gateway`), then **lock the layer-1
+  wallet down** as in [Step 3](#step-3-the-layer-1-wallet) and put `wallet_ca.pem`
+  next to `compose.yml`: the new example's compose file does not start the gateway
+  without it. In this order, because the old version cannot send credentials: a
+  locked-down wallet refuses it, and it would go on expiring invoices it can no longer
+  check.
+- **Check the webhook address** is a full `https://` URL. The new version refuses to
+  start with anything else, and no longer follows redirects.
+- **Check a config file**, if you use one, for misspelled keys, which now stop the
+  gateway.
+- **Tell the store** what changed in the invoice API, so that its plugin handles it.
+  The README describes each change:
+  - a `pending` invoice past its `expires_at` stays open until the gateway closes it,
+    and `POST /invoice` for its order answers `409` with `"reason": "overdue"`, also
+    for a request identical to the one that created it;
+  - every `409` carries the invoice it conflicts with under `"invoice"`, and a `409`
+    from `POST /invoice` also carries `"reason"` (`overdue` or `amount_or_chain`);
+  - invoices have a new field, `amount_seen_utari`: unconfirmed payments seen so far;
+  - the request body must be a single JSON object, with nothing after it but
+    whitespace.
+
+Tested on 2026-12-12 with a build from before the last fixes (see
+[What was tested](#what-was-tested)): the three migrations were applied at startup to
+a test database of 118 invoices on both chains, in every status, without errors, and
+`GET /health` answered `200` with the new `wallet_checked` field. The seeding of
+`ootle_poll_state` was added afterwards; it was checked on 2026-12-12 against a small
+database with no wallet: the row held the creation time of the one open Ootle
+invoice.
+
 ### Going back
 
 If the newer version changed the database, the older program does not know the newer
-layout, and it does not warn you. Going back then means replacing the database with
-the backup you took before the upgrade. Everything recorded since that backup is gone
-from the ledger afterwards: see [Backups](#backups) for what that means.
+layout, and it does not warn you. There are two ways back.
 
-Below, `<older commit>` is the commit you ran before the upgrade. It is part of the
-backup's file name from step 2 of [Upgrading](#upgrading).
+**Restore the backup from before the upgrade.** This is the clean way. Everything
+recorded since that backup is gone from the ledger afterwards: see
+[Backups](#backups) for what that means. The steps are below.
+
+**Run the older version on the newer database.** Tested on 2026-12-12 with the version
+on `main` at commit `29c75b7`, the last without migrations `0008` to `0010`, against a
+database the newer version had migrated: it started without an error and ran, because
+it only names the columns it knows. Do not stay there:
+
+- It has none of the newer protections. It closes an unpaid invoice as `expired` as
+  soon as its deadline passes, whether or not it could check the wallet: in the test
+  it expired an invoice with the wallet down and queued its `invoice.expired`. A
+  payment made on time and found later is then reported as `payment.late`.
+- It cannot send wallet credentials or use TLS, so a locked-down wallet refuses every
+  call it makes, and `GET /health` answers `503`. Do not open the wallet up again for
+  it.
+- It does not check the network, and it leaves `closed_at` empty on the invoices it
+  closes.
+
+If you did run the older version for a while, delete the stored Ootle poll start
+before you upgrade again, so that the newer version does not date new Ootle payments
+from a poll it counted before you went back:
+
+```sh
+docker compose exec -T postgres psql -U taripay -d taripay -c 'DELETE FROM ootle_poll_state'
+```
+
+From reading the code: without the row, the newer version dates them from the
+creation time of the oldest open Ootle invoice, as on a first upgrade.
+
+To restore the backup, follow these steps. Below, `<older commit>` is the commit you
+ran before the upgrade. It is part of the backup's file name from step 2 of
+[Upgrading](#upgrading).
 
 1. See whether the newer version changed the database. This lists the migration files
    that differ between the two versions. If it prints nothing, skip to step 4:
@@ -1446,7 +1529,8 @@ backup's file name from step 2 of [Upgrading](#upgrading).
    gateway: the database is then empty, and the gateway would start a new, empty ledger
    in it. Find the cause and run both commands again.
 
-4. Check out the older commit and rebuild:
+4. Check out the older commit, put back the `compose.yml` and `.env` you used with it,
+   and rebuild:
 
    ```sh
    git -C src checkout <older commit>
@@ -1527,9 +1611,14 @@ expect this afterwards:
   wallet, but the gateway cannot match them to an order. It logs
   `no invoice found for payment_id`.
 - For invoices that are in the backup, the gateway re-reads the wallets when it starts
-  and records the payments it finds. The store can receive a webhook for a payment a
-  second time, with a new `delivery_id`. An Ootle payment can be reported as late,
-  because the wallet daemon does not say when it arrived.
+  and records the payments it finds: on layer 1 for every open invoice and every
+  invoice that closed, or whose deadline passed, in the last 24 hours; on Ootle at its
+  first poll. Layer-1 payments are dated by their blocks. Ootle payments are dated from
+  the last counted poll the backup holds, so they count as on time for invoices that
+  were open in it.
+- An invoice that was closed after the backup is open again, and is decided again
+  under the rules in [Held invoices](#held-invoices). The store can receive a webhook
+  for the same event a second time, with a new `delivery_id`.
 
 So back up often, and after a restore compare the orders and the wallet's transactions
 for the gap by hand.
