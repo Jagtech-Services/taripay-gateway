@@ -186,7 +186,8 @@ The README lists every check under
   `TARIPAY_` but is not a setting is ignored, and logged once at startup:
   `gateway: WARNING: environment variable TARIPAY_CONFIRMATION_DEPT is not a setting this gateway recognises and is ignored; check its spelling`.
   Read the log after every change to `.env`.
-- **The log shows every setting in use.** The first line starts with
+- **The log shows every setting in use.** A line near the start, after any warnings
+  about unknown variables, starts with
   `gateway: version <version>, configuration:` and lists each setting with the value
   the gateway took. Secrets appear only as `set` or `unset`, and a password or a query
   value inside a URL is masked. Compare it with what you meant to set.
@@ -328,12 +329,14 @@ it. The README gives the rules under
   Esmeralda: payments were seen within about 40 seconds of being sent.
 - **Ootle.** The wallet daemon does not say when a payment arrived, and it only finds
   new payments with a scan it runs once a minute. The gateway dates a new payment two
-  minutes before the start of the last poll that completed without it, the earliest
-  it can have been made. So a payment is never late because the daemon or the gateway
-  was down or slow. In exchange, a payment made a little after the deadline (up to
-  about two minutes plus one poll interval), or at any time during an outage that
-  began before the deadline, can also count as on time. The two minutes are
-  provisional.
+  minutes before the start of the last poll that counted without it, the earliest it
+  can have been made. A poll counts when it completes and started after the daemon had
+  been answering for two minutes, so a poll just after the daemon or the gateway
+  starts, or just after an outage, does not move that date. So a payment is never late
+  because the daemon or the gateway was down or slow. In exchange, a payment made a
+  little after the deadline (up to about two minutes plus one poll interval), or at any
+  time during an outage that began before the deadline, can also count as on time. The
+  two minutes are provisional.
 
 A late payment does not pay the invoice: the invoice is closed as `expired`, and the
 payment is reported to the store as `payment.late`. The grace period does not help a
@@ -868,6 +871,7 @@ If it does not work:
 | What you see | What it means |
 |---|---|
 | Compose stops with `required variable POSTGRES_PASSWORD is missing a value` | `POSTGRES_PASSWORD` is empty in `.env`, or there is no `.env` next to `compose.yml`. |
+| Compose stops with `env file` ... `wallet.env not found` or `walletd.env not found` | You uncommented the `wallet` or `walletd` service without creating its env file next to `compose.yml`. See [Step 3](#step-3-the-layer-1-wallet) or [Step 4](#step-4-the-ootle-wallet-daemon-optional). |
 | Compose stops with `bind source path does not exist` | There is no `wallet_ca.pem` next to `compose.yml`. See [Step 3](#step-3-the-layer-1-wallet). |
 | The gateway keeps restarting | It exits at startup. The last lines of `docker compose logs gateway` say why. |
 | The gateway exits with `postgres DSN is required` | `TARIPAY_POSTGRES_DSN` is not set. It has no command-line flag: use the environment variable or the config file. |
@@ -876,7 +880,7 @@ If it does not work:
 | The gateway exits naming the wallet, its credentials, its methods, TLS or its network | See the table in [Step 3](#what-the-gateway-checks-at-startup). |
 | The gateway exits with `db: connect` or `db: ping` | It cannot reach Postgres, or the password is wrong. |
 | The gateway exits with `migrate:` | A database migration failed. See [How migrations run](#how-migrations-run). |
-| The gateway exits with `webhook callback URL (TARIPAY_WEBHOOK_CALLBACK_URL)` | The address is not an absolute `https://` or `http://` URL with a host name. |
+| The gateway exits with `webhook callback URL (TARIPAY_WEBHOOK_CALLBACK_URL)` followed by `must be an absolute URL`, `must include a host name` or `is not a valid URL` | The address is not an absolute `https://` or `http://` URL with a host name. |
 | The gateway exits with `is configured but no webhook HMAC secret` | Set `TARIPAY_WEBHOOK_HMAC_SECRET`. |
 | `GET /health` shows `"wallet_connected":false` | The wallet is not reachable at `TARIPAY_WALLET_GRPC_ADDR`, refuses the gateway, or is not online yet. The log says which. |
 | `GET /health` shows `"wallet_checked":false` or `"ootle_connected":false` | See [The health endpoint](#the-health-endpoint). |
@@ -1061,13 +1065,14 @@ check and gives the gateway's `version`. The README describes it in its
 |---|---|
 | `wallet_connected` | The layer-1 wallet does not answer within 3 seconds, refuses the gateway, or does not report itself online. |
 | `db_connected` | Postgres does not answer within 3 seconds. |
-| `wallet_checked` | No layer-1 wallet check has counted for 40 minutes: the wallet answers but is not taking in new blocks (stuck, catching up, or on a network that makes none), or its checks keep failing. Layer-1 invoices past their deadline are being held: see [Held invoices](#held-invoices). The 40 minutes count from the last check that counted, or from the gateway's first check after it started, so for the first 40 minutes after a restart this stays `true`. |
+| `wallet_checked` | No layer-1 wallet check has counted for 40 minutes: the wallet answers but is not taking in new blocks (stuck, catching up, or on a network that makes none), or its checks keep failing. Any layer-1 invoice past its deadline is held (see [Held invoices](#held-invoices)), but the field does not depend on one being open. The 40 minutes count from the last check that counted, or from the gateway's first check after it started, so for the first 40 minutes after a restart this stays `true`. |
 | `ootle_connected` | Present only while Ootle is on, or while Ootle invoices from a run that had it on are still open. `false` from startup until the first complete poll of the wallet daemon; once the last complete poll finished more than three poll intervals plus one minute ago (1 minute 45 seconds at the default 15 seconds); once polls complete but none has counted for that long plus two minutes (3 minutes 45 seconds), because the daemon keeps failing before it has answered for two minutes in a row; and while Ootle is switched off, or the daemon serves another account or resource than open Ootle invoices were issued for. |
 
 The wallet and the database are asked at the same time, each with its own 3-second
 limit. `wallet_checked` and `ootle_connected` come from the gateway's own recent
 checks, so the probe never waits on them. A `503` for `wallet_checked` alone means the
-wallet answers but layer-1 invoices past their deadline are being held. On a test
+wallet answers but its checks have not counted for 40 minutes, so any layer-1 invoice
+past its deadline is held. It fails this way even when no invoice is open. On a test
 network with long gaps between blocks this can also happen for a few minutes on a
 healthy chain; the README gives the numbers under
 [Invoice lifecycle and webhook events](../README.md#invoice-lifecycle-and-webhook-events).
@@ -1092,20 +1097,24 @@ docker compose ps
   unhealthy. Alert on it instead.
 - The gateway is `unhealthy` whenever any field of `GET /health` is `false`: while the
   layer-1 wallet is offline, including while a new wallet is still connecting, while
-  Postgres is down, after 40 minutes of held layer-1 invoices, and while Ootle polls
-  are not completing.
+  Postgres is down, once no layer-1 wallet check has counted for 40 minutes (whether
+  or not any invoice is open), and while Ootle polls are not completing.
 - If you change the port in `TARIPAY_HTTP_LISTEN_ADDR`, set `TARIPAY_HEALTHCHECK_URL` to
   match, or the container is reported `unhealthy` although the gateway works.
 
 ### Held invoices
 
-The gateway never expires an unpaid invoice while it cannot yet tell whether it was paid
-on time. It holds the invoice open instead. A held invoice is still `pending`, with an
+The gateway never expires an invoice that is not paid in full while it cannot yet tell
+whether it was paid on time. It holds the invoice open instead. A held invoice keeps
+its status, usually `pending` (it can also be `seen` or `underpaid`), with an
 `expires_at` in the past:
 
-- `POST /invoice` for its order answers `409` with `"reason": "overdue"` and the
-  invoice, whatever the amount. The store must not bill the order again until the
-  invoice has closed. The README explains this under
+- For a `pending` one, `POST /invoice` for its order answers `409` with
+  `"reason": "overdue"` and the invoice, whatever the amount. For a `seen` or
+  `underpaid` one it answers as for any open invoice: the invoice itself for the same
+  amount and chain, `409` with `"reason": "amount_or_chain"` otherwise. Either way the
+  store must not bill the order again until the invoice has closed. The README
+  explains this under
   [Retries and billing an order again](../README.md#retries-and-billing-an-order-again).
 - It closes as `confirmed` if a payment made on time turns up, for example once a
   wallet outage ends, and as `expired` once the gateway has checked and found none.
@@ -1216,11 +1225,23 @@ The log does not repeat a failure on every try. A failing check (`gateway: walle
 starts failing, when the failure changes, every 10 minutes while it lasts with a count
 of the repeats in between, and once more with `succeeding again` when it recovers.
 Refused requests to the admin UI and the invoice API are logged at most about once a
-second, with a count of the refusals in between. Two kinds of line are not limited:
-the event-stream reconnects, about three lines per attempt, with the wait between
-attempts growing from 1 to 30 seconds while the wallet stays down, and a failing
-expiry sweep (`ttl sweep loop`), one line a minute. The 10 minutes and the one second
-are provisional.
+second, with a count of the refusals in between. Some lines are not limited, among
+them:
+
+- the event-stream reconnects, about three lines per attempt, with the wait between
+  attempts growing from 1 to 30 seconds while the wallet stays down;
+- a failing expiry sweep (`ttl sweep loop`), one line a minute, and
+  `expire due: invoice ... (skipping)` for each invoice it could not expire;
+- `confirm due: look up transactions for payment_id ... (skipping)`, every 30 seconds
+  for each payment waiting for confirmations, while the wallet reports its height but
+  fails the lookups (for example a wallet restarted with a method list that leaves out
+  `get_completed_transactions`);
+- `apply transaction ... (will retry on the next wallet check)`, on every pass for
+  each transaction the gateway cannot record;
+- `reconcile: the layer-1 wallet reports no chain height yet`, on every wallet check
+  until it reports one.
+
+The 10 minutes and the one second are provisional.
 
 Log lines worth an alert:
 
@@ -1379,7 +1400,8 @@ only for the project's automated tests, which delete and recreate the gateway's 
    diff -u src/docker/gateway.env.example .env
    ```
 
-   The second command prints your secrets, so run it where nobody can read along.
+   The last command prints your secrets, so run it where nobody can read along. The
+   second can too, if you wrote a password or a DSN into `compose.yml` yourself.
 
 4. Rebuild and start:
 
@@ -1438,7 +1460,8 @@ Before you start the new version:
   locked-down wallet refuses it, and it would go on expiring invoices it can no longer
   check.
 - **Check the webhook address** is a full `https://` URL. The new version refuses to
-  start with anything else, and no longer follows redirects.
+  start with anything but an absolute `https://` or `http://` URL with a host name,
+  and no longer follows redirects.
 - **Check a config file**, if you use one, for misspelled keys, which now stop the
   gateway.
 - **Tell the store** what changed in the invoice API, so that its plugin handles it.
@@ -1642,7 +1665,10 @@ The layer-1 wallet's config file, with its gRPC password, and its TLS certificat
 key live in the `wallet-data` volume, so a copy of that volume keeps them. A wallet
 rebuilt from its seed words has neither: repeat
 [Lock the wallet's gRPC port down](#lock-the-wallets-grpc-port-down), which makes a new
-certificate, and replace `wallet_ca.pem` next to `compose.yml`.
+certificate, and replace `wallet_ca.pem` next to `compose.yml`. Then restart the
+gateway (`docker compose restart gateway`): it reads the certificate only when it
+starts, so until then it rejects the new one, and `docker compose up -d` does not
+restart it because the compose file has not changed.
 
 ## Go-live checklist
 
@@ -1844,8 +1870,9 @@ On 2026-12-12 (UTC), on a single machine with Docker Engine 29.6.1 and Docker Co
 v5.3.0:
 
 - `docker compose config` passes with only `POSTGRES_PASSWORD` set, and with both
-  wallet services uncommented. Without it, it stops with
-  `required variable POSTGRES_PASSWORD is missing a value`.
+  wallet services uncommented (with `wallet.env` and `walletd.env` present; without
+  them it stops with `env file ... not found`). Without `POSTGRES_PASSWORD`, it stops
+  with `required variable POSTGRES_PASSWORD is missing a value`.
 - The commands in [Lock the wallet's gRPC port down](#lock-the-wallets-grpc-port-down)
   were rehearsed with the example file, the wallet service uncommented and the image
   it names, in a project of its own. An extra Compose file cut the wallet off from the
