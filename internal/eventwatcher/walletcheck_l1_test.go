@@ -467,7 +467,7 @@ func TestHeldForWallet_WaitsTheMargin(t *testing.T) {
 	})
 	t.Run("ootle", func(t *testing.T) {
 		w := (&Watcher{}).WithExpiryGate(nil, time.Minute, 0, 0)
-		w.ootleView.watched = true
+		w.ootleView.polled = true
 		w.noteOotlePoll(deadline.Add(30*time.Second), deadline.Add(31*time.Second), true)
 		if !w.heldForWallet(invoice.ChainOotle, deadline) {
 			t.Fatalf("an Ootle poll 30s after the deadline released the invoice")

@@ -286,7 +286,7 @@ func TestStartOotle_AccountChangedAcrossARestart(t *testing.T) {
 		t.Errorf("startup log does not warn about the invoice issued for another account:\n%s", logs)
 	}
 
-	waitFor(t, "three polls", func() bool { n, _ := client.calls(); return n >= 4 })
+	waitFor(t, "a few polls", func() bool { n, _ := client.calls(); return n >= 5 })
 	if got := watcher.WalletCheckedAt(invoice.ChainOotle); !got.IsZero() {
 		t.Errorf("WalletCheckedAt = %v, want no counted poll of the wrong account", got)
 	}
@@ -313,6 +313,140 @@ func TestStartOotle_AccountChangedAcrossARestart(t *testing.T) {
 	}
 	if n, err := watcher.ExpireDue(ctx); err != nil || n != 1 {
 		t.Errorf("ExpireDue() = %d, %v; want the unpaid invoice expired once its account is polled", n, err)
+	}
+}
+
+// The gateway issued an Ootle invoice in one resource and is restarted configured
+// with another. Polls would list only the new resource, so a payment to the invoice
+// would never be seen: it starts, but warns, polls do not count, the overdue
+// invoice is held rather than expired as unpaid, and no Ootle invoice is issued.
+// Once the invoice is closed (cancelled), polls count and new invoices are issued,
+// in the new resource.
+func TestStartOotle_ResourceChangedAcrossARestart(t *testing.T) {
+	store, pool := newTestStore(t)
+	watcher := eventwatcher.NewWatcher(store, webhook.NewStore(pool), nil, "", nil).WithExpiryGate(nil, 0, 0, 0)
+	ctx := context.Background()
+	account := ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}
+
+	// Before the restart: an invoice in the old resource, now overdue.
+	before := newOotleWallet(&fakeOotleClient{account: account}, testOotleNetwork, "", testOldOotleResource)
+	store.WithChainResolver(invoice.ChainOotle, before.invoiceAddress).WithOotleResource(testOldOotleResource)
+	inv, _, err := store.CreateOrGetOn(ctx, invoice.ChainOotle, "order-old-resource", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE invoices SET expires_at = now() - interval '10 minutes' WHERE id = $1`, inv.ID); err != nil {
+		t.Fatalf("backdate expires_at: %v", err)
+	}
+
+	// After it: the gateway is configured with the native Tari resource.
+	client := &syncOotleClient{account: account}
+	logBuf := &syncBuffer{}
+	prevLog := log.Writer()
+	log.SetOutput(logBuf)
+	t.Cleanup(func() { log.SetOutput(prevLog) })
+	pollCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(func() {
+		cancel()
+		time.Sleep(50 * time.Millisecond) // let the poll loop stop before the database closes
+	})
+	cfg := &config.Config{Network: testOotleNetwork, OotleResourceAddress: ootle.NativeTariResourceAddress}
+	health, err := startOotle(pollCtx, client, cfg, 10*time.Millisecond, 0, store, watcher)
+	if err != nil {
+		t.Fatalf("startOotle() error = %v, want the gateway to start", err)
+	}
+	if logs := logBuf.String(); !strings.Contains(logs, "WARNING") || !strings.Contains(logs, inv.ID.String()) || !strings.Contains(logs, "TARIPAY_OOTLE_RESOURCE_ADDRESS") {
+		t.Errorf("startup log does not warn about the invoice issued in another resource:\n%s", logs)
+	}
+
+	waitFor(t, "a few polls", func() bool { n, _ := client.calls(); return n >= 5 })
+	if got := watcher.WalletCheckedAt(invoice.ChainOotle); !got.IsZero() {
+		t.Errorf("WalletCheckedAt = %v, want no counted poll of the wrong resource", got)
+	}
+	if n, err := watcher.ExpireDue(ctx); err != nil || n != 0 {
+		t.Errorf("ExpireDue() = %d, %v; want the invoice held", n, err)
+	}
+	if err := health(ctx); err == nil {
+		t.Error("health = nil while open invoices were issued in another resource")
+	}
+	if _, _, err := store.CreateOrGetOn(ctx, invoice.ChainOotle, "order-new", 1000, time.Hour); !errors.Is(err, invoice.ErrAddressUnavailable) {
+		t.Errorf("new Ootle invoice: error = %v, want ErrAddressUnavailable", err)
+	}
+	if _, listed := client.calls(); listed != 0 {
+		t.Errorf("outputs were listed %d time(s) with the invoice's resource not polled", listed)
+	}
+
+	// The invoice is cancelled: polls count, and new invoices are in the new resource.
+	if _, err := watcher.Cancel(ctx, inv.ID); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	waitFor(t, "a poll that counts", func() bool { return !watcher.WalletCheckedAt(invoice.ChainOotle).IsZero() })
+	waitFor(t, "a healthy poller", func() bool { return health(ctx) == nil })
+	fresh, _, err := store.CreateOrGetOn(ctx, invoice.ChainOotle, "order-new", 1000, time.Hour)
+	if err != nil || fresh.OotleResource != ootle.NativeTariResourceAddress {
+		t.Errorf("new Ootle invoice = %+v, %v; want one in %s", fresh, err, ootle.NativeTariResourceAddress)
+	}
+}
+
+// The gateway starts with Ootle switched off (TARIPAY_OOTLE_WALLETD_URL dropped on
+// a redeploy) while an Ootle invoice is open. Nothing can check its payments, so it
+// is held (eventwatcher), and the operator is told: a startup WARNING naming it,
+// and GET /health failing with ootle_connected false, until it is closed. Then
+// /health is healthy again, without ootle_connected, as on a gateway that never had
+// Ootle invoices.
+func TestOotleOff_ReportsOpenOotleInvoices(t *testing.T) {
+	store, pool := newTestStore(t)
+	ctx := context.Background()
+	watcher := eventwatcher.NewWatcher(store, webhook.NewStore(pool), nil, "", nil)
+	logBuf := captureLog(t)
+
+	// No Ootle invoice open: nothing to report, and nothing can open one.
+	if health := ootleOff(ctx, store.ListNonTerminal); health != nil {
+		t.Errorf("ootleOff() with no Ootle invoice open returned a health check")
+	}
+
+	store.WithChainResolver(invoice.ChainOotle, func(paymentID string) (string, error) { return "otl-address-for-" + paymentID, nil })
+	inv, _, err := store.CreateOrGetOn(ctx, invoice.ChainOotle, "order-ootle-off", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create Ootle invoice: %v", err)
+	}
+	if _, _, err := store.CreateOrGetOn(ctx, invoice.ChainL1, "order-l1", 1000, time.Hour); err != nil {
+		t.Fatalf("create layer-1 invoice: %v", err)
+	}
+	health := ootleOff(ctx, store.ListNonTerminal)
+	if health == nil {
+		t.Fatal("ootleOff() with an Ootle invoice open returned no health check")
+	}
+	if logs := logBuf.String(); !strings.Contains(logs, "WARNING") || !strings.Contains(logs, inv.ID.String()) || !strings.Contains(logs, "TARIPAY_OOTLE_WALLETD_URL") {
+		t.Errorf("startup log does not warn about the open Ootle invoice:\n%s", logs)
+	}
+
+	srv := httptest.NewServer(newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, health, nil, "test", testAPIToken, watcher.Cancel))
+	t.Cleanup(srv.Close)
+	getHealth := func() (int, map[string]any) {
+		t.Helper()
+		resp, err := http.Get(srv.URL + "/health")
+		if err != nil {
+			t.Fatalf("GET /health: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var fields map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&fields); err != nil {
+			t.Fatalf("decode /health: %v", err)
+		}
+		return resp.StatusCode, fields
+	}
+	if status, fields := getHealth(); status != http.StatusServiceUnavailable || fields["ootle_connected"] != false {
+		t.Errorf("GET /health with an Ootle invoice open and Ootle off: status %d, body %v; want 503 with ootle_connected false", status, fields)
+	}
+
+	if _, err := watcher.Cancel(ctx, inv.ID); err != nil {
+		t.Fatalf("cancel the Ootle invoice: %v", err)
+	}
+	if status, fields := getHealth(); status != http.StatusOK {
+		t.Errorf("GET /health once no Ootle invoice is open: status %d, body %v; want 200", status, fields)
+	} else if _, present := fields["ootle_connected"]; present {
+		t.Errorf("GET /health once no Ootle invoice is open reports ootle_connected: %v", fields)
 	}
 }
 
