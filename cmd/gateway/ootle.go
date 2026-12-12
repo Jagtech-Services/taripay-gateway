@@ -148,8 +148,9 @@ func guardOotleResolver(health ootleHealthFunc, resolve invoice.ResolveAddressFu
 // and address payments go to; a daemon whose account is on another network than
 // cfg.Network is an error, which stops the gateway. A daemon that is not up yet is
 // only logged. It then polls the daemon for payments every pollInterval until ctx
-// ends, lets store issue Ootle invoices only while polls are completing, and
-// returns the check GET /health reports as ootle_connected.
+// ends, allowing eventwatcher.DefaultOotleListLag for the daemon to list an output,
+// lets store issue Ootle invoices only while polls are completing, and returns the
+// check GET /health reports as ootle_connected.
 func startOotle(ctx context.Context, client ootleWalletClient, cfg *config.Config, pollInterval time.Duration, store *invoice.Store, watcher *eventwatcher.Watcher) (ootleHealthFunc, error) {
 	wallet := newOotleWallet(client, cfg.Network, cfg.OotleAccount, cfg.OotleResourceAddress)
 	checkCtx, cancel := context.WithTimeout(ctx, ootleCallTimeout)
@@ -164,7 +165,7 @@ func startOotle(ctx context.Context, client ootleWalletClient, cfg *config.Confi
 		log.Printf("gateway: ootle invoices enabled: network %s, account %s, address %s, resource %s", cfg.Network, acct.ComponentAddress, acct.Address, cfg.OotleResourceAddress)
 	}
 
-	poller := watcher.NewOotlePoller(wallet.pollOutputs)
+	poller := watcher.WithOotleListLag(eventwatcher.DefaultOotleListLag).NewOotlePoller(wallet.pollOutputs)
 	go runOotlePollLoop(ctx, poller.Poll, pollInterval)
 	health := ootlePollHealth(watcher, pollInterval, time.Now)
 	store.WithChainResolver(invoice.ChainOotle, guardOotleResolver(health, wallet.invoiceAddress))

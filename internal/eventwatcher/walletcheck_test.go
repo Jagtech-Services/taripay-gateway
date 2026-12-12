@@ -531,10 +531,12 @@ func TestOotlePoll_DatesNewPaymentsFromTheLastCompletePoll(t *testing.T) {
 	}
 
 	// Polls fail for a while; meanwhile the invoice's deadline passes and the
-	// customer's payment lands.
-	time.Sleep(2 * time.Millisecond)
-	setExpiresAt(t, store, inv, time.Now())
-	time.Sleep(2 * time.Millisecond)
+	// customer's payment lands. The gaps are wide (that poll ran ten minutes ago,
+	// the deadline was five minutes ago) rather than slept, so a regression that
+	// dated the output from the database's now() is caught even when the
+	// database's clock runs behind this process's.
+	backdateOotlePolls(p, 10*time.Minute)
+	setExpiresAt(t, store, inv, time.Now().Add(-5*time.Minute))
 	wallet.err = errors.New("daemon restarting")
 	if _, err := p.Poll(ctx); err == nil {
 		t.Fatalf("Poll() with a failing list: error = nil")
@@ -550,6 +552,148 @@ func TestOotlePoll_DatesNewPaymentsFromTheLastCompletePoll(t *testing.T) {
 		t.Fatalf("status %q, want confirmed (the payment may have been on time)", got.Status)
 	}
 	wantWebhooks(EventPaymentConfirmed)
+}
+
+// The deadline passes while a complete poll is still running, after the daemon has
+// returned its list. An output missing from that list may have landed just after
+// the list was taken and before the deadline, so it must be dated from the START of
+// that poll, not its end.
+func TestOotlePoll_DatesFromTheStartNotTheEndOfTheLastCompletePoll(t *testing.T) {
+	store, w, wantWebhooks := ootleStores(t)
+	inv := ootleInvoice(t, store, "order-ootle-dating-start", 1000)
+	var outputs []ootle.Output
+	first := true
+	p := w.NewOotlePoller(func(context.Context) ([]ootle.Output, error) {
+		if first {
+			first = false
+			time.Sleep(20 * time.Millisecond)
+			setExpiresAt(t, store, inv, time.Now().Add(-10*time.Millisecond)) // between this poll's start and end
+			time.Sleep(5 * time.Millisecond)
+			return nil, nil
+		}
+		return outputs, nil
+	})
+
+	mustPoll(t, p, 0) // complete; the deadline passed while it was running
+	outputs = []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}
+	mustPoll(t, p, 1)
+
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {
+		t.Fatalf("status %q, want confirmed (the payment may have landed before the deadline)", got.Status)
+	}
+	wantWebhooks(EventPaymentConfirmed)
+}
+
+// The daemon lists an output only after its next scan, so an output missing from a
+// poll may have committed up to the list lag before that poll started. An invoice
+// is not expired until a poll that started the list lag after its deadline has
+// completed, and an output found after that is dated the list lag before the last
+// poll that did not list it.
+func TestOotlePoll_AllowsForTheDaemonsListLag(t *testing.T) {
+	store, w, wantWebhooks := ootleStores(t)
+	const lag = time.Hour
+	w.WithExpiryGate(nil, 0, 0, 0).WithOotleListLag(lag)
+	paid := ootleInvoice(t, store, "order-ootle-lag-paid", 1000)
+	unpaid := ootleInvoice(t, store, "order-ootle-lag-unpaid", 1000)
+	wallet := &walletOutputs{}
+	p := w.NewOotlePoller(wallet.list)
+
+	mustPoll(t, p, 0)
+	start := w.WalletCheckedAt(invoice.ChainOotle)
+	// Both deadlines passed after the payment committed but less than the list
+	// lag before that poll: the daemon may not have scanned the payment yet.
+	setExpiresAt(t, store, paid, start.Add(-30*time.Minute))
+	setExpiresAt(t, store, unpaid, start.Add(-30*time.Minute))
+	mustPoll(t, p, 0) // still not listed
+	mustExpire(t, w, 0)
+
+	wallet.outputs = []ootle.Output{out("utxo-1", 1000, paid.PaymentID, ootle.OutputStatusUnspent, true)}
+	mustPoll(t, p, 1)
+	if got := mustInvoice(t, store, paid.ID); got.Status != invoice.StatusConfirmed {
+		t.Fatalf("status %q, want confirmed (the payment may have committed before the deadline)", got.Status)
+	}
+
+	// Once a poll has started the list lag after the deadline, the unpaid
+	// invoice expires.
+	setExpiresAt(t, store, unpaid, time.Now().Add(-lag-time.Minute))
+	mustPoll(t, p, 0)
+	mustExpire(t, w, 1)
+	wantWebhooks(EventPaymentConfirmed, EventInvoiceExpired)
+}
+
+// The daemon is down across an invoice's deadline and the customer paid before it.
+// A restarted daemon answers before it has finished scanning for what it missed, so
+// its first polls must neither release held invoices nor move the date new outputs
+// get past the deadline.
+func TestOotlePoll_DaemonStillScanningAfterAnOutage(t *testing.T) {
+	store, w, wantWebhooks := ootleStores(t)
+	const lag = time.Hour
+	w.WithExpiryGate(nil, 0, 0, 0).WithOotleListLag(lag)
+	paid := ootleInvoice(t, store, "order-ootle-outage-paid", 1000)
+	unpaid := ootleInvoice(t, store, "order-ootle-outage-unpaid", 1000)
+	wallet := &walletOutputs{}
+	p := w.NewOotlePoller(wallet.list)
+	logBuf := captureLog(t)
+
+	// The first complete poll since the gateway started counts at once.
+	mustPoll(t, p, 0)
+	if w.WalletCheckedAt(invoice.ChainOotle).IsZero() {
+		t.Fatalf("the first complete poll did not count")
+	}
+	// That was three hours ago; the deadlines fell during the outage that
+	// followed, two hours ago.
+	backdateOotlePolls(p, 3*time.Hour)
+	setExpiresAt(t, store, paid, time.Now().Add(-2*time.Hour))
+	setExpiresAt(t, store, unpaid, time.Now().Add(-2*time.Hour))
+
+	wallet.err = errors.New("connection refused")
+	if _, err := p.Poll(context.Background()); err == nil {
+		t.Fatalf("Poll() with the daemon down: error = nil")
+	}
+	mustExpire(t, w, 0)
+
+	// The daemon is back but has not finished its scan: nothing new is listed.
+	wallet.err = nil
+	mustPoll(t, p, 0)
+	mustExpire(t, w, 0)
+	if !strings.Contains(logBuf.String(), "may still be scanning") {
+		t.Errorf("log does not say polls are not counting yet:\n%s", logBuf.String())
+	}
+
+	// Its scan finds the payment made before the deadline.
+	wallet.outputs = []ootle.Output{out("utxo-1", 1000, paid.PaymentID, ootle.OutputStatusUnspent, true)}
+	mustPoll(t, p, 1)
+	if got := mustInvoice(t, store, paid.ID); got.Status != invoice.StatusConfirmed {
+		t.Fatalf("status %q, want confirmed (the payment was made before the deadline)", got.Status)
+	}
+
+	// Once the daemon has answered for the list lag, polls count again and the
+	// unpaid invoice expires.
+	p.answeringSince = p.answeringSince.Add(-lag)
+	mustPoll(t, p, 0)
+	mustExpire(t, w, 1)
+	if !strings.Contains(logBuf.String(), "polls count again") {
+		t.Errorf("log does not say polls count again:\n%s", logBuf.String())
+	}
+	wantWebhooks(EventPaymentConfirmed, EventInvoiceExpired)
+}
+
+// backdateOotlePolls moves what p and its watcher know about earlier polls back by
+// d, as if those polls had run d earlier.
+func backdateOotlePolls(p *OotlePoller, d time.Duration) {
+	back := func(t *time.Time) {
+		if !t.IsZero() {
+			*t = t.Add(-d)
+		}
+	}
+	back(&p.lastComplete)
+	back(&p.answeringSince)
+	v := &p.watcher.ootleView
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	back(&v.checkedAt)
+	back(&v.completedAt)
+	back(&v.uncountedSince)
 }
 
 func TestOotlePoll_FirstPassAfterStartDatesNow(t *testing.T) {

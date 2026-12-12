@@ -19,7 +19,8 @@ import (
 // to sort out a paid but cancelled order by hand.
 //
 // For Ootle that is a poll that listed the wallet's outputs and recorded all of
-// them, and that started at least the check margin after the deadline.
+// them, and that started at least the check margin (or the daemon's list lag, if
+// longer: see below) after the deadline.
 //
 // For layer 1 it takes more, because the wallet can answer every call while seeing
 // nothing new: its base node may be stuck, or the wallet may still be scanning
@@ -79,6 +80,11 @@ import (
 // Nothing else closes a held invoice either: a transaction first seen after its
 // deadline (which would otherwise close it as late) is not recorded until the
 // invoice has been decided (errHeldForWallet in applyChainTransaction).
+//
+// The Ootle wallet daemon lists an output only after its next periodic scan, so
+// for Ootle the margin is at least that scan delay (WithOotleListLag), and after a
+// poll the daemon did not answer, polls count again only once it has answered for
+// that long.
 
 // The defaults below are PROVISIONAL choices for the project owner, not settled
 // policy; they only decide how long after its deadline an unpaid invoice is
@@ -141,6 +147,21 @@ const (
 	walletCheckOverdueFactor = 2
 )
 
+// DefaultOotleListLag is how long after an Ootle output commits the merchant's
+// tari_ootle_walletd may take to list it (see WithOotleListLag). The daemon only
+// finds incoming stealth outputs with a periodic UTXO scan, every 60 seconds
+// (DEFAULT_UTXO_SCAN_INTERVAL in tari-ootle
+// crates/wallet/sdk_services/src/account_monitor/monitor.rs, which the daemon does
+// not let its settings change). stealth_utxos.list only reads what scans have
+// stored, and no JSON-RPC method reports scan progress or runs a scan and waits
+// for it (checked against tari-ootle's development branch, 2026-12-12), so the
+// gateway cannot ask. Two minutes is that interval plus as long again for the scan
+// itself, the indexer it reads from, and a daemon restart that falls between two
+// polls. On Esmeralda (2026-12-12) a daemon stopped for ten minutes listed a
+// payment sent during the outage within four seconds of starting again.
+// PROVISIONAL, for the project owner to confirm. PLACEHOLDER.
+const DefaultOotleListLag = 2 * time.Minute
+
 // WalletStatus is the layer-1 wallet's own view of its sync state.
 type WalletStatus struct {
 	// ScannedHeight is the height the wallet has scanned the chain up to.
@@ -191,6 +212,14 @@ type walletView struct {
 	creditedAt   time.Time // start of the pass that last moved checkedAt
 	problem      string    // why the latest pass did not count; "" when it was healthy
 	announced    string    // kind of the problem last logged; "" when none is outstanding
+
+	// Ootle only.
+	listLag     time.Duration // WithOotleListLag
+	completedAt time.Time     // when the last complete poll finished, whether it counted or not
+	// uncountedSince is the start of the first complete poll since the last one
+	// that counted (the daemon is in its recovery window); zero when the last
+	// complete poll counted.
+	uncountedSince time.Time
 }
 
 // expiryGate holds the settings of the rule above.
@@ -261,7 +290,13 @@ func (w *Watcher) heldForWallet(chain string, deadline time.Time) bool {
 	if !v.watched {
 		return false
 	}
-	return !v.checkedAt.After(deadline.Add(w.gate.margin))
+	margin := w.gate.margin
+	if v.listLag > margin {
+		// Ootle: an output committed before the deadline may take this long
+		// to be listed (WithOotleListLag).
+		margin = v.listLag
+	}
+	return !v.checkedAt.After(deadline.Add(margin))
 }
 
 // readWalletStatus reads the layer-1 wallet's sync state for a Reconcile pass.
@@ -475,11 +510,45 @@ func (w *Watcher) L1CheckOverdue(now time.Time) error {
 	return fmt.Errorf("no layer-1 wallet check has counted for expiry since %s (%s ago; %s): %s", since.UTC().Format(time.RFC3339), now.Sub(since).Round(time.Second), checked, w.l1Waiting(v))
 }
 
-// noteOotlePoll records a complete Ootle poll that started at start.
-func (w *Watcher) noteOotlePoll(start time.Time) {
+// WithOotleListLag tells the watcher how long the Ootle wallet daemon may take to
+// list an output after it commits: DefaultOotleListLag in production; zero (the
+// default) assumes it lists every output at once. Ootle polls then date a new
+// output that much before the start of the last poll that did not list it; expiry
+// of an Ootle invoice waits until a poll that started at least that long (and at
+// least the expiry gate's margin) after the deadline has completed; and after a
+// poll in which the daemon did not answer, polls count again only once it has
+// answered for that long, so a restarted daemon can finish scanning for what it
+// missed (see OotlePoller.Poll).
+func (w *Watcher) WithOotleListLag(lag time.Duration) *Watcher {
+	w.ootleView.mu.Lock()
+	w.ootleView.listLag = lag
+	w.ootleView.mu.Unlock()
+	return w
+}
+
+func (w *Watcher) ootleListLag() time.Duration {
+	w.ootleView.mu.Lock()
+	defer w.ootleView.mu.Unlock()
+	return w.ootleView.listLag
+}
+
+// noteOotlePoll records a complete Ootle poll that ran from start to end. counts
+// is false while the daemon is in its recovery window: the poll shows the daemon is
+// answering, but not yet that it has found everything.
+func (w *Watcher) noteOotlePoll(start, end time.Time, counts bool) {
 	v := &w.ootleView
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if end.After(v.completedAt) {
+		v.completedAt = end
+	}
+	if !counts {
+		if v.uncountedSince.IsZero() {
+			v.uncountedSince = start
+		}
+		return
+	}
+	v.uncountedSince = time.Time{}
 	if start.After(v.checkedAt) {
 		v.checkedAt = start
 	}
