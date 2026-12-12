@@ -36,6 +36,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -87,8 +88,9 @@ type Settings struct {
 	ServerName string
 }
 
-// The settings the messages below tell the operator to check. A test checks that
-// the gateway reads every one of them.
+// The settings the messages below tell the operator to check, each as "environment
+// variable (config file key)". TestSettingNames_AreTheGatewaySettings checks that
+// both halves of each set the gateway setting it is named for.
 const (
 	usernameSetting   = "TARIPAY_WALLET_GRPC_USERNAME (wallet_grpc_username)"
 	passwordSetting   = "TARIPAY_WALLET_GRPC_PASSWORD (wallet_grpc_password)"
@@ -166,7 +168,9 @@ func loadCAFile(path string) (*x509.CertPool, error) {
 }
 
 // basicAuth adds the wallet's HTTP Basic credentials to every call. It never prints
-// them: String and GoString are redacted, and nothing here logs.
+// them: String, GoString and Format are redacted (Format for every fmt verb, since
+// with only String and GoString a verb such as %d prints the fields), and nothing
+// here logs.
 type basicAuth struct {
 	header string
 }
@@ -186,8 +190,13 @@ func (b basicAuth) GetRequestMetadata(context.Context, ...string) (map[string]st
 // in clear.
 func (basicAuth) RequireTransportSecurity() bool { return false }
 
-func (basicAuth) String() string   { return "walletconn.basicAuth{<redacted>}" }
-func (basicAuth) GoString() string { return "walletconn.basicAuth{<redacted>}" }
+const redactedBasicAuth = "walletconn.basicAuth{<redacted>}"
+
+func (basicAuth) String() string   { return redactedBasicAuth }
+func (basicAuth) GoString() string { return redactedBasicAuth }
+
+// Format implements fmt.Formatter: every verb prints the redacted form.
+func (basicAuth) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, redactedBasicAuth) }
 
 // Error is a wallet gRPC error the gateway explains to the operator: a refusal of
 // its credentials (Code Unauthenticated), of a method missing from the wallet's
@@ -218,6 +227,26 @@ func IsRefusal(err error) bool {
 		return true
 	}
 	return false
+}
+
+// IsCertificateRejected reports whether err is the gateway rejecting the wallet's
+// TLS certificate: one that does not chain to the CA file, does not carry the
+// server name, or is outside its validity period. Like a refusal, that is a
+// configuration error to fix, not an outage to wait out: the wallet presents the
+// same certificate on every attempt.
+//
+// gRPC reports it as Unavailable, as it does an outage, so it is recognised by its
+// message: grpc-go's "authentication handshake failed" (internal/transport/
+// http2_client.go) around crypto/tls's "tls: failed to verify certificate"
+// (CertificateVerificationError, which also covers the name check). A handshake
+// that fails for another reason, such as the connection closing part way, is not
+// counted: that can be a wallet restarting.
+func IsCertificateRejected(err error) bool {
+	if status.Code(err) != codes.Unavailable {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "authentication handshake failed") && strings.Contains(msg, "tls: failed to verify certificate")
 }
 
 // explainer turns refusals into Errors, on every call made with the dial options.

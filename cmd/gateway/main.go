@@ -24,7 +24,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
-	"github.com/Jagtech-Services/go-tari-lib/v3/walletGRPC"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/admin"
 	"github.com/Jagtech-Services/taripay-gateway/internal/config"
@@ -260,39 +259,22 @@ func main() {
 	}
 
 	// One wallet gRPC client for the whole process (single-tenant: one gateway, one
-	// wallet). walletGRPC.New performs no I/O — the connection is established
-	// lazily on first use — so a wallet that is down at startup surfaces through
-	// the individual calls and GET /health, not here. The dial options carry the
-	// TLS settings and credentials (see internal/walletconn); building them reads
-	// the CA file, so a bad one stops the gateway before anything talks to the
-	// wallet.
-	walletDialOpts, err := walletconn.DialOptions(walletconn.Settings{
-		Username:   cfg.WalletGRPCUsername,
-		Password:   cfg.WalletGRPCPassword,
-		CAFile:     cfg.WalletGRPCTLSCAFile,
-		ServerName: cfg.WalletGRPCTLSServerName,
-	})
+	// wallet), with the TLS settings and credentials from cfg (newWalletClient). A
+	// wallet that is down at startup surfaces through the individual calls and GET
+	// /health, not here.
+	wallet, err := newWalletClient(cfg)
 	if err != nil {
 		log.Fatalf("gateway: %v", err)
-	}
-	wallet, err := walletGRPC.New(cfg.WalletGRPCAddress, walletDialOpts...)
-	if err != nil {
-		log.Fatalf("gateway: wallet grpc client: %v", err)
 	}
 	defer func() { _ = wallet.Close() }()
 
-	// Does the layer-1 wallet accept the gateway's credentials and allow every
-	// method the gateway uses? A refusal stops the gateway here, naming what to
-	// fix; a wallet that is down only warns.
-	if err := checkWalletAccess(ctx, walletAccessProbes(wallet, eventStreamProbeWindow)); err != nil {
-		log.Fatalf("gateway: %v", err)
-	}
-
-	// Which network is the layer-1 wallet on? A wallet on another network than
-	// cfg.Network stops the gateway here, before the database is touched. A wallet
-	// that is down only warns: every invoice address it hands out later is checked
-	// again by the resolver below, so the check holds then too.
-	if err := checkL1WalletNetwork(ctx, wallet.GetAddresses, cfg.Network); err != nil {
+	// Does the layer-1 wallet accept the gateway's TLS settings and credentials,
+	// allow every method the gateway uses, and is it on cfg.Network? A refusal, a
+	// rejected certificate or another network stops the gateway here, before the
+	// database is touched, naming what to fix. A wallet that is down only warns:
+	// every invoice address it hands out later is checked against the network by
+	// the resolver below, so that check holds then too.
+	if err := checkL1WalletAtStartup(ctx, wallet, cfg.Network, eventStreamProbeWindow); err != nil {
 		log.Fatalf("gateway: %v", err)
 	}
 
@@ -498,18 +480,19 @@ func newL1AddressResolver(ctx context.Context, getPaymentIDAddress paymentIDAddr
 // checkL1WalletNetwork asks the layer-1 wallet for its address at startup
 // (getAddresses is walletGRPC.Client.GetAddresses in production), within
 // walletRPCTimeout, and logs which network the wallet is on. It returns an error,
-// which stops the gateway, when the wallet is on another network than network, and
-// when the wallet refuses the call (the gateway's credentials, or the method under
-// its grpc_server_allow_methods): both are configuration errors, not outages. A
-// wallet that cannot be reached, or whose address cannot be decoded, is only warned
-// about: newL1AddressResolver checks every invoice address again, so no invoice is
-// created with an unchecked address either way.
+// which stops the gateway, when the wallet is on another network than network, when
+// the wallet refuses the call (the gateway's credentials, or the method under its
+// grpc_server_allow_methods), and when the gateway rejects the wallet's TLS
+// certificate: all are configuration errors, not outages. A wallet that cannot be
+// reached, or whose address cannot be decoded, is only warned about:
+// newL1AddressResolver checks every invoice address again, so no invoice is created
+// with an unchecked address either way.
 func checkL1WalletNetwork(ctx context.Context, getAddresses walletAddressesFunc, network string) error {
 	ctx, cancel := context.WithTimeout(ctx, walletRPCTimeout)
 	defer cancel()
 	addrs, err := getAddresses(ctx)
 	if err != nil {
-		if walletconn.IsRefusal(err) {
+		if walletconn.IsRefusal(err) || walletconn.IsCertificateRejected(err) {
 			return fmt.Errorf("layer-1 wallet: %w; refusing to start", err)
 		}
 		log.Printf("gateway: WARNING: layer-1 wallet not reachable yet, so its network could not be checked at startup (each invoice address is still checked against %s): %v", network, err)

@@ -10,9 +10,10 @@ import (
 )
 
 // MinSecretLength is the length below which Warnings calls the admin token, the
-// API token or the webhook HMAC secret weak. 32 random characters put a secret
-// out of reach of online guessing against the admin UI and invoice API, and of
-// offline guessing from one captured webhook signature.
+// API token, the webhook HMAC secret or the wallet gRPC password weak. 32 random
+// characters put a secret out of reach of online guessing against the admin UI, the
+// invoice API and the wallet's gRPC port, and of offline guessing from one captured
+// webhook signature.
 //
 // PROVISIONAL VALUE, not yet confirmed by the project owner (Alex). A shorter
 // secret is only warned about, not refused.
@@ -115,8 +116,8 @@ func (c *Config) Summary() string {
 
 // Warnings returns the problems in c that are not fatal but that an operator must
 // see at startup: secrets too short to resist guessing, a wallet reached over the
-// network without TLS, and a settle grace period too short for the confirmation
-// depth.
+// network without TLS or without credentials, and a settle grace period too short
+// for the confirmation depth.
 func (c *Config) Warnings() []string {
 	var warnings []string
 
@@ -145,29 +146,41 @@ func (c *Config) Warnings() []string {
 	return warnings
 }
 
-// walletGRPCWarnings warns when the wallet's gRPC port is reached across a network
-// without TLS: the traffic, which carries every payment the gateway sees, can be
-// read and altered on the way, and a password sent with it can be read and reused.
+// walletGRPCWarnings warns about a wallet whose gRPC port is reached across a
+// network:
+//   - without TLS, the traffic, which carries every payment the gateway sees, can be
+//     read and altered on the way, and a password sent with it can be read and
+//     reused;
+//   - without credentials, whether or not TLS is on, the gateway can only use a
+//     wallet that asks for none, and such a wallet answers anyone who can reach its
+//     port. The wallet's TLS does not limit who connects: it proves the wallet to
+//     the gateway, and the wallet asks clients for no certificate (tari-project/tari
+//     applications/minotari_console_wallet/src/wallet_modes.rs, run_grpc, gives
+//     tonic's ServerTlsConfig only its own identity).
+//
 // A wallet on loopback (or on a unix socket) is not warned about, nor is an empty
 // address (no wallet configured, as in tests).
 func (c *Config) walletGRPCWarnings() []string {
-	if c.WalletGRPCAddress == "" || c.WalletGRPCTLSCAFile != "" || walletGRPCIsLocal(c.WalletGRPCAddress) {
+	if c.WalletGRPCAddress == "" || walletGRPCIsLocal(c.WalletGRPCAddress) {
 		return nil
 	}
 	var warnings []string
-	if c.WalletGRPCPassword != "" {
+	if c.WalletGRPCTLSCAFile == "" {
+		if c.WalletGRPCPassword != "" {
+			warnings = append(warnings, fmt.Sprintf(
+				"INSECURE: the wallet gRPC password (%s / wallet_grpc_password) is sent in clear to the wallet at %q, which is not a loopback address: anyone who can watch the network between the gateway and the wallet can read it and then use the wallet's gRPC port themselves. Turn on TLS: grpc_tls_enabled = true in the wallet's config and %s (wallet_grpc_tls_ca_file) here (see the README, \"Securing the wallet connection\")",
+				envWalletGRPCPassword, c.WalletGRPCAddress, envWalletGRPCTLSCAFile))
+		}
 		warnings = append(warnings, fmt.Sprintf(
-			"INSECURE: the wallet gRPC password (%s / wallet_grpc_password) is sent in clear to the wallet at %q, which is not a loopback address: anyone who can watch the network between the gateway and the wallet can read it and then use the wallet's gRPC port themselves. Turn on TLS: grpc_tls_enabled = true in the wallet's config and %s (wallet_grpc_tls_ca_file) here (see the README, \"Securing the wallet connection\")",
-			envWalletGRPCPassword, c.WalletGRPCAddress, envWalletGRPCTLSCAFile))
+			"wallet gRPC traffic to %q, which is not a loopback address, is unencrypted: anyone who can watch or intercept the network between the gateway and the wallet can read the payment data it carries, or answer in the wallet's place. Turn on TLS with %s (wallet_grpc_tls_ca_file) and the wallet's grpc_tls_enabled = true, or run the wallet on the gateway's own host",
+			c.WalletGRPCAddress, envWalletGRPCTLSCAFile))
 	}
-	unencrypted := fmt.Sprintf(
-		"wallet gRPC traffic to %q, which is not a loopback address, is unencrypted: anyone who can watch or intercept the network between the gateway and the wallet can read the payment data it carries, or answer in the wallet's place. Turn on TLS with %s (wallet_grpc_tls_ca_file) and the wallet's grpc_tls_enabled = true, or run the wallet on the gateway's own host",
-		c.WalletGRPCAddress, envWalletGRPCTLSCAFile)
 	if c.WalletGRPCUsername == "" {
-		unencrypted += fmt.Sprintf(". No wallet gRPC credentials are set either (%s / %s), so the wallet's gRPC port only works for the gateway if it answers anyone who can reach it",
-			envWalletGRPCUsername, envWalletGRPCPassword)
+		warnings = append(warnings, fmt.Sprintf(
+			"INSECURE: no wallet gRPC credentials are set (%s / %s) for the wallet at %q, which is not a loopback address. The gateway can only use a wallet that asks for none, and such a wallet answers anyone who can reach its gRPC port: transfer and the other methods that spend included, unless its grpc_server_allow_methods leaves them out. TLS does not change that, because it proves the wallet to the gateway, not the gateway to the wallet. Set grpc_authentication in the wallet's config and the same username and password here (see the README, \"Securing the wallet connection\")",
+			envWalletGRPCUsername, envWalletGRPCPassword, c.WalletGRPCAddress))
 	}
-	return append(warnings, unencrypted)
+	return warnings
 }
 
 // blockMinutes is how many minutes depth blocks take at the target block time,
