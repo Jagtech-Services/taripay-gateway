@@ -244,7 +244,7 @@ func (d deliveryView) EventDisplay() string {
 
 // StatusDisplay is the status, marked when the worker has given up on the delivery.
 func (d deliveryView) StatusDisplay() string {
-	if d.RetriesExhausted(d.now) {
+	if d.RetriesExhausted() {
 		return d.Status + " (abandoned)"
 	}
 	return d.Status
@@ -256,7 +256,7 @@ func (d deliveryView) NextAttemptDisplay() string {
 	switch {
 	case d.Status != webhook.StatusPending && d.Status != webhook.StatusFailed:
 		return "-"
-	case d.RetriesExhausted(d.now):
+	case d.RetriesExhausted():
 		return "none (retry by hand)"
 	case !d.NextAttemptAt.After(d.now):
 		return "due"
@@ -289,7 +289,7 @@ func (d deliveryView) CanRetry() bool {
 	case webhook.StatusFailed:
 		return true
 	case webhook.StatusPending:
-		return d.PastRetryWindow(d.now) || d.RetriesExhausted(d.now)
+		return d.PastRetryWindow(d.now) || d.RetriesExhausted()
 	default:
 		return false
 	}
