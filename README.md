@@ -467,7 +467,12 @@ and can be paid again).
   minutes (counting from the gateway's first check after a restart, if none has
   counted since; for example, a stuck base node, a wallet that will not catch up, or a
   network that makes no blocks), `GET /health` answers `503` with
-  `wallet_checked: false`. The gateway cannot tell a wallet catching up slower than
+  `wallet_checked: false`. A healthy chain's quiet spells can cause this too, for a
+  few minutes until the next check counts: after a gap of over 20 minutes with no
+  block, the block that ends it does not count, so a second long gap soon after (for
+  example 24 minutes, then 18) fails the probe. On mainnet that is rare (about once in
+  30 to 40 years, by simulation); on a test network averaging 4 to 6 minutes between
+  blocks, expect it from about once a week to a couple of times a day. The gateway cannot tell a wallet catching up slower than
   about 10 blocks per check from one at the tip, nor a base node following a fork that
   still makes blocks from a healthy one.
 

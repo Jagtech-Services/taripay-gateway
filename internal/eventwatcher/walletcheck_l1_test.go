@@ -689,6 +689,83 @@ func TestL1CheckOverdue(t *testing.T) {
 // does (the text carries ages and heights that change on every probe). So the
 // errors L1CheckOverdue and OotlePollHealth return are HealthErrors whose Kind
 // stays the same while the reason does, and changes when it does.
+// GET /health fails on a healthy chain in two ways, as walletCheckOverdueFactor's
+// comment says: a single gap of about 36 minutes, or a quiet spell long enough to
+// be called stuck followed by a second long gap, together about 40 minutes. The
+// block that ends a stuck spell does not count: the gateway waits for the recovery
+// delay and then for another block. Two gaps of the same total whose first is under
+// the stuck limit do not fail it. (Counting the age from the block that ends a stuck
+// spell would hide a chain that only makes a block every 25 minutes: see
+// TestL1CheckOverdue_BlocksSlowerThanTheStuckLimitFailHealth.)
+func TestL1CheckOverdue_AStuckSpellThenALongGapFailsHealth(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		firstGap, secondGap time.Duration
+		wantFail            bool
+	}{
+		{"18m then 18m", 18 * time.Minute, 18 * time.Minute, false},
+		{"22m then 18m", 22 * time.Minute, 18 * time.Minute, false},
+		{"26m (stuck) then 18m", 26 * time.Minute, 18 * time.Minute, true},
+		{"26m (stuck) then 6m", 26 * time.Minute, 6 * time.Minute, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := productionGate(t)
+			captureLog(t)
+			// Passes every two minutes on the even minute; blocks scanned on the
+			// odd minute: 1m to 9m, then the two gaps, then every two minutes.
+			var blocks []time.Duration
+			for m := time.Minute; m <= 9*time.Minute; m += 2 * time.Minute {
+				blocks = append(blocks, m)
+			}
+			b1 := 9*time.Minute + tc.firstGap
+			b2 := b1 + tc.secondGap
+			blocks = append(blocks, b1, b2)
+			for b := b2 + 2*time.Minute; b < 2*time.Hour; b += 2 * time.Minute {
+				blocks = append(blocks, b)
+			}
+			height := func(at time.Duration) uint64 {
+				n := uint64(100)
+				for _, b := range blocks {
+					if b <= at {
+						n++
+					}
+				}
+				return n
+			}
+			var failed error
+			for at := time.Duration(0); at <= 100*time.Minute; at += 2 * time.Minute {
+				s.pass(at, height(at))
+				for probe := at; probe < at+2*time.Minute; probe += 15 * time.Second {
+					if err := s.w.L1CheckOverdue(s.at(probe)); err != nil && failed == nil {
+						failed = err
+					}
+				}
+			}
+			if (failed != nil) != tc.wantFail {
+				t.Fatalf("GET /health failure: %v; want a failure: %t", failed, tc.wantFail)
+			}
+		})
+	}
+}
+
+// A chain (or base node) that makes a block only every 25 minutes: every gap is
+// called stuck and the block that ends it never counts, so no check counts and
+// invoices are held. GET /health must say so rather than reset its clock at each
+// block.
+func TestL1CheckOverdue_BlocksSlowerThanTheStuckLimitFailHealth(t *testing.T) {
+	s := productionGate(t)
+	captureLog(t)
+	for at := time.Duration(0); at <= 3*time.Hour; at += 2 * time.Minute {
+		s.pass(at, 100+uint64((at+time.Minute)/(25*time.Minute)))
+	}
+	if !s.checkedAt().IsZero() {
+		t.Fatalf("a check counted (up to %s) with a block every 25 minutes", s.rel(s.checkedAt()))
+	}
+	if err := s.w.L1CheckOverdue(s.at(3 * time.Hour)); err == nil {
+		t.Fatal("GET /health does not fail although no check has counted for three hours")
+	}
+}
+
 func TestHealthErrors_KindSaysWhatIsWrongNotForHowLong(t *testing.T) {
 	kind := func(t *testing.T, err error) string {
 		t.Helper()
