@@ -233,7 +233,7 @@ func setUpLogging(stderr io.Writer) {
 
 // grpcLogger returns the logger gRPC should use in place of the one it builds for
 // itself, which writes straight to os.Stderr. It has the same settings, read from
-// the same environment variables in the same way (grpc-go v1.72.0,
+// the same environment variables in the same way (grpc-go v1.86.0,
 // grpclog/loggerv2.go newLoggerV2), and writes the severities they enable to out
 // and the rest nowhere:
 //   - GRPC_GO_LOG_SEVERITY_LEVEL: unset, empty, ERROR or error logs errors only;

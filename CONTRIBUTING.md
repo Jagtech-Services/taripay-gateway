@@ -24,9 +24,9 @@ project's scope (see [Project rules](#project-rules)).
 
 | Tool | Version | Used for |
 |---|---|---|
-| Go | 1.25.14 or newer | Building and testing. `go.mod` declares `go 1.25.14`, and CI installs the version named in that file. |
+| Go | 1.27.5 or newer | Building and testing. `go.mod` declares `go 1.27.5`, and CI installs the version named in that file. With the default `GOTOOLCHAIN=auto`, an older `go` command downloads 1.27.5 by itself. |
 | PostgreSQL | CI uses 17 | About half of the tests run against a real database. Other versions are not tested. |
-| golangci-lint | v2.13.2 | Linting. CI pins this version. |
+| golangci-lint | v2.16.0 | Linting. CI pins this version. It must be built with Go 1.27 or newer. |
 | Docker | optional | The easiest way to get a throwaway PostgreSQL. It also lets you try the container image build. |
 
 You do not need a Tari wallet to build the gateway or to run its tests. The tests replace
@@ -190,9 +190,12 @@ pull request (`.github/workflows/ci.yml`).
 
 Notes:
 
-- CI runs golangci-lint **v2.13.2** with the configuration in `.golangci.yml`. Install it
-  as described on <https://golangci-lint.run>. A different version may report different
-  findings; CI's result is the one that counts.
+- CI runs golangci-lint **v2.16.0** with the configuration in `.golangci.yml`, built from
+  source with the Go version in `go.mod`. Install it the same way: run
+  `go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0` from the
+  repository's root, so that `go` uses the version `go.mod` names. Run elsewhere with an
+  older `go`, the command builds a copy that refuses to run against this module. A different version may report
+  different findings; CI's result is the one that counts.
 - CI also checks the workflow files in `.github/workflows/` with
   [actionlint](https://github.com/rhysd/actionlint), in a job of its own. If you change
   one, run the same check with

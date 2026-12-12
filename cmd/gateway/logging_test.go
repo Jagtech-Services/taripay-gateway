@@ -127,10 +127,10 @@ func TestGRPCLogger_KeepsEachEntryOnOneLine(t *testing.T) {
 	if !ok {
 		t.Fatal("grpcLogger() ok = false, want true")
 	}
-	l.Infof("[core] [Channel #1]Resolver state updated: %s", "{\n  \"Addresses\": [\n    {\n      \"Addr\": \"127.0.0.1:1\"\n    }\n  ]\n} (resolver returned new addresses)")
+	l.Infof("[core] [Channel #1] Resolver state updated: %s", "{\n  \"Addresses\": [\n    {\n      \"Addr\": \"127.0.0.1:1\"\n    }\n  ]\n} (resolver returned new addresses)")
 
 	lines := logLines(out.String())
-	const want = ` INFO: [core] [Channel #1]Resolver state updated: { | "Addresses": [ | { | "Addr": "127.0.0.1:1" | } | ] | } (resolver returned new addresses)`
+	const want = ` INFO: [core] [Channel #1] Resolver state updated: { | "Addresses": [ | { | "Addr": "127.0.0.1:1" | } | ] | } (resolver returned new addresses)`
 	if len(lines) != 1 || !logTimestamp.MatchString(lines[0]) || !strings.HasSuffix(lines[0], want) {
 		t.Errorf("logged %q, want one line: a timestamp then%s", lines, want)
 	}
@@ -194,7 +194,9 @@ func TestGatewayMain_LogsEveryEntryOnOneLine(t *testing.T) {
 		name    string
 		grpcLog []string
 		// wantGRPC is text one of gRPC's entries must contain, so the test is known
-		// to have had gRPC's multi-line entries to keep together; "" for none.
+		// to have had gRPC's multi-line entries to keep together; "" for none. It
+		// leaves out the "[core] [Channel #1]" prefix, whose spacing changed
+		// between gRPC releases.
 		wantGRPC string
 		json     bool
 	}{
@@ -202,12 +204,12 @@ func TestGatewayMain_LogsEveryEntryOnOneLine(t *testing.T) {
 		{
 			name:     "gRPC logging at info",
 			grpcLog:  []string{"GRPC_GO_LOG_SEVERITY_LEVEL=info", "GRPC_GO_LOG_VERBOSITY_LEVEL=99"},
-			wantGRPC: ` INFO: [core] [Channel #1]Resolver state updated: { | "Addresses": [ | { | "Addr": "` + srv.Addr + `",`,
+			wantGRPC: `Resolver state updated: { | "Addresses": [ | { | "Addr": "` + srv.Addr + `",`,
 		},
 		{
 			name:     "gRPC logging at info as JSON",
 			grpcLog:  []string{"GRPC_GO_LOG_SEVERITY_LEVEL=info", "GRPC_GO_LOG_VERBOSITY_LEVEL=99", "GRPC_GO_LOG_FORMATTER=json"},
-			wantGRPC: "[core] [Channel #1]Resolver state updated: {\n  \"Addresses\": [",
+			wantGRPC: "Resolver state updated: {\n  \"Addresses\": [",
 			json:     true,
 		},
 	} {

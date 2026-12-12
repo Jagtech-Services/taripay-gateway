@@ -1,9 +1,9 @@
 # golangci-lint v2 config (schema requires the top-level `version: "2"` key — v1's
 # flat linter-name list under `linters:`/`linters-settings:` was restructured in v2
 # into `linters.default` + `linters.enable` plus a separate `formatters` section).
-# Confirmed against golangci-lint 2.13.2 (`golangci-lint version` / `golangci-lint
-# linters` in this repo's dev sandbox) — see AGENTS.md / CI docs for the pinned
-# version used in .github/workflows/ci.yml.
+# Written against golangci-lint 2.13.2 and checked again with 2.16.0 (`golangci-lint
+# version` / `golangci-lint linters` in this repo's dev sandbox). The version CI pins
+# is in .github/workflows/ci.yml and docker-build.yml, and CONTRIBUTING.md names it.
 #
 # This is this org's first golangci-lint config (no existing convention to copy from
 # a sibling repo). Deliberately small for a first-time introduction to an existing,
