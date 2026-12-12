@@ -31,6 +31,7 @@ import (
 	"github.com/Jagtech-Services/taripay-gateway/internal/eventwatcher"
 	"github.com/Jagtech-Services/taripay-gateway/internal/httpauth"
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
+	"github.com/Jagtech-Services/taripay-gateway/internal/logline"
 	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 	"github.com/Jagtech-Services/taripay-gateway/internal/walletconn"
 	"github.com/Jagtech-Services/taripay-gateway/internal/webhook"
@@ -207,7 +208,21 @@ func parseFlags(fs *flag.FlagSet, args []string) (flags config.Flags, printVersi
 	return flags, *pv, nil
 }
 
+// setUpLogging makes every log entry the gateway writes one physical line on
+// stderr: it installs a logline.Writer around stderr as the standard logger's
+// output. Every log line in this code goes through the standard logger, and so do
+// the HTTP server's own errors (newHTTPServer). A log shipper such as journald or
+// Docker's json-file driver takes each physical line as an entry, so an entry with
+// line breaks inside it (pgx's connection error, a recovered handler panic's stack
+// trace) would otherwise be split, its later lines without a timestamp or a
+// "gateway: ..." prefix. main calls this before anything is logged.
+func setUpLogging(stderr io.Writer) {
+	log.SetOutput(logline.NewWriter(stderr))
+}
+
 func main() {
+	setUpLogging(os.Stderr)
+
 	fs := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
 	flags, printVersion, err := parseFlags(fs, os.Args[1:])
 	if err != nil {
@@ -411,14 +426,7 @@ func main() {
 	registerAdminRoutes(handler, adminServer, cfg.AdminAuthToken)
 
 	log.Printf("gateway: version %s, listening on %s (wallet grpc: %s)", version, cfg.HTTPListenAddr, cfg.WalletGRPCAddress)
-	httpServer := &http.Server{
-		Addr:              cfg.HTTPListenAddr,
-		Handler:           handler,
-		ReadHeaderTimeout: httpServerReadHeaderTimeout,
-		ReadTimeout:       httpServerReadTimeout,
-		WriteTimeout:      httpServerWriteTimeout,
-		IdleTimeout:       httpServerIdleTimeout,
-	}
+	httpServer := newHTTPServer(cfg.HTTPListenAddr, handler)
 
 	go func() {
 		<-ctx.Done()
@@ -431,6 +439,24 @@ func main() {
 		log.Fatalf("gateway: %v", err)
 	}
 	log.Printf("gateway: shutting down")
+}
+
+// newHTTPServer returns the gateway's HTTP server for handler on addr, with the
+// httpServer*Timeout limits. Its ErrorLog is the standard logger, which is also
+// what net/http falls back to without one; it is spelled out so the server's own
+// errors (a recovered handler panic with its stack trace, a failed TLS handshake,
+// an accept error) visibly go through the one-line writer setUpLogging installs,
+// and so a later change to ErrorLog has to decide where they go.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: httpServerReadHeaderTimeout,
+		ReadTimeout:       httpServerReadTimeout,
+		WriteTimeout:      httpServerWriteTimeout,
+		IdleTimeout:       httpServerIdleTimeout,
+		ErrorLog:          log.Default(),
+	}
 }
 
 // invoiceAddress picks the address an invoice hands to the payer out of
