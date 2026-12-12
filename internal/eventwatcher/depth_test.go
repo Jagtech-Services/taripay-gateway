@@ -495,3 +495,31 @@ func TestGatedEvent_UnrecordedEventDoesNotPromiseARetry(t *testing.T) {
 		t.Errorf("the line promises a retry:\n%s", logged)
 	}
 }
+
+// A live event while the wallet reports no chain height yet is held as seen, and
+// its line reads as the deployment guide quotes it, with "eventwatcher:" once.
+func TestGatedEvent_NoChainHeightLineHasOnePrefix(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	inv, err := invoiceStore.Create(ctx, "order-no-height", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	chain := &fakeChain{tip: 0, txns: map[string][]*tari_generated.TransactionInfo{
+		inv.PaymentID: {minedTxn(oneSidedConfirmed, 7, 1000, 100)},
+	}}
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil).
+		WithConfirmationDepth(10, chain.tipHeight, chain.lookup)
+	logged := captureLog(t)
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Confirmed", "7", 1000))
+	if !strings.Contains(logged.String(), " eventwatcher: wallet reports no chain height yet (holding tx_id=7 as seen)\n") {
+		t.Errorf("the line is not as the guide quotes it:\n%s", logged)
+	}
+	if strings.Contains(logged.String(), "eventwatcher: eventwatcher:") {
+		t.Errorf("a line repeats its prefix:\n%s", logged)
+	}
+	if got := mustInvoice(t, invoiceStore, inv.ID); got.AmountReceivedUTari != 0 {
+		t.Errorf("received %d with no chain height, want 0 (held as seen)", got.AmountReceivedUTari)
+	}
+}
