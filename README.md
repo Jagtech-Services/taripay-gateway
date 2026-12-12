@@ -6,6 +6,7 @@ architecture: this service wraps a merchant-operated `minotari_console_wallet`
 plugins (WooCommerce first) on confirmed payment. No third-party custody.
 
 See `AGENTS.md` for architecture/contribution conventions.
+To run it in production, follow the [deployment guide](docs/DEPLOYMENT.md). Serve all public traffic, the invoice API included, over TLS.
 
 The admin UI (`/admin`, `/admin/invoices`, `/admin/webhooks`, `/admin/webhooks/*/retry`) requires the
 `TARIPAY_ADMIN_AUTH_TOKEN` env var to be set; if unset, those routes are not registered

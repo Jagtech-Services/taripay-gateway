@@ -1,0 +1,1232 @@
+# Deploying TariPay Gateway
+
+This guide is for the person who runs TariPay Gateway for a store. It covers what you
+are running, how to configure and start it with Docker Compose, how to put it on the
+internet safely, and how to keep it healthy, backed up and up to date.
+
+It assumes you know your way around a Linux server, Docker and a reverse proxy. It does
+not assume you know this project.
+
+Know the status of what you are deploying:
+
+- No container image of the gateway has been published yet. The example builds the
+  image from this repository.
+- Where this guide says a payment, a wallet or an outage was **tested**, it was observed
+  on the Esmeralda test network on 2026-12-11 and 2026-12-12. The example Compose file
+  was checked separately, without wallets. Nothing was tested on mainnet.
+  [What was tested](#what-was-tested) lists all of it in one place.
+- Rehearse your own deployment on a test network before you take real payments.
+
+Contents:
+
+- [What you are running](#what-you-are-running)
+- [Prerequisites](#prerequisites)
+- [Configuration](#configuration)
+- [Run it with Docker Compose](#run-it-with-docker-compose)
+- [TLS, the reverse proxy and what to expose](#tls-the-reverse-proxy-and-what-to-expose)
+- [Health checks and monitoring](#health-checks-and-monitoring)
+- [Webhooks](#webhooks)
+- [Database migrations and upgrades](#database-migrations-and-upgrades)
+- [Backups](#backups)
+- [Go-live checklist](#go-live-checklist)
+- [Known limits](#known-limits)
+- [What was tested](#what-was-tested)
+
+## What you are running
+
+TariPay Gateway takes Tari payments for one store. The store asks the gateway for an
+invoice. The gateway hands back an address in the merchant's own wallet that is unique
+to that invoice. When the payment arrives, the gateway tells the store with a signed
+webhook.
+
+The money goes straight into the merchant's wallet. The gateway never holds or moves
+funds: it only reads from the wallets. One deployment serves one merchant: one gateway,
+one database, and that merchant's own wallets.
+
+| Piece | What it does | Who talks to it |
+|---|---|---|
+| **Gateway** | Creates invoices, watches the wallets for payments, records them, sends webhooks to the store, and serves a small admin UI. | The reverse proxy, and you |
+| **PostgreSQL** | Holds the ledger (invoices and the payments recorded against them) and the queue of webhooks. | The gateway only |
+| **Layer-1 wallet** (`minotari_console_wallet`) | Holds the merchant's layer-1 keys and funds. The gateway asks it for payment addresses and reads incoming payments over gRPC. Always required. | The gateway only |
+| **Ootle wallet daemon** (`tari_ootle_walletd`) | Optional. Holds the merchant's Ootle (layer 2) keys and funds. The gateway reads the account's address and received payments over JSON-RPC. | The gateway only |
+| **Reverse proxy** | Provides TLS for all public traffic and forwards only the invoice endpoints to the gateway. You supply it. | The internet |
+| **The store** | Creates invoices through the gateway's API and receives its webhooks. For example a WooCommerce plugin. | The gateway, through the proxy |
+
+```
+  customer's browser           the store (for example WooCommerce)
+          |                         |                  ^
+          | GET /invoice/{id}       | POST /invoice    | signed webhooks
+          | (HTTPS)                 | (HTTPS)          | (HTTPS)
+          v                         v                  |
+  +---------------------------------------+            |
+  | reverse proxy: TLS, forwards only     |            |
+  | /invoice and /invoice/*               |            |
+  +-------------------+-------------------+            |
+                      | plain HTTP, 127.0.0.1:8090     |
+                      v                                |
+              +---------------+                        |
+              |    gateway    |------------------------+
+              +---------------+
+               |      |      |
+     SQL 5432  |      |      |  JSON-RPC 5100 (optional)
+               v      |      v
+      +----------+    |    +---------------------+
+      | Postgres |    |    | Ootle wallet daemon |---> Ootle network
+      +----------+    |    +---------------------+
+                      | gRPC 18143
+                      v
+              +----------------+
+              | layer-1 wallet |---> Tari network
+              +----------------+
+```
+
+Everything below the reverse proxy stays private.
+
+A payment goes like this:
+
+1. The store calls `POST /invoice` with an amount and its own order reference. The
+   gateway asks the wallet for an address that carries the invoice's payment ID and
+   returns the invoice.
+2. The customer pays that address from their own wallet.
+3. The gateway notices the payment, records it in Postgres and queues a webhook. On
+   layer 1 the wallet reports payments as they happen. On Ootle the gateway asks the
+   wallet daemon every 15 seconds by default.
+4. The store receives the webhooks. The checkout page can also read the invoice's
+   status from `GET /invoice/{id}`.
+
+The README describes the [invoice API](../README.md#invoice-api) and the
+[invoice statuses and webhook events](../README.md#invoice-lifecycle-and-webhook-events).
+
+## Prerequisites
+
+- A Linux server with Docker Engine and the Docker Compose plugin (the `docker compose`
+  command). The example file uses the long form of `env_file`, which needs Docker
+  Compose 2.24 or later. It was checked with Docker Compose v5.3.0.
+- A server used for nothing else. Any user or program on the server can reach the
+  wallets' ports and read the secrets, so treat the whole server as part of the wallet.
+- Git, to fetch this repository. Building the image downloads base images and Go
+  modules, so the server needs internet access while it builds.
+- A DNS name for the gateway (this guide uses `pay.example.com`), and a reverse proxy
+  with a TLS certificate for that name.
+- A store that can reach `https://pay.example.com`, and that has an HTTPS address where
+  it receives webhooks. The gateway must be able to reach that address.
+- Outbound internet access for the wallets, so they can reach the Tari networks.
+- A clock kept in sync (NTP). Invoice expiry is decided by the clock.
+- For each wallet: its seed words and its password, stored somewhere safe and offline.
+- A second wallet with a small balance on the same network, to make test payments.
+
+The gateway is one program and reads the same settings outside Docker, but this guide
+only covers Docker Compose. The one difference that matters outside Docker is the
+listening address: see [Keep the gateway's port private](#keep-the-gateways-port-private).
+
+## Configuration
+
+### How settings are read
+
+For each setting the gateway takes the first value it finds, in this order:
+
+1. a command-line flag, for the settings that have one;
+2. an environment variable;
+3. a TOML config file;
+4. the built-in default.
+
+An environment variable set to an empty value counts as not set.
+
+A config file is only read if you name one with `-config` or `TARIPAY_CONFIG_FILE`.
+There is no default location. Strings are quoted and numbers are not:
+
+```toml
+wallet_grpc_address = "wallet:18143"
+confirmation_depth = 10
+invoice_ttl_minutes = 30
+```
+
+A misspelled key in a config file is ignored without an error, so check the startup log
+after changing one.
+
+With Docker Compose the simplest route is environment variables in a file named `.env`,
+which is what the example uses. To use a config file instead you would also have to
+mount it into the container.
+
+### Every setting
+
+A dash in the "Flag" column means the setting has no command-line flag. **Secret**
+marks a value you must protect. Secrets have no flags, with one exception noted below,
+so that they never appear in the server's process list.
+
+Database, wallet and listener:
+
+| Environment variable | Flag | Config-file key | Default | Required? |
+|---|---|---|---|---|
+| `TARIPAY_POSTGRES_DSN` **Secret** | - | `postgres_dsn` | none | **Yes.** The gateway exits at startup without it. It is a Postgres connection string and contains the database password. |
+| `TARIPAY_WALLET_GRPC_ADDR` | `-wallet-grpc-addr` | `wallet_grpc_address` | `127.0.0.1:18143` | Set it unless the wallet listens on the gateway's own loopback address. In Docker the default points at the gateway's own container, so it must be set. |
+| `TARIPAY_HTTP_LISTEN_ADDR` | `-http-addr` | `http_listen_addr` | `:8090` (every network interface, port 8090) | No, in Docker. Outside Docker, set it to a private address. See [Keep the gateway's port private](#keep-the-gateways-port-private). |
+| `TARIPAY_CONFIG_FILE` | `-config` | not applicable | none | No. |
+
+Access tokens and webhooks:
+
+| Environment variable | Flag | Config-file key | Default | Required? |
+|---|---|---|---|---|
+| `TARIPAY_API_AUTH_TOKEN` **Secret** | - | `api_auth_token` | none | Needed to take payments. Without it `POST /invoice` and `POST /invoice/{id}/cancel` answer `503`. |
+| `TARIPAY_WEBHOOK_CALLBACK_URL` | `-webhook-callback-url` | `webhook_callback_url` | none | Needed for webhooks. Without it none are sent. |
+| `TARIPAY_WEBHOOK_HMAC_SECRET` **Secret** | - | `webhook_hmac_secret` | none | **Yes, when the callback URL is set.** The gateway refuses to start with a callback URL and no secret. |
+| `TARIPAY_ADMIN_AUTH_TOKEN` **Secret** | `-admin-auth-token` (do not use it) | `admin_auth_token` | none | No. Without it the admin UI does not exist and `/admin` answers `404`. |
+
+The admin token is the one secret that also has a flag. Do not use the flag: a flag's
+value is visible to every user of the server in the process list. Use the environment
+variable or the config file.
+
+Payment rules. None of the three has a command-line flag:
+
+| Environment variable | Flag | Config-file key | Default | Required? |
+|---|---|---|---|---|
+| `TARIPAY_CONFIRMATION_DEPTH` | - | `confirmation_depth` | `10` | No. Confirmations a layer-1 payment needs. Minimum 1. |
+| `TARIPAY_INVOICE_TTL_MINUTES` | - | `invoice_ttl_minutes` | `30` | No. Minutes a customer has to send a payment. |
+| `TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES` | - | `payment_settle_grace_minutes` | `60` | No. Extra minutes an invoice stays open while an on-time payment waits for confirmations. `0` turns it off. |
+
+Some of the project's notes mention `-confirmation-depth` and `-invoice-ttl-minutes`
+flags. The gateway does not have them: given either, it prints
+`flag provided but not defined` and exits. Use the environment variable or the config
+file.
+
+Ootle (layer 2), all optional:
+
+| Environment variable | Flag | Config-file key | Default | Required? |
+|---|---|---|---|---|
+| `TARIPAY_OOTLE_WALLETD_URL` | `-ootle-walletd-url` | `ootle_walletd_url` | none | No. Ootle invoices are off until it is set. |
+| `TARIPAY_OOTLE_WALLETD_API_KEY` **Secret** | - | `ootle_walletd_api_key` | none | Needed unless the wallet daemon runs with authentication `none`. |
+| `TARIPAY_OOTLE_ACCOUNT` | - | `ootle_account` | the wallet's default account | No. |
+| `TARIPAY_OOTLE_RESOURCE_ADDRESS` | - | `ootle_resource_address` | native Tari, `resource_0101010101010101010101010101010101010101010101010101010101010101` | No. |
+| `TARIPAY_OOTLE_POLL_SECONDS` | - | `ootle_poll_seconds` | `15` | No. Minimum 1. |
+
+Three more names you will meet:
+
+- `TARIPAY_HEALTHCHECK_URL` is read by the container's health check program, not by the
+  gateway. Its default is `http://127.0.0.1:8090/health`. See
+  [Health checks and monitoring](#health-checks-and-monitoring).
+- `-version` makes the gateway print its version and exit.
+- `APP_VERSION` is a build argument of the image. It sets the version the gateway
+  reports. Without it the version is `dev`.
+
+Things to know about the values:
+
+- Numbers must be whole numbers. Anything else stops the gateway at startup, as does a
+  confirmation depth below 1, a negative grace period or a poll interval below 1.
+- `TARIPAY_INVOICE_TTL_MINUTES` is not range-checked. Zero or a negative number creates
+  invoices that have already expired, so always use a number greater than 0.
+- The gateway reads its settings when it starts, so a change takes effect when it
+  restarts. With Docker Compose, `docker compose up -d` does that after you edit
+  `.env`.
+- A new invoice lifetime only applies to invoices created afterwards. A new
+  confirmation depth or grace period also applies to payments that are already
+  waiting. A payment already counted as confirmed stays confirmed.
+- The defaults for confirmation depth (10), invoice lifetime (30 minutes), grace period
+  (60 minutes) and Ootle poll interval (15 seconds) were set by the project owner on
+  2026-12-11. Review them against your own risk before go-live.
+
+### Secrets
+
+| Secret | Who else holds it | What someone who steals it can do |
+|---|---|---|
+| `TARIPAY_API_AUTH_TOKEN` | The store | Create and cancel invoices. |
+| `TARIPAY_WEBHOOK_HMAC_SECRET` | The store | Forge webhooks to the store, for example a false "payment confirmed". |
+| `TARIPAY_ADMIN_AUTH_TOKEN` | Only you | See the wallet address and balances, every invoice and the recent webhooks, and re-send failed webhooks. |
+| `TARIPAY_POSTGRES_DSN` (and `POSTGRES_PASSWORD` in the example) | Only you | Read and change the ledger. |
+| `TARIPAY_OOTLE_WALLETD_API_KEY` | Only you | With the read-only key this guide describes: read the Ootle wallet's accounts and received payments. |
+
+The wallets have their own secrets, which are not gateway settings and matter far more:
+the wallet passwords and the seed words control the money.
+
+Rules for all of them:
+
+- Generate each one separately with `openssl rand -hex 32`. The result contains only
+  letters and digits, so it needs no quoting in a file or a URL.
+- Use new values for production. Do not reuse the ones from your test deployment.
+- Keep them in files only you can read (`chmod 600`). Never commit them.
+- Never pass a secret as a command-line argument, to the gateway or to any other
+  program: the process list shows arguments to every user of the server. The commands
+  in this guide read tokens from your files instead.
+- Anyone who can run `docker` on the server can read every container's environment, so
+  treat Docker access as access to all of these secrets.
+
+A token that is not set never lets anyone in: the feature it protects is switched off
+instead. To change a secret, edit `.env`, give the new value to the store if it shares
+that secret, and apply it with `docker compose up -d`.
+
+## Run it with Docker Compose
+
+The example lives in [`docker/compose.example.yml`](../docker/compose.example.yml) and
+[`docker/gateway.env.example`](../docker/gateway.env.example). It runs Postgres and the
+gateway, and shows the two wallets as commented-out services for you to adapt.
+
+In the example, Postgres and each wallet sit on a Docker network of their own that they
+share only with the gateway. Only the gateway publishes a port, and only on the
+server's loopback address. Keep both properties when you adapt the file.
+
+### Step 1: get the files
+
+Keep your deployment in its own directory, with the repository checked out in a
+subdirectory named `src`. This guide uses `/opt/taripay`:
+
+```sh
+sudo mkdir -p /opt/taripay
+sudo chown "$USER" /opt/taripay
+cd /opt/taripay
+git clone https://github.com/Jagtech-Services/taripay-gateway.git src
+cp src/docker/compose.example.yml compose.yml
+cp src/docker/gateway.env.example .env
+chmod 600 .env
+```
+
+Then open `compose.yml` in a text editor and change the gateway's build context from
+`context: ..` to `context: ./src`.
+
+Run every later command in this guide from `/opt/taripay`. Docker Compose reads
+`compose.yml` and `.env` from the directory you run it in. The name `.env` starts with
+a dot, so `ls` only lists it with `-a`.
+
+Why the separate directory: the image is built from everything in the checkout. Your
+`.env` and wallet files are kept outside it, so they never end up in the build or in
+Docker's build cache, and Git never offers to commit them.
+
+### Step 2: fill in `.env`
+
+Every secret in the example file is empty on purpose. A secret you forget makes the
+gateway refuse the work it protects, instead of running with a value everyone knows.
+
+| Setting | What to put there |
+|---|---|
+| `POSTGRES_PASSWORD` | A new password of letters and digits only: `openssl rand -hex 24`. The Compose file builds `TARIPAY_POSTGRES_DSN` from it. |
+| `TARIPAY_WALLET_GRPC_ADDR` | Leave it as `wallet:18143` if you use the wallet service from the example. |
+| `TARIPAY_API_AUTH_TOKEN` | A new secret. Give the same value to the store. |
+| `TARIPAY_WEBHOOK_CALLBACK_URL` | The store's webhook address. See [Webhooks](#webhooks). |
+| `TARIPAY_WEBHOOK_HMAC_SECRET` | A new secret. Give the same value to the store. |
+| `TARIPAY_ADMIN_AUTH_TOKEN` | A new secret, if you want the admin UI. |
+
+Write each line as `NAME=value`, without quotes and without spaces around the `=`. Do
+not use the character `$` in a value: Docker Compose would read it as the start of a
+variable name.
+
+`POSTGRES_PASSWORD` is only used the first time the database volume is created.
+Changing it later in `.env` does not change the password of the existing database user,
+and the gateway will then fail to connect.
+
+### Step 3: the layer-1 wallet
+
+The gateway needs the merchant's layer-1 wallet: a `minotari_console_wallet` running as
+a daemon with its gRPC service switched on. Layer 1 cannot be switched off: until this
+wallet is online, `GET /health` reports the gateway as unavailable.
+
+In `compose.yml`, uncomment the `wallet` service and the `wallet-data` volume. To
+uncomment a line, delete the `# ` in front of its text and keep the spaces before it.
+With a text editor, create `wallet.env` next to `compose.yml` with one line, and
+protect it:
+
+```
+MINOTARI_WALLET_PASSWORD=<the wallet's password>
+```
+
+```sh
+chmod 600 wallet.env
+```
+
+This is the setup that was tested:
+
+| Item | Tested value |
+|---|---|
+| Image | `quay.io/tarilabs/minotari_console_wallet`, tag `v6.3.0-pre.8-esme` |
+| Arguments | `--non-interactive-mode --grpc-enabled --grpc-address /ip4/0.0.0.0/tcp/18143` |
+| Environment variables | `MINOTARI_WALLET_PASSWORD`, and `TARI_NETWORK` set to `esme` |
+| Wallet data | under `/var/tari` (a named volume in the example) |
+
+Get these right:
+
+- **The network.** The ending of the image tag names the network the wallet was built
+  for: `-esme` is the Esmeralda test network. `TARI_NETWORK` has to agree with it.
+  According to the wallet's source code (Tari `v6.3.0-pre.8`), a value the build was
+  not made for is ignored with a warning, so a test-network image cannot be pointed at
+  mainnet with this variable. For production, use the Tari project's mainnet build of
+  `minotari_console_wallet` and set `TARI_NETWORK: mainnet`. No mainnet image was
+  tested for this guide.
+- **Keep the gRPC port private.** In the tested setup the wallet's gRPC port had no
+  authentication and can move funds, so anything that can reach it controls the money.
+  The gateway connects to it without TLS and without credentials, and currently has no
+  way to authenticate. Never add a `ports:` entry to the wallet service, and attach
+  nothing else to its Docker network. If the wallet runs on another machine, connect
+  to it only over a private, encrypted link such as a VPN.
+- **Use a wallet dedicated to the gateway**, and move received funds out of it
+  regularly to a wallet that is not on this server. The gateway ignores the wallet's
+  outgoing transactions.
+- **Back up the seed words and the password before go-live.** If the wallet was created
+  by the container's first start, you have not seen its seed words yet. See
+  [Backups](#backups).
+- **File ownership.** According to the wallet image's start script, the wallet runs as
+  user ID 1000. A named volume works as it is. A host directory must be writable by
+  that user.
+
+How confirmations work: the gateway decides for itself when a layer-1 payment is
+confirmed. It counts confirmations from the block the payment was mined in and the
+chain height the wallet has scanned to, the block holding the payment being the first.
+The wallet's own confirmation setting does not shorten this. Tested: payments were seen
+within about 40 seconds of being sent, and were confirmed at exactly 10 confirmations,
+roughly 8 to 9 minutes later on Esmeralda. Mainnet's target block time is two minutes,
+so on mainnet expect 10 confirmations to take about 20 minutes.
+
+### Step 4: the Ootle wallet daemon (optional)
+
+Skip this step if you only take layer-1 payments.
+
+For Ootle payments the gateway reads from the merchant's own `tari_ootle_walletd`. The
+README explains how an Ootle payment is matched to an invoice and how Ootle invoices
+differ from layer-1 ones: see
+[Ootle (layer 2) invoices](../README.md#ootle-layer-2-invoices).
+
+In `compose.yml`, uncomment the `walletd` service and the `walletd-data` volume. With a
+text editor, create `walletd.env` next to `compose.yml` with one line, and protect it:
+
+```
+OOTLE_WALLETD_KEYRING_PASSWORD=<the wallet's keyring password>
+```
+
+```sh
+chmod 600 walletd.env
+```
+
+This is the setup that was tested:
+
+| Item | Tested value |
+|---|---|
+| Image | `ghcr.io/tari-project/ootle-walletd`, tag `development`, which reported version 0.57.0. On 2026-12-11 the tested daemon ran the image with digest `sha256:8e73201e4a4d5e15e4d7aa1187ee9ec7f84021c543db93cbd24bea67ab7732a5`. |
+| JSON-RPC port | 5100 |
+| Wallet data | under `/data` (a named volume in the example) |
+| Environment variables | `TARI_NETWORK`, `JRPC_LISTEN_ON`, `OOTLE_WALLETD_KEYRING_PASSWORD`, `OOTLE_WALLETD_AUTHENTICATION`, `OOTLE_WALLETD_ALLOWED_HOSTS` |
+
+The `development` tag moves as that project changes. Once you have tested an image,
+pin it by its digest (`ghcr.io/tari-project/ootle-walletd@sha256:...`) so that a
+restart cannot silently change the wallet software.
+
+Get these right:
+
+- **The listening address.** The image's own documentation says the daemon listens on
+  `127.0.0.1:5100` by default, which a gateway in another container cannot reach. The
+  example sets `JRPC_LISTEN_ON` to `0.0.0.0:5100`. The example has no `ports:` entry
+  for this service. Never publish this port on a public address.
+- **Allowed host names.** When another container addresses the daemon by a host name,
+  such as `walletd` in `http://walletd:5100`, that name must be listed in
+  `OOTLE_WALLETD_ALLOWED_HOSTS`. If it is not, the daemon answers every request with
+  `421`, and the gateway logs failed `ootle` calls (look for `HTTP 421`).
+- **Authentication.** `OOTLE_WALLETD_AUTHENTICATION` is `webauthn` by default: a person
+  signs in to the daemon with a passkey, and programs use API keys. The other value is
+  `none`. With `none`, anything that can reach the port can spend the wallet. That
+  includes every program on the server and every container on the daemon's network.
+  The image's own documentation says never to combine `none` with a listening address
+  other than loopback, which this layout needs. Keep `webauthn`.
+- **The network.** Set `TARI_NETWORK` explicitly (`esmeralda` was tested; use `mainnet`
+  for production). Do not rely on the daemon's default.
+- **The wallet and its password.** The image's own documentation says that the first
+  start creates a new wallet with a new seed under `/data`, that losing this volume
+  loses the wallet unless its seed words were backed up, and that the keyring password
+  must be the same at every later start. See [Backups](#backups).
+- **File ownership.** The same documentation says the daemon runs as user ID 1000. A
+  named volume works as it is. A host directory must be owned by that user.
+
+#### Give the gateway a read-only API key
+
+The gateway only needs to read. Give it a wallet daemon API key with exactly these two
+permissions:
+
+```
+stealth_utxos:read
+accounts:read
+```
+
+Tested: with such a key the gateway read the account and its received payments and
+confirmed a payment. A transfer attempted with the same key was refused, and an invalid
+key was refused.
+
+In the test the key was created with the daemon's JSON-RPC method
+`auth.create_api_key`. The test daemon ran with authentication `none`, which this guide
+tells you not to do in production; with `webauthn`, creating the key needs the passkey
+sign-in described below. A request is sent with `POST` to the daemon's `/json_rpc` path
+and looks like this. Its shape was checked against the daemon's source code on
+2026-12-11:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "auth.create_api_key",
+  "params": {
+    "name": "taripay-gateway",
+    "permissions": ["stealth_utxos:read", "accounts:read"]
+  }
+}
+```
+
+- The daemon shows the key once, in the `api_key` field of the answer. Copy it straight
+  into `TARIPAY_OOTLE_WALLETD_API_KEY` in `.env`. If you lose it, create a new one.
+- The daemon's documentation says the request must come from an administrator who is
+  signed in to the daemon with a passkey, and that an API key cannot create other
+  keys. It also describes an **API Keys** page in the daemon's web interface that does
+  the same. Signing in with a passkey was not part of this guide's testing: follow the
+  "API Keys for AI Agents" guide in the Tari Ootle developer documentation.
+- To sign in you need a private route from your browser to the daemon's port. The
+  image's own documentation shows the port published on the server's loopback address
+  (`127.0.0.1:5100:5100`), which you could reach through an SSH tunnel. That was not
+  tested here either. Remove such an entry again once the key exists. Never publish
+  the port on a public address, and never while authentication is `none`.
+- If you give the key an expiry date, the gateway stops seeing Ootle payments when it
+  expires, until you replace the key.
+- To replace a key, create a new one, put it in `.env`, run `docker compose up -d`, and
+  then revoke the old one in the daemon.
+
+Without a key, the gateway asks the daemon for a read-only session by itself. That only
+works when the daemon's authentication is `none`. A daemon with `webauthn` refuses that
+request; going by the daemon's source code, the gateway's log then shows
+`wallet daemon error 500: No webauthn finish login request present in request!`.
+
+Then set these in `.env`:
+
+```
+TARIPAY_OOTLE_WALLETD_URL=http://walletd:5100
+TARIPAY_OOTLE_WALLETD_API_KEY=<the key the daemon showed you>
+```
+
+#### What payers and you should expect
+
+- Tested: Ootle payments were confirmed 40 to 70 seconds after they were sent.
+- Tested: a payer's transfer needed a fee of about 0.016 tXTM. A payer wallet with a
+  lower fee limit had its payment rejected. Nothing reaches the merchant in that case,
+  and the invoice simply stays unpaid. Tell payers to allow for the fee.
+
+### Step 5: start it and check
+
+First let Compose check your files. The command prints nothing when they are in order:
+
+```sh
+docker compose config --quiet
+```
+
+Then build and start everything. `APP_VERSION` stamps the build with the commit you are
+running:
+
+```sh
+APP_VERSION=$(git -C src rev-parse --short HEAD) docker compose up -d --build
+docker compose ps
+docker compose logs gateway
+```
+
+A healthy start logs lines like these, each with the date and time (UTC) in front, and
+no line that contains `WARNING`:
+
+```
+gateway: ootle invoices disabled (TARIPAY_OOTLE_WALLETD_URL is not set)
+gateway: layer-1 payments are confirmed at 10 confirmation(s)
+gateway: version <version>, listening on :8090 (wallet grpc: wallet:18143)
+gateway: eventwatcher: reconcile: examined 0 non-terminal invoice(s)
+```
+
+With Ootle switched on, the first line is instead
+`gateway: ootle invoices enabled: account ..., address ..., resource ...`.
+
+Each `WARNING` names a setting that is missing and what is switched off because of it:
+the webhook settings, the admin token, the API token, or an Ootle wallet daemon that
+does not answer yet.
+
+Then ask the gateway how it is:
+
+```sh
+curl -s http://127.0.0.1:8090/health
+```
+
+```json
+{"status":"ok","wallet_connected":true,"db_connected":true,"version":"<version>"}
+```
+
+A new wallet needs time to connect to the network. Until it reports itself online,
+`wallet_connected` is `false`, the answer is `503`, and `docker compose ps` shows the
+gateway as `unhealthy`.
+
+Finally create a test invoice, pay it from your second wallet, and watch it. Amounts
+are in microTari, so `1000000` is 1 XTM. This command reads the API token from `.env`
+and hands it to `curl` on its standard input, so the token never appears on a command
+line:
+
+```sh
+grep '^TARIPAY_API_AUTH_TOKEN=' .env | sed 's/^[^=]*=/Authorization: Bearer /' |
+  curl -s -X POST http://127.0.0.1:8090/invoice -H @- \
+    -H "Content-Type: application/json" \
+    -d '{"order_ref": "deploy-test-1", "amount_utari": 1000000}'
+```
+
+Pay the `address` in the answer, then read `GET /invoice/<id>` until `status` is
+`confirmed`. Add `"chain": "ootle"` to the request to test an Ootle invoice.
+
+If it does not work:
+
+| What you see | What it means |
+|---|---|
+| Compose stops with `required variable POSTGRES_PASSWORD is missing a value` | `POSTGRES_PASSWORD` is empty in `.env`, or there is no `.env` next to `compose.yml`. |
+| The gateway keeps restarting | It exits at startup. The last lines of `docker compose logs gateway` say why. |
+| The gateway exits with `postgres DSN is required` | `TARIPAY_POSTGRES_DSN` is not set. The message mentions a `-postgres-dsn` flag. There is no such flag: use the environment variable or the config file. |
+| The gateway exits with `db: connect` or `db: ping` | It cannot reach Postgres, or the password is wrong. |
+| The gateway exits with `is configured but no webhook HMAC secret` | Set `TARIPAY_WEBHOOK_HMAC_SECRET`. |
+| `GET /health` shows `"wallet_connected":false` | The wallet is not reachable at `TARIPAY_WALLET_GRPC_ADDR`, or it is not online yet. |
+| `POST /invoice` answers `401` | The store sent the wrong API token. |
+| `POST /invoice` answers `503` | `TARIPAY_API_AUTH_TOKEN` is not set. |
+| An answer contains a `correlation_id` | The gateway could not do what was asked, most often because a wallet did not supply an address. Search the gateway's log for `correlation_id=<the id>` to see the real error. |
+| `POST /invoice` answers `400` and `chain "ootle" is not enabled` | `TARIPAY_OOTLE_WALLETD_URL` is not set. |
+| The log shows `ootle` lines with `HTTP 421` | The daemon's `OOTLE_WALLETD_ALLOWED_HOSTS` does not list the host name in `TARIPAY_OOTLE_WALLETD_URL`. |
+| The log shows `ootle` lines with `No webauthn finish login request present in request!` | `TARIPAY_OOTLE_WALLETD_API_KEY` is not set, and the daemon uses `webauthn`. |
+| `/admin` answers `404` | `TARIPAY_ADMIN_AUTH_TOKEN` is not set. |
+
+### Everyday commands
+
+```sh
+docker compose ps                # state and health of every container
+docker compose logs -f gateway   # follow the gateway's log
+docker compose up -d             # apply a change in .env or compose.yml
+docker compose stop              # stop everything and keep all data
+```
+
+`docker compose up -d` replaces a container when its settings have changed.
+`docker compose restart` does not read your changes.
+
+Never run `docker compose down -v`. The `-v` deletes the data volumes: the database and
+the wallets.
+
+## TLS, the reverse proxy and what to expose
+
+### All public traffic goes over TLS
+
+The gateway speaks plain HTTP and has no TLS of its own. Put a TLS-terminating reverse
+proxy in front of it, and send **all** public traffic through it: the invoice API as
+well as anything else. This is not only about the admin UI:
+
+- `POST /invoice` and `POST /invoice/{id}/cancel` carry the API token. Anyone who reads
+  it can create and cancel invoices.
+- The answer to `POST /invoice` and `GET /invoice/{id}` contains the address the
+  customer pays. Someone who can change that answer on its way can have the customer
+  pay them instead, and the gateway would see nothing.
+
+So the store and the customers' browsers must reach the gateway only through
+`https://`. The only plain-HTTP hop is from the proxy to the gateway, and that hop must
+stay on the same server or on a private network.
+
+### What to expose
+
+| What | Who needs it | Expose it? |
+|---|---|---|
+| `POST /invoice` | The store's server | **Yes**, through the proxy, over TLS. It requires the API token. |
+| `POST /invoice/{id}/cancel` | The store's server | **Yes**, through the proxy, over TLS. It requires the API token. |
+| `GET /invoice/{id}` | The customer's checkout page, or the store | **Yes**, through the proxy, over TLS. It needs no token: the ID is a random UUID. |
+| `GET /health` | You and your monitoring | **No.** It tells anyone the state of your wallet and database and the version you run. |
+| `/admin` and everything under it | You | **No.** Reach it through an SSH tunnel or a VPN. See [Reaching the admin UI](#reaching-the-admin-ui). |
+| The gateway's own port, `8090` | The proxy | **Never** directly. See the next section. |
+| Wallet gRPC port `18143` | The gateway | **Never.** |
+| Ootle JSON-RPC port `5100` | The gateway | **Never.** |
+| Postgres port `5432` | The gateway | **Never.** |
+
+### Keep the gateway's port private
+
+The proxy only protects traffic that goes through it. If the gateway's own port can be
+reached from the network, anyone can go around the proxy: tokens then travel in clear,
+and `/admin` and `/health` are exposed despite the proxy's rules.
+
+- **With Docker Compose**, the gateway listens on `:8090` inside its container, which is
+  only reachable on the container's private Docker networks. Whether anything outside
+  can reach it is decided by the `ports:` entry. The example publishes it on
+  `127.0.0.1:8090` only, so that nothing reaches it except a reverse proxy on the same
+  server. Keep it that way. A plain `8090:8090` would publish the port on every network
+  interface, and ports published by Docker are usually not filtered by host firewall
+  tools such as `ufw`. Leave `TARIPAY_HTTP_LISTEN_ADDR` at its default inside the
+  container: Docker forwards a published port to the container's network address, not
+  to its loopback address, so `127.0.0.1:8090` there would cut off the proxy too.
+- **If your proxy runs in a container**, remove the gateway's `ports:` entry altogether
+  and attach the proxy to the gateway's `default` network, which Docker names
+  `taripay_default`. Do not attach the proxy to the `db`, `l1` or `ootle` networks.
+- **Without Docker**, the default `:8090` listens on every network interface, public
+  ones included. Set `TARIPAY_HTTP_LISTEN_ADDR` to `127.0.0.1:8090` when the proxy runs
+  on the same server, or to the server's address on a private network when it does
+  not.
+
+Check it from a machine outside your network. This must fail to connect:
+
+```sh
+curl -m 5 http://<your server's public IP address>:8090/health
+```
+
+### A proxy configuration
+
+The proxy should forward exactly two path patterns, `/invoice` and `/invoice/*`, and
+refuse everything else. An nginx example (adapt it and test it; it is not part of what
+was tested):
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name pay.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/pay.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/pay.example.com/privkey.pem;
+
+    # POST /invoice
+    location = /invoice {
+        proxy_pass http://127.0.0.1:8090;
+        proxy_set_header Host $host;
+    }
+
+    # GET /invoice/{id} and POST /invoice/{id}/cancel
+    location /invoice/ {
+        proxy_pass http://127.0.0.1:8090;
+        proxy_set_header Host $host;
+    }
+
+    # Everything else, including /admin and /health, is not served.
+    location / {
+        return 404;
+    }
+}
+
+# Send anyone who tries plain HTTP to HTTPS.
+server {
+    listen 80;
+    server_name pay.example.com;
+    return 301 https://$host$request_uri;
+}
+```
+
+Give the store the `https://` address. A store that is configured with `http://` would
+send the API token in clear before it is redirected.
+
+More to consider at the proxy:
+
+- **Rate limiting.** The gateway has none. Add a limit at the proxy.
+- **The store's address.** If the store's server has a fixed IP address, also restrict
+  the two `POST` endpoints to it.
+- **Access logs.** The gateway does not log requests. Use the proxy's access log.
+- **Checkout pages on another site.** The gateway sends no CORS headers. If a page on
+  the store's own domain reads `GET /invoice/{id}` from the customer's browser, either
+  add the `Access-Control-Allow-Origin` header for the store's site at the proxy, or
+  have the store fetch the status from its server.
+
+### Reaching the admin UI
+
+The admin UI shows the wallet's address and balances, the invoices, and the 20 most
+recent webhook deliveries, and lets you re-send a failed webhook. It exists only when
+`TARIPAY_ADMIN_AUTH_TOKEN` is set.
+
+The browser sends the token with every request, so do not serve the admin UI through
+the public proxy. The simplest safe way is an SSH tunnel to the server:
+
+```sh
+ssh -L 8090:127.0.0.1:8090 you@your-server
+```
+
+Then open `http://localhost:8090/admin`. When the browser asks you to sign in, type any
+username and the admin token as the password. Scripts can send
+`Authorization: Bearer <token>` instead.
+
+## Health checks and monitoring
+
+### The health endpoint
+
+`GET /health` needs no token. It checks two things:
+
+- `wallet_connected`: the layer-1 wallet answers and reports that it is online.
+- `db_connected`: Postgres answers.
+
+If both are true it answers `200` with `"status":"ok"`. If either is false it answers
+`503` with `"status":"unavailable"`. It also reports the gateway's `version`.
+
+It does **not** check the Ootle wallet daemon, the store's webhook address, or whether
+webhooks are being delivered.
+
+Both checks share one five-second limit. If the wallet takes the whole five seconds to
+answer, the database check has no time left and is reported as not connected too,
+whatever its real state. Check the wallet first.
+
+### The container health check
+
+The image has a built-in health check. Every 30 seconds Docker runs a small program
+inside the container that requests `http://127.0.0.1:8090/health` and fails unless the
+answer is `200`. Each try may take up to 5 seconds. After a 10-second start period,
+three failures in a row mark the container `unhealthy`.
+
+```sh
+docker compose ps
+```
+
+- Docker Compose shows this state but does not restart a container because it is
+  unhealthy. Alert on it instead.
+- The gateway is `unhealthy` whenever the layer-1 wallet is offline, including while a
+  new wallet is still connecting.
+- If you change the port in `TARIPAY_HTTP_LISTEN_ADDR`, set `TARIPAY_HEALTHCHECK_URL` to
+  match, or the container is reported `unhealthy` although the gateway works.
+
+### When a piece stops
+
+Tested: Postgres, the layer-1 wallet and the Ootle wallet daemon were each stopped and
+restarted while the gateway kept running. Each time the gateway recovered by itself,
+without a restart. During the layer-1 wallet and Postgres outages, `GET /health`
+answered `503`.
+
+- **The layer-1 wallet.** Payments are only as visible as the wallet: while it is down
+  or still catching up, nothing is detected. Tested: with the wallet stopped while a
+  payment was mined, the gateway recorded the payment about 70 seconds after the wallet
+  came back, dated it at the time of its block rather than when it was noticed, and
+  confirmed it at the usual depth. From reading the code: the expiry check does not
+  need the wallet, so if an invoice's deadline passes during the outage, the invoice is
+  closed as expired, and a payment found afterwards is reported as `payment.late` even
+  if it was sent in time. Keep wallet outages short, and handle such orders by hand.
+- **The Ootle wallet daemon.** Ootle payments are not seen while it is down, and the
+  gateway logs every failed poll. It catches up on the next poll after the daemon is
+  back.
+- **Postgres.** The gateway cannot record payments or create invoices while it is down.
+  If Postgres is down when the gateway starts, the gateway exits and Docker restarts it.
+- **The store's webhook address.** Tested: while the receiver was down, deliveries were
+  retried with growing intervals, and once it was back they arrived in order and with
+  valid signatures. See [Failed webhooks](#failed-webhooks) for how long retries go on.
+- **The gateway itself.** See [Upgrading](#upgrading) for what happens to payments that
+  arrive while it is stopped.
+
+### What to watch
+
+There is no metrics endpoint. Monitor these instead:
+
+- `GET /health`, requested from the server itself or through a route only your
+  monitoring system can use.
+- Webhook deliveries that stay `failed`. A failed attempt is not written to the log.
+  See [Failed webhooks](#failed-webhooks).
+- The gateway's log. It writes plain text lines, each starting with the date and time
+  in UTC, which you read with `docker compose logs gateway`.
+
+Log lines worth an alert:
+
+| Text in the line | What it means |
+|---|---|
+| `WARNING` | A setting is missing and a feature is switched off, or the Ootle wallet daemon did not answer. Only at startup. |
+| `eventwatcher: stream error` or `restarting in` | The connection to the layer-1 wallet dropped, or the wallet cannot be reached. The gateway keeps reconnecting by itself, waiting up to 30 seconds between tries, and re-reads open invoices each time. |
+| `health: wallet connectivity check` or `health: db ping` | A health check could not reach the wallet or the database. The line gives the reason. |
+| `poll ootle: list outputs` | The Ootle wallet daemon could not be read. Ootle payments are not seen until this stops. |
+| `confirmation loop`, `confirm due`, `expire due`, `apply transaction`, `webhook: worker`, or `ttl sweep loop` followed by an error | A background task failed, usually because the wallet or the database did not answer. It tries again by itself. |
+| `skipping webhook` | Something happened to an invoice while no webhook address was set. That event is never sent. |
+| `PAYMENT ON CLOSED INVOICE` | Money arrived for an invoice that was already paid, expired or cancelled. The store is told (`payment.overpaid` or `payment.late`); a person has to decide what to do with the money. |
+| `WRONG CHAIN` | A payment on one network quoted the payment ID of an invoice on the other. It was not counted. |
+| `possible reorg` | The wallet now reports a payment the gateway already confirmed as not confirmed. The gateway keeps it as confirmed. Check it by hand. |
+| `no invoice found for payment_id` | The wallet received a payment that belongs to no invoice the gateway knows. Normal for payments that are not for an invoice. Expect it after a database restore. |
+| `correlation_id` | An internal error. The same ID was returned to the caller. |
+
+These lines are normal and need no alert:
+`ootle poll loop: recorded ... payment update(s)`,
+`ttl sweep loop: expired ... invoice(s)` and
+`eventwatcher: reconcile: examined ... non-terminal invoice(s)`. The last one is written
+at every reconnection, also when the wallet could not be read.
+
+## Webhooks
+
+How the store must verify a webhook's signature, how deliveries are retried, and why
+the store should ignore a `delivery_id` it has already handled are described in the
+README: see [Delivery](../README.md#delivery) under
+[Invoice lifecycle and webhook events](../README.md#invoice-lifecycle-and-webhook-events).
+In short, each webhook carries `X-TariPay-Signature: sha256=<hex HMAC-SHA256 of the raw
+body>`, keyed with `TARIPAY_WEBHOOK_HMAC_SECRET`, and the store must check it before it
+trusts anything in the body. This guide does not repeat the rest.
+
+What the operator needs to get right:
+
+- **One address.** The gateway sends every webhook to the single address in
+  `TARIPAY_WEBHOOK_CALLBACK_URL`. The gateway must be able to reach it.
+- **HTTPS.** Use an `https://` address. The signature stops forged webhooks, but it does
+  not hide their content, which includes order references and amounts.
+- **A valid certificate.** For an `https` address the gateway checks the store's
+  certificate against public certificate authorities. It has no option to skip that
+  check, so a self-signed certificate makes every delivery fail.
+- **No redirects.** Use the exact, final address. The gateway follows redirects, and a
+  redirected `POST` can arrive as a `GET` without its content and still be recorded as
+  delivered. Check with `curl -i -X POST <address>`: the answer must not be a `3xx`.
+- **Answer quickly.** The store must answer with a `2xx` status within 10 seconds, or
+  the attempt counts as failed and is retried.
+- **Set it before go-live.** While no address is set, events are not queued. They are
+  not sent later.
+- **Changing the address.** Webhooks already queued keep the address they were queued
+  with, and automatic retries go there. A retry by hand goes to the current address.
+- **Changing the secret.** Change it at the store and in the gateway together. Every
+  attempt, including a retry of an old webhook, is signed with the gateway's current
+  secret.
+
+### Failed webhooks
+
+A delivery is marked `failed` after its first failed attempt. The gateway keeps
+retrying it by itself, starting 30 seconds later and doubling the wait up to one hour,
+until the delivery is 24 hours old or has been tried 40 times, whichever comes first.
+With these intervals the 24 hours normally run out first. After that it stays `failed`
+until a person re-sends it.
+
+The admin UI's dashboard lists the 20 most recent deliveries, with a **Retry** button
+next to each failed one. To see every webhook that has not been delivered, ask the
+database:
+
+```sh
+docker compose exec -T postgres psql -U taripay -d taripay -c \
+  "SELECT id, invoice_id, status, attempts, response_code, last_error, created_at
+     FROM webhook_deliveries WHERE status <> 'delivered' ORDER BY created_at"
+```
+
+The gateway still looks after rows that are less than 24 hours old: a `failed` one is
+being retried, and a `pending` one is on its way or waiting behind an earlier webhook
+for the same invoice. A row that is older is not sent again unless you do it.
+
+To re-send one that is no longer on the dashboard, call the same address the button
+uses. This reads the admin token from `.env` without putting it on a command line:
+
+```sh
+grep '^TARIPAY_ADMIN_AUTH_TOKEN=' .env | sed 's/^[^=]*=/Authorization: Bearer /' |
+  curl -s -X POST -H @- http://127.0.0.1:8090/admin/webhooks/<delivery id>/retry
+```
+
+The answer is a piece of the dashboard's HTML. It contains a line that says whether the
+retry was delivered.
+
+## Database migrations and upgrades
+
+### How migrations run
+
+There is no separate migration step. Every time the gateway starts, and before it
+accepts any request, it applies the database changes it has not applied yet:
+
+- The changes are SQL files built into the program. They run in order, each in its own
+  transaction, and each is recorded in the `schema_migrations` table.
+- On an empty database the first start creates everything.
+- If a change fails, the gateway logs `migrate:` with the reason and exits. Nothing of
+  that change is kept.
+- The gateway only migrates forward. It has no command to undo a migration.
+- An older gateway started against a database that a newer one has already changed
+  does not notice: it starts without a warning. See [Going back](#going-back).
+- Migrations take no lock. Run one gateway per database, and never start two against
+  the same database at the same time.
+
+Never point `TARIPAY_TEST_POSTGRES_DSN` at your production database. That variable is
+only for the project's automated tests, which delete and recreate the gateway's tables.
+
+### Upgrading
+
+1. Read what changed between the commit you run and the one you want:
+
+   ```sh
+   git -C src fetch
+   git -C src log --oneline HEAD..origin/main
+   ```
+
+2. Back up the database. See [Backups](#backups).
+3. Fetch the new code and rebuild:
+
+   ```sh
+   git -C src pull --ff-only
+   APP_VERSION=$(git -C src rev-parse --short HEAD) docker compose up -d --build
+   ```
+
+4. Check the log for the `version` line and for `migrate:` errors, then check
+   `GET /health` and the version it reports.
+5. Compare your files with the examples, in case the examples changed, and carry over
+   what you need:
+
+   ```sh
+   diff -u src/docker/compose.example.yml compose.yml
+   diff -u src/docker/gateway.env.example .env
+   ```
+
+   The second command prints your secrets, so run it where nobody can read along.
+
+While the gateway is stopped, the store cannot create invoices. `POST /invoice` is safe
+for the store to retry. Payments still arrive in the wallets, and the gateway catches
+up when it starts:
+
+- **Layer 1:** it re-reads the payments of every open invoice from the wallet before it
+  listens for new ones. A payment for an invoice that was already closed is only
+  recorded if the wallet reports a further change to it after the gateway is back. See
+  [Known limits](#known-limits).
+- **Ootle:** it reads all received payments at startup. Tested: a payment that arrived
+  while the gateway was stopped was picked up at startup, recorded once, and produced
+  one webhook. Because the wallet daemon does not say when a payment arrived, such a
+  payment is dated from the restart, and is reported as late if its invoice expired in
+  the meantime.
+- **Webhooks** waiting in the queue are sent after the restart, unless they are more
+  than 24 hours old by then. See [Failed webhooks](#failed-webhooks).
+
+Upgrade the wallets separately, following their own projects' instructions, and back
+them up first. Rehearse every upgrade on your test deployment.
+
+### Going back
+
+To return to an older version, check out the older commit in `src` and rebuild. If the
+newer version changed the database, also restore the backup you took before the
+upgrade: the older program does not know the newer layout, and it does not warn you.
+Everything recorded since that backup is then gone from the ledger. See the next
+section for what that means.
+
+Each migration has a matching `.down.sql` file in `internal/db/migrations/`. The
+gateway never runs them. Only the project's tests do.
+
+## Backups
+
+There are three separate things to back up. The database does not contain the money,
+and the wallets do not contain the orders.
+
+### 1. The wallets hold the money
+
+For each wallet, keep **offline**:
+
+- its **seed words**, which can rebuild the wallet anywhere, and
+- its **password** (`MINOTARI_WALLET_PASSWORD`, `OOTLE_WALLETD_KEYRING_PASSWORD`),
+  without which a copy of the wallet's files cannot be opened.
+
+Make sure you hold both before the first real payment. A wallet that was created by its
+container's first start has seed words you have not seen yet. How to display, save or
+restore seed words is a function of each wallet and was not part of this guide's
+testing. Follow the wallet's own documentation and try a restore on a test network.
+
+You can also copy the wallets' data volumes (`wallet-data` and `walletd-data` in the
+example), which saves a long resynchronisation. Stop the wallet's container while you
+copy, so the copy is consistent. The Ootle image's own documentation says a file-by-file
+copy must include `wallet.sqlite-wal` and `wallet.sqlite-shm` along with
+`wallet.sqlite`. A copy of the volume is only as safe as the place you keep it: together
+with the password it is the wallet.
+
+### 2. Postgres holds the ledger and the webhook queue
+
+The database holds every invoice, the payments recorded against each one, and every
+webhook with its delivery state. It holds no keys. Without it the gateway no longer
+knows which payment belongs to which order.
+
+Back it up at least daily, and before every upgrade:
+
+```sh
+docker compose exec -T postgres \
+  pg_dump -U taripay -d taripay --format=custom > taripay-$(date +%F).dump
+```
+
+Copy the file off the server. To restore it, stop the gateway first:
+
+```sh
+docker compose stop gateway
+docker compose exec -T postgres \
+  pg_restore -U taripay -d taripay --clean --if-exists < taripay-2026-12-12.dump
+docker compose start gateway
+```
+
+On a new server, start only the database first with `docker compose up -d postgres`,
+restore into it, and then start the rest.
+
+A restore takes the ledger back to the moment of the backup. From reading the code,
+expect this afterwards:
+
+- Invoices created after the backup are gone. Payments to them still arrive in the
+  wallet, but the gateway cannot match them to an order. It logs
+  `no invoice found for payment_id`.
+- For invoices that are in the backup, the gateway re-reads the wallets when it starts
+  and records the payments it finds. The store can receive a webhook for a payment a
+  second time, with a new `delivery_id`. An Ootle payment can be reported as late,
+  because the wallet daemon does not say when it arrived.
+
+So back up often, and after a restore compare the orders and the wallet's transactions
+for the gap by hand.
+
+Stay on PostgreSQL 17, the version the project's automated tests run against, unless
+you plan a major-version upgrade of the database.
+
+### 3. Your configuration
+
+Keep a private copy of `compose.yml`, `.env`, `wallet.env` and `walletd.env`. Without
+the API token and the webhook secret, a rebuilt gateway no longer matches what the
+store has been given.
+
+## Go-live checklist
+
+Wallets:
+
+- [ ] The layer-1 wallet image is the build for the network you take payments on,
+      `TARI_NETWORK` agrees with it, and the wallet reports itself online.
+- [ ] If you take Ootle payments: the daemon is on the right network, the image is
+      pinned by digest, its authentication is `webauthn`, and the gateway uses a
+      read-only API key.
+- [ ] Seed words and passwords of every wallet are stored offline, and you have tried a
+      restore on a test network.
+- [ ] No wallet port is published. `docker compose ps` shows a host port for the
+      gateway only, on `127.0.0.1`.
+
+Gateway:
+
+- [ ] Every secret was generated for production and is not shared with a test
+      deployment.
+- [ ] `.env`, `wallet.env` and `walletd.env` are readable only by you, sit outside the
+      repository checkout, and are not committed anywhere.
+- [ ] No secret is passed as a command-line flag, including `-admin-auth-token`.
+- [ ] The startup log shows no `WARNING`, the confirmation depth you expect, and
+      `ootle invoices enabled` if you take Ootle payments.
+- [ ] `GET /health` answers `200` and reports the version you intended to deploy.
+- [ ] You have reviewed the confirmation depth, the invoice lifetime and the grace
+      period. With the defaults a customer has 30 minutes to send a payment, and a
+      payment sent in time has until 60 minutes after that deadline to reach 10
+      confirmations.
+
+Network:
+
+- [ ] The reverse proxy has a valid certificate, forwards only `/invoice` and
+      `/invoice/*`, and the store and the checkout pages use its `https://` address.
+- [ ] From outside, `https://pay.example.com/admin` and
+      `https://pay.example.com/health` answer `404`.
+- [ ] From outside, port 8090 on the server's public address does not connect.
+- [ ] Postgres and both wallet ports are not reachable from outside the server.
+
+Store:
+
+- [ ] The store has the API token and the webhook secret, verifies every webhook's
+      signature, and ignores a `delivery_id` it has already handled.
+- [ ] The webhook address uses `https://` and answers a `POST` directly with a `2xx`,
+      without a redirect.
+- [ ] On each network you accept, a small real payment went all the way: invoice
+      created, paid, `seen`, `confirmed`, and the webhooks show as delivered in the
+      admin UI.
+- [ ] You have also tried a payment that is too small and an invoice that expires, and
+      the store handled both.
+
+Operations:
+
+- [ ] A database backup runs on a schedule, is copied off the server, and you have
+      rehearsed a restore.
+- [ ] Something alerts you when `GET /health` fails, when a webhook stays `failed`, and
+      when the log lines listed under [What to watch](#what-to-watch) appear.
+- [ ] The server's clock is synchronised.
+- [ ] You have rehearsed an upgrade on your test deployment.
+- [ ] Someone is responsible for payments that arrive late, twice or in excess.
+      Refunds are made by hand from the wallet.
+
+## Known limits
+
+Payments and accounting:
+
+- Refunds, more than one currency, and more than one merchant per gateway are out of
+  scope. One gateway serves one merchant.
+- There is no tolerance for underpayment. An invoice is confirmed only when confirmed
+  payments cover the full amount.
+- A change in the chain after a payment was confirmed (a reorganisation) is logged but
+  not handled. The payment stays confirmed in the ledger.
+- Payments are only as visible as the wallet. While a wallet is down or behind, nothing
+  is detected, and an invoice whose deadline passes in that time is closed as expired.
+- A layer-1 payment for an invoice that was already closed (paid, expired or
+  cancelled) is only reliably noticed while the gateway is running. If it arrives while
+  the gateway is stopped, it is recorded only if the wallet reports a further change to
+  it after the restart. The money is in the wallet either way.
+
+Ootle:
+
+- The wallet daemon's API returns the whole list of received payments with no paging,
+  and the gateway reads all of it on every poll. That call grows with the wallet's
+  payment history. The gateway stops reading an answer at 64 MiB, at which point polls
+  would fail.
+- Only payments that carry the invoice's tag are matched, and the wallet daemon does
+  not report when a payment arrived. The README lists these limits under
+  [Ootle (layer 2) invoices](../README.md#ootle-layer-2-invoices).
+- `GET /health` does not cover the Ootle wallet daemon.
+
+Webhooks:
+
+- Webhooks go to one address.
+- A failed attempt is not written to the log, and the dashboard lists only the 20 most
+  recent deliveries.
+- Automatic retries stop when a webhook is 24 hours old, also when the gateway itself
+  was stopped for that long.
+
+Operations:
+
+- There is no metrics endpoint.
+- A layer-1 wallet is always required. A gateway for Ootle payments only would report
+  itself as unavailable.
+- The gateway connects to the layer-1 wallet without TLS and without credentials, and
+  has no setting for either.
+- The gateway has no TLS, no rate limiting, no request log and no CORS headers of its
+  own. The reverse proxy has to provide them.
+- One gateway per database. Running several for load or failover is not supported.
+- Migrations only go forward, and an older gateway does not detect a newer database.
+- Several timings are fixed in the program and cannot be configured: the webhook retry
+  schedule, the 30-second re-check of payments waiting for confirmations, the 60-second
+  check for expired invoices, and the time limits on wallet calls and on the health
+  check. The code marks all of them as provisional values that the project owner has
+  not yet approved.
+
+## What was tested
+
+### Payments and outages on Esmeralda
+
+Everything in this table was observed on the **Esmeralda test network on 2026-12-11 and
+2026-12-12**.
+
+| Area | Result |
+|---|---|
+| Layer-1 wallet | `quay.io/tarilabs/minotari_console_wallet:v6.3.0-pre.8-esme`, started with `--non-interactive-mode --grpc-enabled --grpc-address /ip4/0.0.0.0/tcp/18143`, with `MINOTARI_WALLET_PASSWORD` and `TARI_NETWORK` set and its data under `/var/tari`. Its gRPC port had no authentication. |
+| Layer-1 payment | Seen within about 40 seconds. Confirmed at exactly 10 confirmations, roughly 8 to 9 minutes after it was sent. |
+| Layer-1 wallet outage | With the wallet stopped while a payment was mined, the gateway recorded the payment about 70 seconds after the wallet came back, dated at the block's time, and confirmed it at depth. |
+| Outages under a running gateway | Postgres, the layer-1 wallet and the Ootle wallet daemon were each stopped and restarted. The gateway recovered each time without a restart. `GET /health` answered `503` during the layer-1 wallet and Postgres outages. |
+| Webhook receiver outage | Deliveries were retried with backoff. Once the receiver was back they arrived in order, with valid signatures. |
+| Ootle wallet daemon | `ghcr.io/tari-project/ootle-walletd:development`, reporting version 0.57.0, JSON-RPC on port 5100, data under `/data`, with authentication `none`. A host name missing from `OOTLE_WALLETD_ALLOWED_HOSTS` got `421` on every call. |
+| Ootle API key | A key with `stealth_utxos:read` and `accounts:read` let the gateway read the account and its payments and confirm a payment. A transfer with that key was refused. An invalid key was refused. |
+| Ootle payment timing | Confirmed 40 to 70 seconds after being sent. |
+| Ootle payment cases | An exact payment. A part payment followed by a top-up. An overpayment. A payment with the sender's address attached. A payment to a cancelled invoice, reported as late. A payment that arrived while the gateway was stopped: picked up at startup, recorded once, one webhook. The merchant spending received funds: no effect on recorded totals, no extra webhooks. |
+| Ootle payer fee | A transfer needed a fee of about 0.016 tXTM. A wallet with a lower fee limit had its payment rejected. |
+
+### The example Compose file
+
+On 2026-12-12 (UTC) the example Compose file was started on a single machine (Docker
+Engine 29.6.1, Docker Compose v5.3.0) as Steps 1, 2 and 5 describe: in its own
+directory with the build context set to the checkout, every secret in `.env` set, and
+a webhook address where nothing listens. The wallet services stayed commented out, so
+no wallet ran in this stack. Only the published host port was changed, to avoid a clash
+on that machine. Observed:
+
+- The image built, and the gateway started as a non-root user with the `read_only`,
+  `cap_drop` and `no-new-privileges` options. It applied its seven migrations to the
+  empty database and logged no `WARNING`.
+- With no wallet, `GET /health` answered `503` with `"wallet_connected":false` and
+  `"db_connected":true`. After about a minute and a half Docker reported the gateway as
+  `unhealthy`, and did not restart it.
+- `POST /invoice` without the API token got `401`. With the token, read from `.env` by
+  the command in Step 5, it passed the token check and got `502` with a
+  `correlation_id`, because there was no wallet to supply an address. The same ID was
+  in the gateway's log. A request for `"chain": "ootle"` got `400`, because Ootle was
+  not set up.
+- The admin UI answered `401` without the token, and `200` with the token sent as a
+  Basic password or as a bearer token.
+- An invoice written straight into the database with a deadline in the past was closed
+  as `expired` by the gateway within a minute. Its webhook to the address where nothing
+  listens was marked `failed`. The query and the re-send command under
+  [Failed webhooks](#failed-webhooks) worked.
+- The backup and restore commands under [Backups](#backups) worked: an invoice created
+  after the backup was gone after the restore, and the gateway started normally on the
+  restored database.
+- `docker compose config` stops with `required variable POSTGRES_PASSWORD is missing a
+  value` when there is no `.env`. With both wallet services uncommented, the file still
+  passes `docker compose config`.
+
+No wallet and no payment were part of this check. The wallets in
+[Payments and outages on Esmeralda](#payments-and-outages-on-esmeralda) ran as separate
+containers, not from the example Compose file. The layer-1 wallet had the image,
+arguments and environment variables shown in Step 3. The Ootle wallet daemon had the
+image shown in Step 4, but ran with authentication `none`.
+
+### Not tested
+
+This guide states the following from reading this project's code, or from the wallet
+projects' own documentation and source code as they were on 2026-12-11 (Tari at tag
+`v6.3.0-pre.8`, Tari Ootle's `development` branch at commit `1413d2a`):
+
+- Anything on mainnet. The 20-minute figure for 10 confirmations follows from mainnet's
+  two-minute target block time.
+- The nginx example.
+- The wallet services of the example Compose file.
+- An Ootle wallet daemon with authentication `webauthn`: signing in to it to create the
+  API key, and the gateway reading it with that key.
+- Backing up and restoring a wallet's seed words.
+- What happens to a payment whose invoice expired while the layer-1 wallet was down,
+  what happens to payments after an older database backup is restored, and how layer-1
+  payments are caught up after the gateway itself was stopped.
