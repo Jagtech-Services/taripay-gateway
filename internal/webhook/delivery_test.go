@@ -106,6 +106,11 @@ func TestSender_Send_ErrorDoesNotRevealTheCallbackURL(t *testing.T) {
 	for _, callbackURL := range []string{
 		"http://merchant:s3cret-token@127.0.0.1:1/hook?key=s3cret-token", // nothing listening
 		"http://merchant:s3cret-token@[::1/hook",                         // does not parse
+		// A "/" in the password ends the host: net/url's error quotes
+		// `invalid port ":s3cret-token" after host`.
+		"http://merchant:s3cret-token/x@127.0.0.1:1/hook",
+		"http://merchant:s3cret-token?x@127.0.0.1:1/hook",
+		"http://127.0.0.1:1/hook/%zzs3cret-token",
 	} {
 		_, err := NewSender("secret").Send(context.Background(), callbackURL, []byte(`{}`))
 		if err == nil {
@@ -140,8 +145,32 @@ func TestValidateCallbackURL(t *testing.T) {
 			t.Errorf("ValidateCallbackURL(%q) = nil, want an error", raw)
 		}
 	}
-	if err := ValidateCallbackURL("ftp://merchant:s3cret-token@shop.example/"); err == nil || strings.Contains(err.Error(), "s3cret-token") {
-		t.Errorf("ValidateCallbackURL() error = %v, want an error that does not repeat the URL", err)
+	// None of these errors may repeat any part of the URL: net/url's own parse
+	// errors quote the text after a password's unencoded special character. A
+	// fragment, or an "@" after the host, only comes from such a password too, and
+	// would send its tail to DNS or to the store.
+	for _, raw := range []string{
+		"ftp://merchant:s3cret-token@shop.example/",
+		"https://merchant:s3cret-token/x@shop.example/webhook",
+		"https://merchant:s3cret-token?x@shop.example/webhook",
+		"https://merchant:s3cret-token#x@shop.example/webhook",
+		"https://merchant:s3cret-token%@shop.example/webhook",
+		"https://shop.example/webhook/%zzs3cret-token",
+		"https://merchant:1234/s3cret-token@shop.example/webhook",
+		"https://shop.example/webhook?key=a@s3cret-token",
+		"https://shop.example/webhook#s3cret-token",
+		"merchant:s3cret-token@shop.example/webhook",
+	} {
+		err := ValidateCallbackURL(raw)
+		if err == nil {
+			t.Errorf("ValidateCallbackURL(%q) = nil, want an error", raw)
+			continue
+		}
+		for _, part := range []string{"s3cret", "merchant", "shop.example"} {
+			if strings.Contains(err.Error(), part) {
+				t.Errorf("ValidateCallbackURL(%q) error = %q repeats %q", raw, err, part)
+			}
+		}
 	}
 }
 

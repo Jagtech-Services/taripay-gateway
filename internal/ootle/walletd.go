@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -84,7 +85,9 @@ func (c *Client) post(ctx context.Context, method string, params any, token stri
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/json_rpc", bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("ootle: %s: build request: %w", method, err)
+		// Not err: net/url's parse errors quote part of the URL, which may
+		// hold credentials (config checks the URL with safeurl.ParseHTTP).
+		return nil, fmt.Errorf("ootle: %s: build request: the wallet daemon URL is not a valid URL", method)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
@@ -92,9 +95,20 @@ func (c *Client) post(ctx context.Context, method string, params any, token stri
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("ootle: %s: %w", method, err)
+		return nil, fmt.Errorf("ootle: %s: %w", method, withoutURL(err))
 	}
 	return resp, nil
+}
+
+// withoutURL drops the request URL that net/http puts in front of its errors
+// (`Post "http://...": dial tcp ...`): it is the configured wallet daemon URL, which
+// may carry credentials that must not reach the log or GET /health.
+func withoutURL(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err
+	}
+	return err
 }
 
 func (c *Client) call(ctx context.Context, method string, params any, token string, out any) error {

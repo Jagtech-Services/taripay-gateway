@@ -28,6 +28,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Jagtech-Services/taripay-gateway/internal/safeurl"
 )
 
 // ErrNotFound is returned by GetByID when no matching delivery row exists.
@@ -109,21 +111,15 @@ func (d *Delivery) RetriesExhausted() bool {
 }
 
 // ValidateCallbackURL checks that raw is usable as a webhook callback URL: an
-// absolute http:// or https:// URL with a host. A value such as
-// "shop.example/webhook" (no scheme) would make every send fail. The error never
-// repeats raw, which may carry credentials.
+// absolute http:// or https:// URL with a host, without a fragment or an "@" after
+// the host (safeurl.ParseHTTP). A value such as "shop.example/webhook" (no scheme)
+// would make every send fail. The error is one of a few fixed texts and never
+// repeats raw or any part of it: the URL may carry credentials, and net/url's own
+// parse errors quote the text they stumbled on, which for a password holding an
+// unencoded special character is the password.
 func ValidateCallbackURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return fmt.Errorf("is not a valid URL: %v", withoutURL(err))
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("must be an absolute URL starting with https:// or http:// (got scheme %q)", u.Scheme)
-	}
-	if u.Hostname() == "" {
-		return errors.New("must include a host name, for example https://shop.example/webhook")
-	}
-	return nil
+	_, err := safeurl.ParseHTTP(raw)
+	return err
 }
 
 // Payload is the JSON body POSTed to the merchant's webhook callback URL. Event
@@ -641,7 +637,9 @@ func (s *Sender) Send(ctx context.Context, callbackURL string, payload []byte) (
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, callbackURL, bytes.NewReader(payload))
 	if err != nil {
-		return 0, fmt.Errorf("webhook: build request: %w", withoutURL(err))
+		// Not err: net/url's parse errors quote part of the URL (see
+		// ValidateCallbackURL, which the gateway checks it with at startup).
+		return 0, errors.New("webhook: build request: the callback URL is not a valid URL")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-TariPay-Signature", "sha256="+signature)
