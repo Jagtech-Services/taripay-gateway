@@ -133,9 +133,14 @@ request again is safe:
   or cancel it with `POST /invoice/{id}/cancel` (possible only while no payment has been
   seen) before asking for a new one.
 
-A `pending` invoice whose `expires_at` has passed counts as closed, even before the
-gateway's periodic expiry check marks it `expired`: a request for its order creates a
-new invoice.
+A `pending` invoice whose `expires_at` has passed is still open until the gateway marks
+it `expired`, and a payment made on time may still confirm it: the gateway only expires
+an invoice once it has checked the wallet since the deadline (see
+[Expiry waits for the wallet](#invoice-lifecycle-and-webhook-events)), which normally
+takes a few minutes and lasts as long as the wallet is down. Until then any request for
+its order, whatever the amount and chain, is `409 Conflict` with that invoice. It can
+still be cancelled, but a payment made on time is then reported as `payment.late` on a
+cancelled invoice, so wait for `invoice.expired` instead.
 
 Once an order's invoice is closed (`confirmed`, `expired` or `cancelled`), the same
 `order_ref` creates a brand-new invoice with a new address. The gateway does this on
@@ -152,10 +157,12 @@ order that already has one, the store must read the invoice it stored with
   settle that with the customer before billing again;
 - if it is `expired` or `cancelled` with nothing received, it may request a new invoice;
 - if it is still `pending` and its `expires_at` has not passed, it can keep using it, or
-  cancel it and request a new one. A `pending` invoice whose `expires_at` has passed is
-  treated like an `expired` one with nothing received: request a new invoice, and do not
-  show the old invoice's address again. A payment first seen after `expires_at` does not
-  pay the order: the gateway closes the invoice as `expired`, records the payment, and
+  cancel it and request a new one;
+- if it is still `pending` but its `expires_at` has passed, a payment made on time may
+  still confirm it. Do not bill the order again, and do not show the old invoice's
+  address again, until it is `expired` (`invoice.expired`); `POST /invoice` for the
+  order answers `409` until then. A payment first seen after `expires_at` does not pay
+  the order: the gateway closes the invoice as `expired`, records the payment, and
   reports it with `payment.late` once it confirms.
 
 ### The invoice object
@@ -219,14 +226,14 @@ Every error from the invoice endpoints is a JSON object:
 | `400` | The body is larger than 64 KiB, or is not a single JSON object (including anything but whitespace after the object); `order_ref` is missing or longer than 255 bytes; `amount_utari` is missing, 0 or too large; or `chain` is not `l1` or `ootle`, or names a chain this gateway has not enabled. | The id is not a UUID. | The id is not a UUID. |
 | `401` | The API token is missing or wrong. The body is `{"error":"unauthorized"}`. | The same. | |
 | `404` | | No invoice has this id. | No invoice has this id. |
-| `409` | The order already has an open invoice for a different amount or on a different chain. | A payment has been seen for the invoice (`seen` or `underpaid`), or it is closed in another way (`confirmed`, `expired`, or `rejected` on an invoice from an older version). | |
+| `409` | The order already has an open invoice for a different amount or on a different chain, or its `pending` invoice is past its `expires_at` but not `expired` yet. | A payment has been seen for the invoice (`seen` or `underpaid`), or it is closed in another way (`confirmed`, `expired`, or `rejected` on an invoice from an older version). | |
 | `500` | The gateway's own database failed. | The same. | The same. |
 | `502` | The wallet could not supply an address, so no invoice was created. | | |
 | `503` | No API token is configured, so the endpoint is disabled. | The same. | |
 
 A `400`, `401` or `404` will happen again if the same request is sent unchanged. A `409`
 lasts only as long as the invoice it names stays as it is: `POST /invoice` succeeds once
-that invoice closes (including a `pending` invoice whose `expires_at` has passed), and
+that invoice closes (for a `pending` invoice past its `expires_at`, once it is `expired`), and
 cancelling a `seen` invoice can succeed later if the wallet rejects every payment seen
 for it, which returns it to `pending`. Read the `invoice` in the `409` body to see where it
 stands.
@@ -405,8 +412,10 @@ and can be paid again).
   the next look at recently closed invoices). The one-minute margin, the two-minute
   settle time, the 20-minute stuck limit, the 10-block catch-up allowance and the
   40-minute health limit are provisional. An invoice that is held is still `pending`
-  with an `expires_at` in the past; the store should treat it as described in
-  [Retries and billing an order again](#retries-and-billing-an-order-again).
+  with an `expires_at` in the past, and a payment made on time may still confirm it: the
+  store must not bill the order again until it is `expired` (`POST /invoice` for the
+  order answers `409` until then; see
+  [Retries and billing an order again](#retries-and-billing-an-order-again)).
 - Money that arrives on a closed invoice never changes its status. It is still added
   to `amount_received_utari` and reported, so the merchant can decide what to do.
 
