@@ -221,17 +221,37 @@ jobs:
             exit 1
           fi
 
-          if ! prerelease="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq .prerelease)"; then
-            echo "::error::There is no published GitHub release with the tag ${RELEASE_TAG}. Only a release can be published as an image."
+          # When a request fails, gh api exits non-zero and writes an error
+          # ending in "(HTTP <status>)" to stderr (and the response body to
+          # stdout). Only a 404 means "no such release". Any other failure, such
+          # as a 5xx, a rate limit or a network error, stops the job, so that it
+          # is never mistaken for a missing release.
+          err_file="${RUNNER_TEMP}/gh-api.err"
+
+          if ! prerelease="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq .prerelease 2>"$err_file")"; then
+            cat "$err_file" >&2
+            if grep -qF '(HTTP 404)' "$err_file"; then
+              echo "::error::There is no published GitHub release with the tag ${RELEASE_TAG}. Only a release can be published as an image."
+            else
+              echo "::error::Could not look up the GitHub release ${RELEASE_TAG}. Re-run this job."
+            fi
             exit 1
           fi
 
           # releases/latest answers 404 while the repository has no full
-          # release yet, for example when only a pre-release exists. Failing to
-          # read it only means the floating tags stay where they are.
-          if ! latest_release="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>/dev/null)"; then
-            latest_release=""
-            echo "::warning::Could not find the repository's latest full release, so the X.Y and latest image tags will not be moved."
+          # release yet, for example when only a pre-release exists. Only that
+          # case leaves the floating tags where they are. Any other failure
+          # stops the job: carrying on would publish the latest release without
+          # moving X.Y and latest, and the job would still pass.
+          if ! latest_release="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>"$err_file")"; then
+            if grep -qF '(HTTP 404)' "$err_file"; then
+              latest_release=""
+              echo "::warning::The repository has no full release yet, so the X.Y and latest image tags will not be moved."
+            else
+              cat "$err_file" >&2
+              echo "::error::Could not read the repository's latest release, so it is not known whether to move the X.Y and latest image tags. Re-run this job."
+              exit 1
+            fi
           fi
           if [ "$prerelease" = "false" ] && [ "$latest_release" = "$RELEASE_TAG" ]; then
             floating_tags=true
