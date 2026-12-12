@@ -45,6 +45,7 @@ func knownEnvVars() map[string]bool {
 	known := map[string]bool{}
 	for _, name := range []string{
 		envConfigFile, envNetwork, envWalletGRPCAddress, envPostgresDSN, envHTTPListenAddr,
+		envWalletGRPCUsername, envWalletGRPCPassword, envWalletGRPCTLSCAFile, envWalletGRPCTLSServerName,
 		envConfirmationDepth, envInvoiceTTLMinutes, envSettleGraceMinutes,
 		envWebhookCallbackURL, envWebhookHMACSecret, envAdminAuthToken, envAPIAuthToken,
 		envOotleWalletdURL, envOotleWalletdAPIKey, envOotleAccount, envOotleResourceAddress, envOotlePollSeconds,
@@ -77,14 +78,19 @@ func UnknownEnvVars(environ []string) []string {
 }
 
 // Summary describes the effective configuration on one line, as config-file
-// key=value pairs, for logging at startup. Secrets (the Postgres DSN, the tokens,
-// the HMAC secret and the Ootle API key) appear only as set or unset, and a
-// password or query value inside a URL is masked (see redactURL).
+// key=value pairs, for logging at startup. Secrets (the Postgres DSN, the wallet
+// gRPC password, the tokens, the HMAC secret and the Ootle API key) appear only as
+// set or unset, and a password or query value inside a URL is masked (see
+// redactURL).
 func (c *Config) Summary() string {
 	pairs := []struct{ key, value string }{
 		{"config_file", strconv.Quote(c.ConfigFile)},
 		{"network", c.Network},
 		{"wallet_grpc_address", strconv.Quote(c.WalletGRPCAddress)},
+		{"wallet_grpc_username", strconv.Quote(c.WalletGRPCUsername)},
+		{"wallet_grpc_password", secretState(c.WalletGRPCPassword)},
+		{"wallet_grpc_tls_ca_file", strconv.Quote(c.WalletGRPCTLSCAFile)},
+		{"wallet_grpc_tls_server_name", strconv.Quote(c.WalletGRPCTLSServerName)},
 		{"http_listen_addr", strconv.Quote(c.HTTPListenAddr)},
 		{"postgres_dsn", secretState(c.PostgresDSN)},
 		{"confirmation_depth", strconv.Itoa(c.ConfirmationDepth)},
@@ -108,8 +114,9 @@ func (c *Config) Summary() string {
 }
 
 // Warnings returns the problems in c that are not fatal but that an operator must
-// see at startup: secrets too short to resist guessing, and a settle grace period
-// too short for the confirmation depth.
+// see at startup: secrets too short to resist guessing, a wallet reached over the
+// network without TLS, and a settle grace period too short for the confirmation
+// depth.
 func (c *Config) Warnings() []string {
 	var warnings []string
 
@@ -117,6 +124,7 @@ func (c *Config) Warnings() []string {
 		{envAdminAuthToken, "admin_auth_token", c.AdminAuthToken},
 		{envAPIAuthToken, "api_auth_token", c.APIAuthToken},
 		{envWebhookHMACSecret, "webhook_hmac_secret", c.WebhookHMACSecret},
+		{envWalletGRPCPassword, "wallet_grpc_password", c.WalletGRPCPassword},
 	} {
 		if s.value != "" && len(s.value) < MinSecretLength {
 			warnings = append(warnings, fmt.Sprintf(
@@ -124,6 +132,8 @@ func (c *Config) Warnings() []string {
 				s.env, s.key, MinSecretLength, MinSecretLength))
 		}
 	}
+
+	warnings = append(warnings, c.walletGRPCWarnings()...)
 
 	if need := blockMinutes(c.ConfirmationDepth, slowBlockMarginPercent); c.PaymentSettleGraceMinutes < need {
 		warnings = append(warnings, fmt.Sprintf(
@@ -133,6 +143,31 @@ func (c *Config) Warnings() []string {
 	}
 
 	return warnings
+}
+
+// walletGRPCWarnings warns when the wallet's gRPC port is reached across a network
+// without TLS: the traffic, which carries every payment the gateway sees, can be
+// read and altered on the way, and a password sent with it can be read and reused.
+// A wallet on loopback (or on a unix socket) is not warned about, nor is an empty
+// address (no wallet configured, as in tests).
+func (c *Config) walletGRPCWarnings() []string {
+	if c.WalletGRPCAddress == "" || c.WalletGRPCTLSCAFile != "" || walletGRPCIsLocal(c.WalletGRPCAddress) {
+		return nil
+	}
+	var warnings []string
+	if c.WalletGRPCPassword != "" {
+		warnings = append(warnings, fmt.Sprintf(
+			"INSECURE: the wallet gRPC password (%s / wallet_grpc_password) is sent in clear to the wallet at %q, which is not a loopback address: anyone who can watch the network between the gateway and the wallet can read it and then use the wallet's gRPC port themselves. Turn on TLS: grpc_tls_enabled = true in the wallet's config and %s (wallet_grpc_tls_ca_file) here (see the README, \"Securing the wallet connection\")",
+			envWalletGRPCPassword, c.WalletGRPCAddress, envWalletGRPCTLSCAFile))
+	}
+	unencrypted := fmt.Sprintf(
+		"wallet gRPC traffic to %q, which is not a loopback address, is unencrypted: anyone who can watch or intercept the network between the gateway and the wallet can read the payment data it carries, or answer in the wallet's place. Turn on TLS with %s (wallet_grpc_tls_ca_file) and the wallet's grpc_tls_enabled = true, or run the wallet on the gateway's own host",
+		c.WalletGRPCAddress, envWalletGRPCTLSCAFile)
+	if c.WalletGRPCUsername == "" {
+		unencrypted += fmt.Sprintf(". No wallet gRPC credentials are set either (%s / %s), so the wallet's gRPC port only works for the gateway if it answers anyone who can reach it",
+			envWalletGRPCUsername, envWalletGRPCPassword)
+	}
+	return append(warnings, unencrypted)
 }
 
 // blockMinutes is how many minutes depth blocks take at the target block time,
