@@ -55,7 +55,15 @@ func NewClient(baseURL, apiKey string) *Client {
 	return &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		apiKey:  apiKey,
-		http:    &http.Client{Timeout: 60 * time.Second},
+		http: &http.Client{
+			Timeout: 60 * time.Second,
+			// A redirect is never followed. Following one would send the
+			// request, and from Go's client the body of a 307 or 308 with it,
+			// to whatever address the redirect names; the daemon never
+			// redirects, so its answer is treated as the response (an HTTP
+			// 3xx that is not JSON-RPC, an error).
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 }
 
@@ -126,7 +134,7 @@ func (c *Client) call(ctx context.Context, method string, params any, token stri
 		return fmt.Errorf("ootle: %s: HTTP %d, response is not JSON-RPC: %w", method, resp.StatusCode, err)
 	}
 	if decoded.Error != nil {
-		return fmt.Errorf("ootle: %s: wallet daemon error %d: %s", method, decoded.Error.Code, decoded.Error.Message)
+		return fmt.Errorf("ootle: %s: %w", method, decoded.Error)
 	}
 	if len(decoded.Result) == 0 {
 		return fmt.Errorf("ootle: %s: HTTP %d, response has no result", method, resp.StatusCode)
@@ -163,6 +171,34 @@ func (c *Client) token(ctx context.Context) (string, error) {
 	if c.apiKey != "" {
 		return c.apiKey, nil
 	}
+	return c.anonymousToken(ctx)
+}
+
+// AnonymousAuthAccepted reports whether the daemon hands a token to a caller that
+// presents no credentials, that is whether it runs with authentication "none". Such
+// a daemon grants anyone who can reach its JSON-RPC port any permission they ask
+// for, spending the account's funds included (AnonymousAuth in tari-ootle
+// applications/tari_walletd/src/handlers/auth/anonym.rs accepts credentials None,
+// and auth.request then grants the permissions requested). The probe asks only for
+// the two read permissions the gateway uses, so a token it gets can do nothing
+// more. A daemon that answers with an error is reported as false; an error is
+// returned when the daemon could not be asked or its answer could not be read.
+func (c *Client) AnonymousAuthAccepted(ctx context.Context) (bool, error) {
+	_, err := c.anonymousToken(ctx)
+	var refused *rpcError
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.As(err, &refused):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// anonymousToken asks the daemon for a short-lived token limited to reading
+// accounts and stealth outputs, presenting no credentials.
+func (c *Client) anonymousToken(ctx context.Context) (string, error) {
 	params := map[string]any{
 		"permissions": []any{
 			map[string]any{"StealthUtxos": []any{"Read", nil}},

@@ -601,3 +601,74 @@ func TestRunOotlePollLoop_LogsARepeatedFailureOnce(t *testing.T) {
 		t.Errorf("five failures then success logged:\n%s\nwant the first failure and the recovery only", logged.String())
 	}
 }
+
+// probingOotleClient is a syncOotleClient whose daemon answers the gateway's
+// anonymous-auth probe (ootle.Client.AnonymousAuthAccepted).
+type probingOotleClient struct {
+	*syncOotleClient
+	open   bool
+	err    error
+	probes int
+}
+
+func (p *probingOotleClient) AnonymousAuthAccepted(context.Context) (bool, error) {
+	p.probes++
+	return p.open, p.err
+}
+
+// A wallet daemon with authentication "none" gives anyone who can reach it any
+// permission, spending included. At startup the gateway asks the daemon whether it
+// hands out tokens without credentials, whether or not the gateway has an API key
+// itself, and logs INSECURE if it does. A daemon that refuses is not warned about;
+// one that cannot be asked is logged as unchecked, and Ootle starts either way.
+func TestStartOotle_WarnsWhenTheDaemonAsksForNoCredentials(t *testing.T) {
+	store, pool := newTestStore(t)
+	for _, tc := range []struct {
+		name     string
+		apiKey   string
+		open     bool
+		err      error
+		insecure bool
+		warning  bool
+	}{
+		{"none mode, no key", "", true, nil, true, false},
+		{"none mode, with a key", "a-key", true, nil, true, false},
+		{"authentication on", "a-key", false, nil, false, false},
+		{"cannot ask", "a-key", false, errors.New("connection refused"), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			watcher := eventwatcher.NewWatcher(store, webhook.NewStore(pool), nil, "", nil)
+			client := &probingOotleClient{
+				syncOotleClient: &syncOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}},
+				open:            tc.open,
+				err:             tc.err,
+			}
+			logBuf := &syncBuffer{}
+			prevLog := log.Writer()
+			log.SetOutput(logBuf)
+			defer log.SetOutput(prevLog)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer func() {
+				cancel()
+				time.Sleep(50 * time.Millisecond) // let the poll loop stop
+			}()
+			cfg := &config.Config{Network: testOotleNetwork, OotleResourceAddress: ootle.NativeTariResourceAddress, OotleWalletdAPIKey: tc.apiKey}
+			if _, err := startOotle(ctx, client, cfg, time.Hour, 0, store, watcher); err != nil {
+				t.Fatalf("startOotle() error = %v, want the gateway to start", err)
+			}
+			if client.probes != 1 {
+				t.Errorf("the daemon was probed %d time(s), want once", client.probes)
+			}
+			logs := logBuf.String()
+			if got := strings.Contains(logs, "gateway: INSECURE: the Ootle wallet daemon gave the gateway a token without any credentials"); got != tc.insecure {
+				t.Errorf("INSECURE logged: %v, want %v:\n%s", got, tc.insecure, logs)
+			}
+			if got := strings.Contains(logs, "gateway: WARNING: could not check whether the Ootle wallet daemon asks for credentials"); got != tc.warning {
+				t.Errorf("unchecked WARNING logged: %v, want %v:\n%s", got, tc.warning, logs)
+			}
+			if !strings.Contains(logs, "ootle invoices enabled") {
+				t.Errorf("Ootle did not start:\n%s", logs)
+			}
+		})
+	}
+}

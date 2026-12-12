@@ -702,7 +702,18 @@ Get these right:
   `none`. With `none`, anything that can reach the port can spend the wallet. That
   includes every program on the server and every container on the daemon's network.
   The image's own documentation says never to combine `none` with a listening address
-  other than loopback, which this layout needs. Keep `webauthn`.
+  other than loopback, which this layout needs. Keep `webauthn`. At every start the
+  gateway asks the daemon for a token without credentials; if it gets one, it logs
+  `gateway: INSECURE: the Ootle wallet daemon gave the gateway a token without any
+  credentials`, with or without an API key of its own. Without an API key it also
+  logs an `INSECURE` line from the configuration check.
+- **Plain HTTP only.** The daemon serves plain HTTP, so the API key and everything
+  the daemon answers cross the network in clear. Keep the daemon on the gateway's
+  own host or Docker network, as here (`http://walletd:5100`). For a daemon on
+  another machine, use a VPN or a TLS proxy in front of it (`https://`): an
+  `http://` URL whose host is an IP address other than loopback, or a name with a
+  dot in it, is logged as `INSECURE` at every start. The gateway never follows a
+  redirect from the daemon.
 - **The network.** Set `TARI_NETWORK` explicitly (`esmeralda` was tested; use `mainnet`
   for production). Do not rely on the daemon's default. It must be the network in
   `TARIPAY_NETWORK`: the gateway stops at startup if the receiving account's address
@@ -1294,7 +1305,7 @@ Log lines worth an alert:
 | Text in the line | What it means |
 |---|---|
 | `WARNING` | At startup: a setting is missing, misspelled or suspicious (such as wallet gRPC traffic without TLS, or an `http://` webhook callback URL to another machine), a wallet does not answer yet, or Ootle invoices are open while Ootle is off. While running: an abandoned webhook, or a clock set back (Ootle). The rest of the line says what. |
-| `INSECURE` | A secret is shorter than 32 characters; the wallet's gRPC password would be sent across a network without TLS, or a wallet across a network asks for no credentials; or an `http://` webhook callback URL to another machine carries a user name or password. Only at startup. |
+| `INSECURE` | A secret is shorter than 32 characters; the wallet's gRPC password would be sent across a network without TLS, or a wallet across a network asks for no credentials; an `http://` webhook callback URL to another machine carries a user name or password; the Ootle wallet daemon hands out tokens without credentials, the gateway has no Ootle API key, or the daemon's URL is `http://` to another machine. Only at startup. |
 | `layer-1 wallet check incomplete` or `expiry: holding` | Invoices past their deadline are held. See [Held invoices](#held-invoices). |
 | `gateway: wallet check`, `closed-invoice look-back`, `confirmation loop`, `ttl sweep loop` or `ootle poll loop` followed by an error | A background check failed, usually because a wallet or the database did not answer. It tries again by itself. For the expiry sweep and the confirmation loop the line gives how many invoices or payments it could not handle and the first reason. |
 | `webhook: worker` followed by an error | The webhook worker could not read its queue, usually because the database did not answer. It tries again by itself; webhooks wait in the queue meanwhile. |
@@ -1766,7 +1777,9 @@ Gateway:
       webhook address, and `set` for every secret.
 - [ ] The startup log shows `layer-1 wallet answered every gRPC method the gateway uses`,
       `layer-1 wallet is on <your network>`, `ootle invoices enabled: network <your network>, ...`
-      if you take Ootle payments, and no line with `WARNING` or `INSECURE`.
+      if you take Ootle payments, and no line with `WARNING` or `INSECURE` (for Ootle,
+      that means the daemon asks for credentials, the gateway has its read-only API
+      key, and the daemon is on the gateway's host or Docker network or behind TLS).
 - [ ] `GET /health` answers `200`, every field in it is `true`, and it reports the
       version you intended to deploy.
 - [ ] You have reviewed the confirmation depth, the invoice lifetime and the grace

@@ -489,3 +489,23 @@ func TestOotleHeldInvoiceMessages_RestoreTheSettingRatherThanCancel(t *testing.T
 		})
 	}
 }
+
+// A daemon that starts serving another account under the configured name while the
+// gateway runs is logged as a WARNING: new Ootle invoices are then addressed to an
+// account the merchant may not control.
+func TestOotleWallet_AccountChangeIsAWarning(t *testing.T) {
+	logBuf := captureLog(t)
+	client := &fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}
+	w := newOotleWallet(client, testOotleNetwork, "", ootle.NativeTariResourceAddress)
+	ctx := context.Background()
+	if _, err := w.account(ctx); err != nil {
+		t.Fatalf("account() error = %v", err)
+	}
+	client.account = ootle.Account{ComponentAddress: "component_yy", Address: testOtherOotleAddress}
+	if err := w.check(ctx); err != nil {
+		t.Fatalf("check() error = %v", err)
+	}
+	if logs := logBuf.String(); !strings.Contains(logs, "gateway: WARNING: the Ootle wallet daemon now serves account component_yy") {
+		t.Errorf("the account change was not logged as a WARNING:\n%s", logs)
+	}
+}

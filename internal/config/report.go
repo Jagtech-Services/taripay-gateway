@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"math"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -139,6 +140,7 @@ func (c *Config) Warnings() []string {
 
 	warnings = append(warnings, c.walletGRPCWarnings()...)
 	warnings = append(warnings, c.webhookCallbackWarnings()...)
+	warnings = append(warnings, c.ootleWalletdWarnings()...)
 
 	if need := blockMinutes(c.ConfirmationDepth, slowBlockMarginPercent); c.PaymentSettleGraceMinutes < need {
 		warnings = append(warnings, fmt.Sprintf(
@@ -209,6 +211,55 @@ func (c *Config) webhookCallbackWarnings() []string {
 		"the webhook callback URL (%s / webhook_callback_url) is http://, not https://, to %q, which is not this machine: every webhook, with its order reference and payment amounts and any credential in the URL, crosses the network unencrypted, and anyone who can intercept it can read webhooks or hold them back (the signature stops forgery, not that). Use https:// unless the store is on a private network you trust",
 		envWebhookCallbackURL, u.Hostname()))
 	return warnings
+}
+
+// ootleWalletdWarnings warns, when Ootle is on, about a wallet daemon setup that
+// lets others control the merchant's Ootle account:
+//
+//   - No API key. The gateway can then only use a daemon whose authentication is
+//     "none", and such a daemon grants anyone who can reach its JSON-RPC port any
+//     permission they ask for, spending the account's funds included. (Whether the
+//     daemon in use does so, key or not, is checked at startup against the daemon
+//     itself: cmd/gateway's startOotle.)
+//   - A plain http:// URL to a host that is plainly on another machine: an IP
+//     address that is not a loopback address, or a host name with a dot in it.
+//     tari_ootle_walletd serves plain HTTP only, so the API key (or token) and
+//     everything the daemon answers cross that network in clear, and anyone who
+//     can intercept it can read the key and use it. A single-label name such as
+//     "walletd" is taken to be a container on the gateway's own Docker network, as
+//     the deployment guide sets it up, and is not warned about.
+//
+// Only the host is named: the rest of the URL may hold credentials.
+func (c *Config) ootleWalletdWarnings() []string {
+	if c.OotleWalletdURL == "" {
+		return nil
+	}
+	var warnings []string
+	if c.OotleWalletdAPIKey == "" {
+		warnings = append(warnings, fmt.Sprintf(
+			"INSECURE: no Ootle wallet daemon API key is set (%s / ootle_walletd_api_key), so the gateway can only use a wallet daemon whose authentication is \"none\". Such a daemon gives anyone who can reach its JSON-RPC port any permission they ask for, spending the Ootle account's funds included. Turn on the daemon's authentication and give the gateway a read-only API key (see docs/DEPLOYMENT.md, \"Give the gateway a read-only API key\")",
+			envOotleWalletdAPIKey))
+	}
+	if u, err := safeurl.ParseHTTP(c.OotleWalletdURL); err == nil && u.Scheme == "http" && ootleHostIsRemote(u.Hostname()) {
+		warnings = append(warnings, fmt.Sprintf(
+			"INSECURE: the Ootle wallet daemon URL (%s / ootle_walletd_url) is http:// to %q, which is another machine: the daemon serves plain HTTP only, so its API key and everything it answers cross the network in clear, and anyone who can intercept them can use the key. Run the daemon on the gateway's own host or Docker network, or reach it through a VPN or a TLS proxy (https://)",
+			envOotleWalletdURL, u.Hostname()))
+	}
+	return warnings
+}
+
+// ootleHostIsRemote reports whether host is plainly another machine: an IP address
+// that is not a loopback address, or a name with a dot in it that is not
+// "localhost". A single-label name ("walletd") is taken to be a container on the
+// same Docker network.
+func ootleHostIsRemote(host string) bool {
+	if safeurl.IsLoopbackHost(host) {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	return strings.Contains(strings.TrimSuffix(host, "."), ".")
 }
 
 // blockMinutes is how many minutes depth blocks take at the target block time,
