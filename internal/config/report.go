@@ -125,6 +125,16 @@ func (c *Config) Summary() string {
 func (c *Config) Warnings() []string {
 	var warnings []string
 
+	// OPEN DECISION for the project owner (Alex), not settled: a secret shorter
+	// than MinSecretLength only warns, here. The API token is all that stands
+	// between anyone who can reach the proxy and creating or cancelling invoices,
+	// the admin token all that guards the admin UI, and the gateway has no rate
+	// limit of its own (DEPLOYMENT.md's proxy example adds one), so a short one can
+	// be guessed. The alternatives are refusing to start with a short API or admin
+	// token, or requiring an explicit opt-in to keep one (a setting such as
+	// TARIPAY_ALLOW_SHORT_TOKENS). Either would stop a deployment that runs with a
+	// short token today from starting after an upgrade until its token is replaced.
+	// Until decided, this stays a startup warning.
 	for _, s := range []struct{ env, key, value string }{
 		{envAdminAuthToken, "admin_auth_token", c.AdminAuthToken},
 		{envAPIAuthToken, "api_auth_token", c.APIAuthToken},
