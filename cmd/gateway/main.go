@@ -1008,8 +1008,11 @@ type healthResponse struct {
 	OotleConnected *bool `json:"ootle_connected,omitempty"`
 	// WalletChecked is present when layer-1 expiry waits for the wallet (it
 	// always does in the gateway): false once no layer-1 wallet check has
-	// counted for expiry for 40 minutes, because the wallet's scanned height is
-	// not moving, it is catching up or rescanning, or its checks keep failing.
+	// counted for expiry for 40 minutes, counted from the last that did or, if
+	// none has since the gateway started, from its first check (so it stays true
+	// for the first 40 minutes after a start), because the wallet's scanned
+	// height is not moving, it is catching up or rescanning, or its checks keep
+	// failing.
 	// Layer-1 invoices past their deadline are then held open, and new layer-1
 	// payments may be going unseen. Read from the watcher's state, not from a
 	// call to the wallet.
