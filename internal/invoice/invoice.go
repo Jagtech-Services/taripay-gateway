@@ -597,6 +597,22 @@ func (s *Store) GetByPaymentIDForUpdateTx(ctx context.Context, tx pgx.Tx, paymen
 // first_seen_at only when the row is created (a later event never moves it). The
 // zero time means "now". It is what decides whether a payment arrived before the
 // invoice's expires_at (see LedgerSummaryTx).
+//
+// first_seen_at is never stored earlier than the invoice's created_at: no payment
+// to an invoice can have been made before the invoice, and its payment ID, existed.
+// The date a caller has can be earlier all the same. An Ootle output the gateway
+// finds after a restart is dated from the stored start of the last poll that
+// counted, minus the daemon's list lag, which can be before an invoice created
+// just before the restart (seen on Esmeralda); a layer-1 payment is dated by the
+// wallet's record of it, which is the block's timestamp (a miner may set it
+// before the time it mines the block) or the wallet's clock (which may differ from
+// the gateway's). This does not change whether a payment is on time: in the gateway
+// created_at is always before expires_at (expires_at is created_at plus a TTL of at
+// least a minute, config.Load), and even an invoice whose expires_at came first
+// (only a test, or a hand edit, can make one) is safe, because the floor is the
+// earlier of the two. A date at or before expires_at therefore stays at or before
+// it, and a later one is unchanged; and since nothing changes an invoice's
+// created_at or expires_at after it is created, that holds whenever it is judged.
 func (s *Store) RecordTransactionTx(ctx context.Context, tx pgx.Tx, invoiceID uuid.UUID, txID string, amount uint64, status, walletStatus string, observedAt time.Time) (confirmedTotal uint64, alreadyConfirmed bool, err error) {
 	if txID == "" {
 		return 0, false, fmt.Errorf("%w: empty tx_id", ErrInvalidTransaction)
@@ -610,9 +626,12 @@ func (s *Store) RecordTransactionTx(ctx context.Context, tx pgx.Tx, invoiceID uu
 		firstSeen = &observedAt
 	}
 
+	// first_seen_at's floor: the earlier of the invoice's created_at and
+	// expires_at (see above).
 	tag, err := tx.Exec(ctx, `
 		INSERT INTO invoice_transactions (invoice_id, tx_id, amount_utari, status, wallet_status, confirmed_at, first_seen_at)
-		VALUES ($1, $2, $3, $4::text, $5, CASE WHEN $4::text = $6 THEN now() END, COALESCE($7::timestamptz, now()))
+		VALUES ($1, $2, $3, $4::text, $5, CASE WHEN $4::text = $6 THEN now() END,
+		        GREATEST(COALESCE($7::timestamptz, now()), (SELECT LEAST(created_at, expires_at) FROM invoices WHERE id = $1)))
 		ON CONFLICT (invoice_id, tx_id) DO UPDATE
 		SET amount_utari = EXCLUDED.amount_utari,
 		    status = EXCLUDED.status,

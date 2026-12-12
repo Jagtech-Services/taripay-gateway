@@ -1039,6 +1039,16 @@ func setExpiresAt(t *testing.T, store *invoice.Store, inv *invoice.Invoice, at t
 	}
 }
 
+// backdateCreatedAt moves inv's created_at back by d, for a test whose payments
+// are dated before the moment the test created the invoice: the ledger never dates
+// a payment before its invoice was created.
+func backdateCreatedAt(t *testing.T, store *invoice.Store, inv *invoice.Invoice, d time.Duration) {
+	t.Helper()
+	if _, err := store.Pool().Exec(context.Background(), `UPDATE invoices SET created_at = created_at - $2::interval WHERE id = $1`, inv.ID, d.String()); err != nil {
+		t.Fatalf("backdate created_at: %v", err)
+	}
+}
+
 // heldOverdueInvoice creates an invoice whose deadline passed while the wallet
 // could not be reached, so expiry is holding it for a wallet check, and brings the
 // wallet back.
@@ -1156,6 +1166,9 @@ func TestExpiryGate_LiveEventFallbackDoesNotMakeAnOnTimePaymentLate(t *testing.T
 					t.Fatalf("heldForWallet = %t in state %q", held, tc.state)
 				}
 			}
+			// The invoice was created an hour before its deadline, which
+			// makeOverdue moved to a minute ago, so before the payment below.
+			backdateCreatedAt(t, invoiceStore, inv, time.Hour)
 
 			// Mined five minutes ago (four before the deadline), 2 of 10
 			// confirmations.
@@ -1203,6 +1216,8 @@ func TestExpiryGate_LiveEventFallbackInTheSettleGraceDoesNotMakeAnOnTimeTopUpLat
 	if err != nil {
 		t.Fatalf("create invoice: %v", err)
 	}
+	// Created before either payment below was mined.
+	backdateCreatedAt(t, store, inv, time.Hour)
 	// A: half the amount, mined ten minutes ago, 6 of 10 confirmations.
 	a := minedTxn(oneSidedUnconfirmed, 7, 1000, 95)
 	a.Timestamp = uint64(time.Now().Add(-10 * time.Minute).Unix())

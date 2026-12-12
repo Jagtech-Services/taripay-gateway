@@ -277,6 +277,35 @@ func TestWalletChecks_NoChainHeightIsLoggedOnce(t *testing.T) {
 	}
 }
 
+// Layer 1 dates a payment by the wallet's record of it: the block's timestamp (which
+// a miner may set before the time it mines the block) or the wallet's clock. Either
+// can be before the invoice was created; the ledger dates the payment no earlier
+// than that, and it stays on time.
+func TestReconcile_PaymentIsNotDatedBeforeItsInvoice(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	inv, err := invoiceStore.Create(ctx, "order-l1-dated-before-invoice", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	created := mustInvoice(t, invoiceStore, inv.ID).CreatedAt
+	txn := minedTxn(oneSidedConfirmed, 7, 1000, 100)
+	txn.Timestamp = uint64(created.Add(-5 * time.Minute).Unix())
+	chain := &fakeChain{tip: 200, txns: map[string][]*tari_generated.TransactionInfo{inv.PaymentID: {txn}}}
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil).
+		WithConfirmationDepth(10, chain.tipHeight, chain.lookup)
+	if _, err := w.Reconcile(ctx, chain.lookup); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if got := firstSeenAt(t, invoiceStore, inv, "7"); !got.Equal(created) {
+		t.Errorf("first_seen_at = %v, want the invoice's created_at %v (the wallet dated it %v)", got, created, time.Unix(int64(txn.Timestamp), 0).UTC())
+	}
+	if got := mustInvoice(t, invoiceStore, inv.ID); got.Status != invoice.StatusConfirmed {
+		t.Errorf("status %q, want confirmed", got.Status)
+	}
+	wantEvents(t, webhookStore, EventPaymentConfirmed)
+}
+
 // A live event for a payment already deep enough confirms at once.
 func TestDepth_LiveEventAlreadyDeepConfirmsImmediately(t *testing.T) {
 	invoiceStore, webhookStore := setupStores(t)
