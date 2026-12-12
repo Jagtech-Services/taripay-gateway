@@ -490,19 +490,21 @@ func (s *Store) IncrementAttempts(ctx context.Context, id uuid.UUID) error {
 	return err
 }
 
-// incrementAttempts is IncrementAttempts, also returning the new attempt count.
-func (s *Store) incrementAttempts(ctx context.Context, id uuid.UUID) (int, error) {
-	var attempts int
-	err := s.db.QueryRow(ctx, `
-		UPDATE webhook_deliveries SET attempts = attempts + 1 WHERE id = $1 RETURNING attempts
-	`, id).Scan(&attempts)
+// incrementAttempts is IncrementAttempts, also returning the row as the increment
+// left it. A delivery that has never been attempted can still have a newer event
+// merged into it (MergeOrCreateEventTx: its payload and created_at replaced, its
+// delivery_id kept) until the increment commits, and none after; so the returned
+// payload is the one this attempt must send, whatever the caller loaded earlier.
+func (s *Store) incrementAttempts(ctx context.Context, id uuid.UUID) (*Delivery, error) {
+	d, err := scanDelivery(s.db.QueryRow(ctx, `
+		UPDATE webhook_deliveries SET attempts = attempts + 1 WHERE id = $1 RETURNING `+deliveryColumns, id))
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return 0, ErrNotFound
+		if errors.Is(err, ErrNotFound) {
+			return nil, ErrNotFound
 		}
-		return 0, fmt.Errorf("webhook: increment attempts: %w", err)
+		return nil, fmt.Errorf("webhook: increment attempts: %w", err)
 	}
-	return attempts, nil
+	return d, nil
 }
 
 // ClaimNext picks the next delivery that is due, marks it as being attempted, and
@@ -688,6 +690,13 @@ func withoutURL(err error) error {
 // signed payment data to a stale destination. If it is empty, webhook delivery is
 // off: Attempt returns ErrNoCallbackURL and neither sends nor records anything.
 //
+// What is sent is the delivery as the attempt counter's increment returns it, not
+// delivery as the caller loaded it (only its ID is used): a webhook queued for the
+// same invoice in between may have been merged into a delivery that had never been
+// attempted (MergeOrCreateEventTx), replacing its payload under the same
+// delivery_id, and the store, which drops a delivery_id it has already accepted,
+// would then never see the newer event.
+//
 // Attempt's other non-nil return values are infra-level failures — the Store writes
 // themselves failing — which callers should log and treat as this attempt's
 // bookkeeping being unreliable, not just "the webhook failed".
@@ -695,12 +704,13 @@ func Attempt(ctx context.Context, store *Store, sender SenderInterface, delivery
 	if callbackURL == "" {
 		return ErrNoCallbackURL
 	}
-	alreadyAbandoned := delivery.RetriesExhausted()
-	attempt, err := store.incrementAttempts(ctx, delivery.ID)
+	current, err := store.incrementAttempts(ctx, delivery.ID)
 	if err != nil {
 		return fmt.Errorf("webhook: attempt: increment attempts: %w", err)
 	}
-	return sendAndRecord(ctx, store, sender, delivery, callbackURL, attempt, alreadyAbandoned, " (manual retry)")
+	before := *current
+	before.Attempts--
+	return sendAndRecord(ctx, store, sender, current, callbackURL, current.Attempts, before.RetriesExhausted(), " (manual retry)")
 }
 
 // sendAndRecord sends delivery once to callbackURL, records the outcome, and logs
