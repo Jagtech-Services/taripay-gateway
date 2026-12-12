@@ -148,15 +148,16 @@ func TestStartOotle(t *testing.T) {
 	}
 	t.Cleanup(stop)
 	const interval = 10 * time.Millisecond
-	health, err := startOotle(ctx, client, cfg, interval, store, watcher)
+	const listLag = 200 * time.Millisecond
+	health, err := startOotle(ctx, client, cfg, interval, listLag, store, watcher)
 	if err != nil {
 		t.Fatalf("startOotle() error = %v", err)
 	}
 	if health == nil {
 		t.Fatal("startOotle() returned no health check")
 	}
-	if got := watcher.OotleListLag(); got != eventwatcher.DefaultOotleListLag {
-		t.Errorf("Ootle list lag = %s, want eventwatcher.DefaultOotleListLag (%s)", got, eventwatcher.DefaultOotleListLag)
+	if got := watcher.OotleListLag(); got != listLag {
+		t.Errorf("Ootle list lag = %s, want %s", got, listLag)
 	}
 	srv := httptest.NewServer(newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, health, nil, "test", testAPIToken, watcher.Cancel))
 	t.Cleanup(srv.Close)
@@ -199,6 +200,7 @@ func TestStartOotle(t *testing.T) {
 	verifyNoRowForOrderRef(t, "order-before-poll")
 
 	// Polls complete: invoices are issued, tagged with their payment IDs.
+	answering := time.Now()
 	client.set(func(f *syncOotleClient) { f.listErr = nil })
 	waitFor(t, "a complete poll", func() bool { return health(context.Background()) == nil })
 	status, inv := createOotle("order-after-poll")
@@ -210,6 +212,15 @@ func TestStartOotle(t *testing.T) {
 	}
 	if status, got := getHealth(); status != http.StatusOK || got.OotleConnected == nil || !*got.OotleConnected {
 		t.Errorf("GET /health after a complete poll: status = %d, ootle_connected = %v; want 200, true", status, got.OotleConnected)
+	}
+
+	// The daemon may have started with the gateway, so polls count as a look at
+	// the wallet for the expiry sweep only once it has answered for the list lag.
+	// (The slack allows for a poll that started just before the list stopped
+	// failing.)
+	waitFor(t, "a poll that counts", func() bool { return !watcher.WalletCheckedAt(invoice.ChainOotle).IsZero() })
+	if counted := watcher.WalletCheckedAt(invoice.ChainOotle); counted.Sub(answering) < listLag-50*time.Millisecond {
+		t.Errorf("the first poll that counted started %s after the daemon answered, want at least the list lag (%s)", counted.Sub(answering), listLag)
 	}
 
 	// The daemon now serves another account under the configured name: every
@@ -267,7 +278,7 @@ func TestStartOotle_AccountChangedAcrossARestart(t *testing.T) {
 		time.Sleep(50 * time.Millisecond) // let the poll loop stop before the database closes
 	})
 	cfg := &config.Config{Network: testOotleNetwork, OotleResourceAddress: ootle.NativeTariResourceAddress}
-	health, err := startOotle(pollCtx, client, cfg, 10*time.Millisecond, store, watcher)
+	health, err := startOotle(pollCtx, client, cfg, 10*time.Millisecond, 50*time.Millisecond, store, watcher)
 	if err != nil {
 		t.Fatalf("startOotle() error = %v, want the gateway to start", err)
 	}
@@ -296,7 +307,10 @@ func TestStartOotle_AccountChangedAcrossARestart(t *testing.T) {
 	client.set(func(f *syncOotleClient) {
 		f.account = ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}
 	})
-	waitFor(t, "a complete poll", func() bool { return health(ctx) == nil })
+	waitFor(t, "a poll that counts", func() bool { return !watcher.WalletCheckedAt(invoice.ChainOotle).IsZero() })
+	if err := health(ctx); err != nil {
+		t.Errorf("health once the invoice's account is served = %v, want nil", err)
+	}
 	if n, err := watcher.ExpireDue(ctx); err != nil || n != 1 {
 		t.Errorf("ExpireDue() = %d, %v; want the unpaid invoice expired once its account is polled", n, err)
 	}
@@ -305,7 +319,7 @@ func TestStartOotle_AccountChangedAcrossARestart(t *testing.T) {
 // A wallet daemon on another network stops the gateway before anything is wired.
 func TestStartOotle_WrongNetworkIsFatal(t *testing.T) {
 	client := &syncOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}
-	_, err := startOotle(context.Background(), client, &config.Config{Network: "mainnet"}, time.Second, nil, nil)
+	_, err := startOotle(context.Background(), client, &config.Config{Network: "mainnet"}, time.Second, time.Second, nil, nil)
 	if !errors.Is(err, config.ErrWrongNetwork) {
 		t.Fatalf("startOotle() error = %v, want ErrWrongNetwork", err)
 	}

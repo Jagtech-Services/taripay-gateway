@@ -84,8 +84,8 @@ import (
 //
 // The Ootle wallet daemon lists an output only after its next periodic scan, so
 // for Ootle the margin is at least that scan delay (WithOotleListLag), and after a
-// poll the daemon did not answer, polls count again only once it has answered for
-// that long.
+// poll the daemon did not answer, or after the gateway starts, polls count only
+// once it has answered for that long.
 
 // The defaults below are PROVISIONAL choices for the project owner, not settled
 // policy; they only decide how long after its deadline an unpaid invoice is
@@ -517,9 +517,9 @@ func (w *Watcher) L1CheckOverdue(now time.Time) error {
 // output that much before the start of the last poll that did not list it; expiry
 // of an Ootle invoice waits until a poll that started at least that long (and at
 // least the expiry gate's margin) after the deadline has completed; and after a
-// poll in which the daemon did not answer, polls count again only once it has
-// answered for that long, so a restarted daemon can finish scanning for what it
-// missed (see OotlePoller.Poll).
+// poll in which the daemon did not answer, or after the gateway starts, polls
+// count only once it has answered for that long, so a restarted daemon can finish
+// scanning for what it missed (see OotlePoller.Poll).
 func (w *Watcher) WithOotleListLag(lag time.Duration) *Watcher {
 	w.ootleView.mu.Lock()
 	w.ootleView.listLag = lag
