@@ -115,10 +115,17 @@ jobs:
             exit 1
           fi
 
+      # golangci-lint has to be built with a Go at least as new as go.mod's, or
+      # it refuses to run. goinstall builds the pinned version with the Go that
+      # setup-go installed above, which takes care of that. The pinned version
+      # must also understand that Go's compiled packages: v2.13.2 cannot read Go
+      # 1.27's even when built with it. So when go.mod moves to a new Go
+      # release, check this version still works and raise it if not.
       - name: golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a  # v9.3.0
         with:
-          version: v2.13.2
+          version: v2.16.0
+          install-mode: goinstall
 
       # -p 1 runs one package at a time. The packages' tests share one Postgres
       # database and schema, and running them in parallel would let them

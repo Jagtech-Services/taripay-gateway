@@ -7,12 +7,12 @@
 # build, and a distroless static runtime image that runs as a non-root user.
 #
 # The builder's Go version is pinned to the exact version go.mod asks for: its
-# "go" directive, 1.25.14 (a "toolchain" directive, if one is ever added, takes
+# "go" directive, 1.27.5 (a "toolchain" directive, if one is ever added, takes
 # precedence). The CI workflows install that same version from go.mod to run the
 # tests, so the binary in the image is built by the toolchain the tests ran on.
 # The Docker Build workflow fails if this line and go.mod disagree, so update
 # both together.
-FROM golang:1.25.14-bookworm AS builder
+FROM golang:1.27.5-bookworm AS builder
 
 WORKDIR /src
 
