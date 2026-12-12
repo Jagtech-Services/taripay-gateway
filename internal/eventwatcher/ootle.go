@@ -51,8 +51,10 @@ type OotlePoller struct {
 	lastComplete time.Time
 	// loaded reports that the start of the last counted pass of an earlier run has
 	// been read from the database; fromEarlierRun, that lastComplete is still that
-	// value (for the log).
+	// value, or the fallback loadLastCounted used (for the log).
 	loaded, fromEarlierRun bool
+	// earlierRunText names the value lastComplete was loaded from (for the log).
+	earlierRunText string
 	// completedBefore reports that a pass has completed since the gateway started
 	// (for the log).
 	completedBefore bool
@@ -127,8 +129,12 @@ func ootleOutputStatus(o ootle.Output) string {
 // stored one, a deadline more than the list lag before the restart cannot be
 // judged in the payer's favour.
 //
-// With no pass that counted to go by (the first run of the gateway with Ootle on,
-// or the first after an upgrade from a version that did not store it), new outputs
+// With no pass that counted stored, but Ootle invoices open (no pass counted in any
+// run: a gateway's first run issued them and went down within the list lag), new
+// outputs are dated from the creation of the oldest open Ootle invoice, the
+// earliest a payment to any of them can have been made. Migration 0009 stores the
+// same date when it upgrades a database from a release that did not store the
+// start. With neither (the first run of the gateway with Ootle on), new outputs
 // are dated the list lag before the first pass since the gateway started that
 // listed the wallet's outputs, the date the next pass would give an output it found
 // for the first time. An output the first pass lists may have committed long
@@ -259,7 +265,7 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 // datedByText names the poll new outputs are dated by, for the log.
 func (p *OotlePoller) datedByText() string {
 	if p.fromEarlierRun {
-		return "the last poll that counted before the gateway started"
+		return p.earlierRunText
 	}
 	if p.completedBefore {
 		return "the last poll that counted"
@@ -268,16 +274,26 @@ func (p *OotlePoller) datedByText() string {
 }
 
 // loadLastCounted reads the start of the last pass that counted in an earlier run
-// of the gateway, if one was stored, as the time new outputs are dated by. A
-// watcher without an invoice store (tests of the poller's own logic) has none.
+// of the gateway, if one was stored, as the time new outputs are dated by; if none
+// was, the creation of the oldest open Ootle invoice (see Poll). A watcher without
+// an invoice store (tests of the poller's own logic) has neither.
 func (p *OotlePoller) loadLastCounted(ctx context.Context) error {
 	if store := p.watcher.invoiceStore; store != nil {
 		at, err := store.LastCountedOotlePoll(ctx)
 		if err != nil {
 			return fmt.Errorf("eventwatcher: poll ootle: %w", err)
 		}
+		// After an upgrade (migration 0009) the stored value is the oldest open
+		// Ootle invoice's creation instead.
+		text := "the last poll that counted before the gateway started (or, after an upgrade, the creation of the oldest open Ootle invoice)"
+		if at.IsZero() {
+			if at, err = store.OldestOpenCreatedAt(ctx, invoice.ChainOotle); err != nil {
+				return fmt.Errorf("eventwatcher: poll ootle: %w", err)
+			}
+			text = "the creation of the oldest open Ootle invoice (no poll that counted has been stored)"
+		}
 		if !at.IsZero() {
-			p.lastComplete, p.fromEarlierRun = at, true
+			p.lastComplete, p.fromEarlierRun, p.earlierRunText = at, true, text
 		}
 	}
 	p.loaded = true

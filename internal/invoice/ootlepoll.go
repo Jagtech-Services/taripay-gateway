@@ -41,3 +41,25 @@ func (s *Store) SetLastCountedOotlePoll(ctx context.Context, startedAt time.Time
 	}
 	return nil
 }
+
+// OldestOpenCreatedAt returns when the oldest invoice on chain that is still open
+// (not in TerminalStatuses) was created, or the zero time if none is open. No
+// payment to an open invoice can have been made before it: the Ootle poller dates
+// new outputs from it when no counted poll has been stored (internal/eventwatcher's
+// OotlePoller), as migration 0009 does on an upgrade.
+func (s *Store) OldestOpenCreatedAt(ctx context.Context, chain string) (time.Time, error) {
+	terminal := make([]string, 0, len(TerminalStatuses))
+	for status := range TerminalStatuses {
+		terminal = append(terminal, status)
+	}
+	var at *time.Time
+	if err := s.db.QueryRow(ctx, `
+		SELECT MIN(created_at) FROM invoices WHERE chain = $1 AND status != ALL($2)
+	`, chain, terminal).Scan(&at); err != nil {
+		return time.Time{}, fmt.Errorf("invoice: oldest open %s invoice: %w", chain, err)
+	}
+	if at == nil {
+		return time.Time{}, nil
+	}
+	return *at, nil
+}

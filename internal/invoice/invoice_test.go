@@ -1138,6 +1138,44 @@ func TestLastCountedOotlePoll(t *testing.T) {
 	}
 }
 
+// OldestOpenCreatedAt is the creation of the oldest invoice on the chain that is
+// still open; closed invoices and other chains do not count.
+func TestOldestOpenCreatedAt(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+	s.WithChainResolver(ChainOotle, func(paymentID string) (string, error) { return "otl-address-for-" + paymentID, nil })
+	if got, err := s.OldestOpenCreatedAt(ctx, ChainOotle); err != nil || !got.IsZero() {
+		t.Fatalf("OldestOpenCreatedAt() with no invoice = %v, %v; want the zero time", got, err)
+	}
+	created := map[string]time.Duration{"closed": -3 * time.Hour, "l1": -2 * time.Hour, "oldest": -20 * time.Minute, "newer": -10 * time.Minute}
+	want := time.Time{}
+	for name, age := range created {
+		chain := ChainOotle
+		if name == "l1" {
+			chain = ChainL1
+		}
+		inv, _, err := s.CreateOrGetOn(ctx, chain, "order-oldest-"+name, 1000, time.Hour)
+		if err != nil {
+			t.Fatalf("CreateOrGetOn(%s) error = %v", name, err)
+		}
+		var at time.Time
+		if err := s.Pool().QueryRow(ctx, `UPDATE invoices SET created_at = now() + $2::interval WHERE id = $1 RETURNING created_at`, inv.ID, age.String()).Scan(&at); err != nil {
+			t.Fatalf("backdate %s: %v", name, err)
+		}
+		if name == "closed" {
+			if err := s.UpdateStatus(ctx, inv.ID, StatusExpired, nil); err != nil {
+				t.Fatalf("close %s: %v", name, err)
+			}
+		}
+		if name == "oldest" {
+			want = at
+		}
+	}
+	if got, err := s.OldestOpenCreatedAt(ctx, ChainOotle); err != nil || !got.Equal(want) {
+		t.Errorf("OldestOpenCreatedAt() = %v, %v; want %v", got, err, want)
+	}
+}
+
 // An Ootle invoice records the resource it is paid in, so a later run configured
 // with another resource can tell; a layer-1 invoice records none, and neither does
 // an Ootle invoice created before the resource was recorded (NULL reads as "").
