@@ -97,23 +97,131 @@ test suite at a throwaway database.
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `POST /invoice` | `Authorization: Bearer <API token>` | Create an invoice: `{"order_ref": "...", "amount_utari": 1000000}`. Add `"chain": "ootle"` for an Ootle invoice (see below); the default is `"l1"`. |
-| `POST /invoice/{id}/cancel` | `Authorization: Bearer <API token>` | Cancel an invoice no payment has been seen for. `409` if it has a payment or is otherwise closed; safe to retry. |
+| `POST /invoice` | `Authorization: Bearer <API token>` | Create an invoice for an order, or get back the order's open invoice. |
+| `POST /invoice/{id}/cancel` | `Authorization: Bearer <API token>` | Cancel an invoice no payment has been seen for. Cancelling an invoice that is already cancelled succeeds again, so the call is safe to repeat. |
 | `GET /invoice/{id}` | none (the id is an unguessable UUID) | Read an invoice's status and amounts. |
-| `GET /health` | none | Wallet and database reachability. |
+| `GET /health` | none | Wallet and database reachability: `200` when both are reachable, otherwise `503`. |
 
 The API token is `TARIPAY_API_AUTH_TOKEN` (or `api_auth_token` in the config file); like
 the other secrets it has no CLI flag. **If it is not set, both `POST` endpoints are disabled and
-answer `503`** — invoice creation is never left open.
+answer `503`**, so invoice creation is never left open.
 
-`POST /invoice` is safe to retry. While an order has an open invoice:
+### Creating an invoice
 
-- the same `order_ref` and `amount_utari` returns that invoice with `200` (a new
-  invoice is `201`);
-- the same `order_ref` with a different amount, or on a different chain, is `409 Conflict`.
+`POST /invoice` takes a JSON body of at most 64 KiB. Fields the gateway does not know
+are ignored.
 
-Once an order's invoice is closed (confirmed, expired, cancelled), the same `order_ref`
-creates a new invoice.
+| Field | Required | Meaning |
+|---|---|---|
+| `order_ref` | yes | The store's reference for the order, 1 to 255 bytes. |
+| `amount_utari` | yes | The amount to bill, as a JSON integer from 1 to 9223372036854775807. On layer 1 it is in microtari (1 XTM is 1,000,000 microtari). On Ootle it is in the smallest unit of the configured resource. |
+| `chain` | no | `"l1"` (the default) or `"ootle"` (see [Ootle invoices](#ootle-layer-2-invoices)). |
+
+The response is the invoice (see [The invoice object](#the-invoice-object)): `201` for a
+new invoice, `200` for the order's existing open invoice.
+
+### Retries and billing an order again
+
+While an order has an open invoice (`pending`, `seen` or `underpaid`), sending the same
+request again is safe:
+
+- the same `order_ref`, `amount_utari` and `chain` return that invoice with `200`, so a
+  request whose response was lost can simply be sent again;
+- the same `order_ref` with a different amount, or on a different chain, is
+  `409 Conflict`. The body includes the open invoice, so the store can adopt it, show it,
+  or cancel it with `POST /invoice/{id}/cancel` (possible only while no payment has been
+  seen) before asking for a new one.
+
+A `pending` invoice whose `expires_at` has passed counts as closed, even before the
+gateway's periodic expiry check marks it `expired`: a request for its order creates a
+new invoice.
+
+Once an order's invoice is closed (`confirmed`, `expired` or `cancelled`), the same
+`order_ref` creates a brand-new invoice with a new address. The gateway does this on
+purpose, so that an order number the store reuses later still works, but it means the
+gateway cannot tell a retry from a request to bill the order a second time. **A retry is
+only safe while the order's invoice is open.** Before asking for another invoice for an
+order that already has one, the store must read the invoice it stored with
+`GET /invoice/{id}`, and then:
+
+- if that invoice is `seen`, `underpaid` or `confirmed`, it must not bill the order
+  again: the customer has paid or is paying. Wait for the invoice's webhooks instead;
+- if it is `expired` or `cancelled` but `amount_received_utari` or `amount_seen_utari` is
+  above zero, a payment has arrived for it or is on its way, and the merchant has to
+  settle that with the customer before billing again;
+- if it is `expired` or `cancelled` with nothing received, it may request a new invoice;
+- if it is still `pending`, it can keep using it, or cancel it and request a new one.
+
+### The invoice object
+
+`POST /invoice`, `POST /invoice/{id}/cancel` and `GET /invoice/{id}` all return an
+invoice in this form, and a `409` from either `POST` endpoint carries one under
+`"invoice"`:
+
+```json
+{
+  "id": "0d8f7a0e-6f0b-4c53-9d0e-2f1f5f7f1a11",
+  "payment_id": "0d8f7a0e-6f0b-4c53-9d0e-2f1f5f7f1a11",
+  "order_ref": "1042",
+  "amount_utari": 25000000,
+  "amount_received_utari": 0,
+  "amount_seen_utari": 25000000,
+  "address": "<address to pay>",
+  "chain": "l1",
+  "status": "seen",
+  "created_at": "2026-12-11T10:00:00Z",
+  "expires_at": "2026-12-11T10:30:00Z"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | The invoice's id, a UUID. Store it with the order: it is how the invoice is read and cancelled, and webhooks name it. |
+| `payment_id` | The payment ID the address carries, which the gateway uses to match payments to the invoice. Currently the same value as `id`. |
+| `order_ref` | The `order_ref` the invoice was created for. |
+| `amount_utari` | The amount billed, in the unit described for `amount_utari` above. |
+| `amount_received_utari` | Confirmed funds received so far, including any that arrived after the invoice closed. |
+| `amount_seen_utari` | **Unconfirmed.** The total of payments the wallet has seen for this invoice that are not confirmed yet. It lets a checkout page say that a payment is on its way, and whether it is short, while it confirms. It can go down again (a payment the wallet rejects drops out of it), and a payment moves from it into `amount_received_utari` when it confirms. It also counts payments that arrive after the invoice closed, while they wait to confirm. **Never release goods because of it**: only the status `confirmed` means the invoice is paid. |
+| `address` | Where the customer pays. On layer 1 it is the wallet's one-sided address with the payment ID embedded. On Ootle it is the merchant account's address with the payment ID as its destination tag. |
+| `chain` | `l1` or `ootle`. |
+| `status` | `pending`, `seen`, `underpaid`, `confirmed`, `expired` or `cancelled` (see [Invoice lifecycle](#invoice-lifecycle-and-webhook-events)). Invoices created by older versions of the gateway can also be `rejected`, which is closed. Only `confirmed` means paid in full. |
+| `created_at` | When the invoice was created, in RFC 3339 format, in UTC, to the second. |
+| `expires_at` | The deadline for a payment to be first seen, in the same format. It is `TARIPAY_INVOICE_TTL_MINUTES` / `invoice_ttl_minutes` (default 30) minutes after `created_at`. |
+| `confirmed_at` | When the invoice was confirmed, in the same format. The field is left out until then. |
+
+Amounts are JSON integers and can be as large as 9223372036854775807, so read them as
+64-bit integers.
+
+### Status codes and errors
+
+Every error from the invoice endpoints is a JSON object:
+
+```json
+{"error": "order_ref is required"}
+```
+
+- `error` is a message for people. Programs should act on the status code, not on the
+  wording.
+- `500` and `502` responses add `correlation_id`. Their message never includes internal
+  detail; the gateway's log has the full error next to the same id.
+- A `409` adds `invoice`, the invoice the request conflicts with, in the form above.
+
+| Status | `POST /invoice` | `POST /invoice/{id}/cancel` | `GET /invoice/{id}` |
+|---|---|---|---|
+| `200` | The order's open invoice for the same amount and chain, unchanged. | The invoice is now cancelled, or already was. | The invoice. |
+| `201` | A new invoice. | | |
+| `400` | The body is not valid JSON or is larger than 64 KiB; `order_ref` is missing or longer than 255 bytes; `amount_utari` is missing, 0 or too large; or `chain` is not `l1` or `ootle`, or names a chain this gateway has not enabled. | The id is not a UUID. | The id is not a UUID. |
+| `401` | The API token is missing or wrong. The body is `{"error":"unauthorized"}`. | The same. | |
+| `404` | | No invoice has this id. | No invoice has this id. |
+| `409` | The order already has an open invoice for a different amount or on a different chain. | A payment has been seen for the invoice (`seen` or `underpaid`), or it is closed in another way (`confirmed`, `expired`, or `rejected` on an invoice from an older version). | |
+| `500` | The gateway's own database failed. | The same. | The same. |
+| `502` | The wallet could not supply an address, so no invoice was created. | | |
+| `503` | No API token is configured, so the endpoint is disabled. | The same. | |
+
+A `400`, `401`, `404` or `409` will happen again if the same request is sent unchanged.
+After a `500` or `502`, try again later: a repeated `POST /invoice` returns any invoice
+the failed attempt did create, and cancelling twice is harmless. A path or method the
+gateway does not serve gets Go's plain-text `404` or `405` rather than JSON.
 
 ## Ootle (layer 2) invoices
 

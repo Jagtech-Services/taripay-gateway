@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -51,6 +52,64 @@ func postInvoice(baseURL string, body []byte) (*http.Response, error) {
 func setupTestServer(t *testing.T, resolveErr error) *httptest.Server {
 	t.Helper()
 	return setupTestServerWithStore(t, resolveErr, nil)
+}
+
+// setupTestServerAndStore is setupTestServer that also returns the server's invoice
+// store, for tests that change invoice state directly. Ootle invoices are enabled
+// with a fake resolver.
+func setupTestServerAndStore(t *testing.T) (*httptest.Server, *invoice.Store) {
+	t.Helper()
+	var store *invoice.Store
+	srv := setupTestServerWithStore(t, nil, func(s *invoice.Store) {
+		s.WithChainResolver(invoice.ChainOotle, func(paymentID string) (string, error) {
+			return "fake-ootle-address-for-" + paymentID, nil
+		})
+		store = s
+	})
+	return srv, store
+}
+
+// doAPI sends body (nil for none) to url with the test API bearer token and returns
+// the response status and body.
+func doAPI(t *testing.T, method, url string, body []byte) (int, []byte) {
+	t.Helper()
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, url, reader)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+testAPIToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, url, err)
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response body: %v", err)
+	}
+	return resp.StatusCode, respBody
+}
+
+// recordSeenPayment records an unconfirmed payment of amount against invoice id
+// and marks the invoice "seen", as the event watcher does when the wallet first
+// reports a payment.
+func recordSeenPayment(t *testing.T, store *invoice.Store, id, txID string, amount uint64) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := store.Pool().Exec(ctx, `
+		INSERT INTO invoice_transactions (invoice_id, tx_id, amount_utari, status, wallet_status)
+		VALUES ($1, $2, $3, $4, 'test')
+	`, id, txID, int64(amount), invoice.StatusSeen); err != nil {
+		t.Fatalf("insert seen transaction: %v", err)
+	}
+	if _, err := store.Pool().Exec(ctx, `UPDATE invoices SET status = $2 WHERE id = $1`, id, invoice.StatusSeen); err != nil {
+		t.Fatalf("mark invoice seen: %v", err)
+	}
 }
 
 // setupTestServerWithStore is setupTestServer with a hook to configure the invoice
@@ -354,25 +413,45 @@ func TestPostInvoice_AmountAtMaxInt64IsAccepted(t *testing.T) {
 }
 
 // TestPostInvoice_OversizedBodyReturns400 covers the http.MaxBytesReader body-size
-// cap (task brief part 2): a request body over maxInvoiceBodyBytes must get a
-// clean 400, not a panic/500.
+// cap: a request body over maxInvoiceBodyBytes must get a clean 400 that says the
+// body is too large, and create nothing.
+//
+// The padding goes in a field the handler ignores, so the body is otherwise valid:
+// without the cap the same request would create an invoice (the control request
+// below shows a padded body is accepted when it is small enough), so only the cap
+// can make this test pass.
 func TestPostInvoice_OversizedBodyReturns400(t *testing.T) {
 	srv := setupTestServer(t, nil)
 
-	// Pad an otherwise-valid JSON body with a long order_ref so the
-	// oversized-body path (http.MaxBytesReader cutting the read off) is what's
-	// actually exercised, not just "the JSON happens to be malformed".
-	oversizedOrderRef := strings.Repeat("a", maxInvoiceBodyBytes+1)
-	body, _ := json.Marshal(createInvoiceRequest{OrderRef: oversizedOrderRef, AmountUTari: 1000})
-	resp, err := postInvoice(srv.URL, body)
-	if err != nil {
-		t.Fatalf("POST /invoice: %v", err)
+	padded := func(orderRef string, padding int) []byte {
+		body, err := json.Marshal(map[string]any{
+			"order_ref":    orderRef,
+			"amount_utari": 1000,
+			"padding":      strings.Repeat("a", padding),
+		})
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		return body
 	}
-	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("status = %d, want %d (oversized body must be a clean 400, not a panic/500)", resp.StatusCode, http.StatusBadRequest)
+	status, body := doAPI(t, http.MethodPost, srv.URL+"/invoice", padded("order-padded-small", 100))
+	if status != http.StatusCreated {
+		t.Fatalf("small padded body: status = %d, want %d (the padding field must be ignored), body: %s", status, http.StatusCreated, body)
 	}
+
+	status, body = doAPI(t, http.MethodPost, srv.URL+"/invoice", padded("order-oversized", maxInvoiceBodyBytes))
+	if status != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d (oversized body must be a clean 400, not a panic/500), body: %s", status, http.StatusBadRequest, body)
+	}
+	var got errorResponse
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("decode error response: %v (body %s)", err, body)
+	}
+	if !strings.Contains(got.Error, "request body too large") {
+		t.Errorf("error = %q, want it to say the request body is too large", got.Error)
+	}
+	verifyNoRowForOrderRef(t, "order-oversized")
 }
 
 // ---- generic-error-response tests (task brief part 3, I4 security-boundaries
@@ -1438,27 +1517,75 @@ func TestPostInvoice_RetryReturnsSameInvoiceWith200(t *testing.T) {
 	}
 }
 
-func TestPostInvoice_SameOrderRefDifferentAmountIsConflict(t *testing.T) {
-	srv := setupTestServer(t, nil)
+// A 409 from POST /invoice carries the order's open invoice, so a store that lost
+// the first response (and so never learned the invoice's id) can still find it.
+func TestPostInvoice_ConflictReturnsTheOpenInvoice(t *testing.T) {
+	srv, store := setupTestServerAndStore(t)
 
-	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-conflict", AmountUTari: 1000})
-	resp, err := postInvoice(srv.URL, body)
-	if err != nil {
-		t.Fatalf("POST /invoice: %v", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("first status = %d, want %d", resp.StatusCode, http.StatusCreated)
+	first := createTestInvoice(t, srv.URL, "order-conflict")
+	recordSeenPayment(t, store, first.ID, "tx-1", 400)
+
+	for _, tc := range []struct {
+		name string
+		req  createInvoiceRequest
+	}{
+		{"different amount", createInvoiceRequest{OrderRef: "order-conflict", AmountUTari: 1}},
+		{"different chain", createInvoiceRequest{OrderRef: "order-conflict", AmountUTari: 1000, Chain: invoice.ChainOotle}},
+	} {
+		body, _ := json.Marshal(tc.req)
+		status, respBody := doAPI(t, http.MethodPost, srv.URL+"/invoice", body)
+		if status != http.StatusConflict {
+			t.Errorf("%s: status = %d, want %d", tc.name, status, http.StatusConflict)
+			continue
+		}
+		var got conflictResponse
+		if err := json.Unmarshal(respBody, &got); err != nil {
+			t.Fatalf("%s: decode 409 body: %v (body %s)", tc.name, err, respBody)
+		}
+		if got.Error == "" {
+			t.Errorf("%s: error is empty", tc.name)
+		}
+		inv := got.Invoice
+		if inv.ID != first.ID || inv.Address != first.Address || inv.AmountUTari != 1000 || inv.Chain != invoice.ChainL1 {
+			t.Errorf("%s: invoice = %+v, want the open invoice %s for 1000 on l1", tc.name, inv, first.ID)
+		}
+		if inv.Status != invoice.StatusSeen || inv.AmountSeenUTari != 400 {
+			t.Errorf("%s: invoice status %q, amount_seen_utari %d; want seen, 400", tc.name, inv.Status, inv.AmountSeenUTari)
+		}
 	}
 
-	body, _ = json.Marshal(createInvoiceRequest{OrderRef: "order-conflict", AmountUTari: 1})
-	resp, err = postInvoice(srv.URL, body)
-	if err != nil {
-		t.Fatalf("POST /invoice: %v", err)
+	var rows int
+	if err := store.Pool().QueryRow(context.Background(), `SELECT count(*) FROM invoices WHERE order_ref = 'order-conflict'`).Scan(&rows); err != nil {
+		t.Fatalf("count rows: %v", err)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusConflict {
-		t.Errorf("second status = %d, want %d", resp.StatusCode, http.StatusConflict)
+	if rows != 1 {
+		t.Errorf("invoices for the order = %d, want 1 (a conflict creates nothing)", rows)
+	}
+}
+
+// A failure of the gateway's own database is a 500, not the wallet's 502, and its
+// detail stays in the log.
+func TestPostInvoice_DatabaseFailureIs500(t *testing.T) {
+	srv, store := setupTestServerAndStore(t)
+	if _, err := store.Pool().Exec(context.Background(), `DROP TABLE invoices CASCADE`); err != nil {
+		t.Fatalf("drop invoices table: %v", err)
+	}
+	logBuf := captureLog(t)
+
+	body, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-db-down", AmountUTari: 1000})
+	status, respBody := doAPI(t, http.MethodPost, srv.URL+"/invoice", body)
+	if status != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d, body: %s", status, http.StatusInternalServerError, respBody)
+	}
+	var got errorResponse
+	if err := json.Unmarshal(respBody, &got); err != nil {
+		t.Fatalf("decode error response: %v", err)
+	}
+	if got.CorrelationID == "" || strings.Contains(strings.ToLower(got.Error), "does not exist") || strings.Contains(got.Error, "wallet") {
+		t.Errorf("error response = %+v, want a generic, correlatable message that does not blame the wallet", got)
+	}
+	if !strings.Contains(logBuf.String(), got.CorrelationID) || !strings.Contains(strings.ToLower(logBuf.String()), "does not exist") {
+		t.Errorf("server log missing the correlation id or the SQL error, log:\n%s", logBuf.String())
 	}
 }
 
@@ -1548,5 +1675,90 @@ func TestCancelInvoice(t *testing.T) {
 	}
 	if status, _ := cancelInvoiceRequest(t, srv.URL, "not-a-uuid", testAPIToken); status != http.StatusBadRequest {
 		t.Errorf("cancel with a malformed id: status = %d, want %d", status, http.StatusBadRequest)
+	}
+}
+
+// A 409 from cancel carries the invoice in its current status, with the payment
+// that blocks the cancel visible in amount_seen_utari.
+func TestCancelInvoice_ConflictReturnsTheInvoice(t *testing.T) {
+	srv, store := setupTestServerAndStore(t)
+	inv := createTestInvoice(t, srv.URL, "order-cancel-paid")
+	recordSeenPayment(t, store, inv.ID, "tx-1", 250)
+
+	status, body := doAPI(t, http.MethodPost, srv.URL+"/invoice/"+inv.ID+"/cancel", nil)
+	if status != http.StatusConflict {
+		t.Fatalf("status = %d, want %d, body: %s", status, http.StatusConflict, body)
+	}
+	var got conflictResponse
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("decode 409 body: %v (body %s)", err, body)
+	}
+	if !strings.Contains(got.Error, `"seen"`) {
+		t.Errorf("error = %q, want it to name the invoice's status", got.Error)
+	}
+	if got.Invoice.ID != inv.ID || got.Invoice.Status != invoice.StatusSeen || got.Invoice.AmountSeenUTari != 250 {
+		t.Errorf("invoice = %+v, want %s, seen, amount_seen_utari 250", got.Invoice, inv.ID)
+	}
+
+	// Nothing was cancelled.
+	snap, err := store.GetSnapshot(context.Background(), uuid.MustParse(inv.ID))
+	if err != nil || snap.Invoice.Status != invoice.StatusSeen {
+		t.Errorf("stored invoice = %+v, err %v; want it still seen", snap, err)
+	}
+}
+
+// Every invoice response (POST /invoice 201 and 200, GET /invoice/{id}, cancel)
+// has exactly the documented fields, amount_seen_utari always among them.
+func TestInvoiceResponse_Fields(t *testing.T) {
+	srv, store := setupTestServerAndStore(t)
+
+	wantKeys := []string{
+		"id", "payment_id", "order_ref", "amount_utari", "amount_received_utari",
+		"amount_seen_utari", "address", "chain", "status", "created_at", "expires_at",
+	}
+	fields := func(name string, status, wantStatus int, body []byte) map[string]any {
+		t.Helper()
+		if status != wantStatus {
+			t.Fatalf("%s: status = %d, want %d, body: %s", name, status, wantStatus, body)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatalf("%s: decode: %v", name, err)
+		}
+		for _, key := range wantKeys {
+			if _, ok := got[key]; !ok {
+				t.Errorf("%s: field %q missing from %s", name, key, body)
+			}
+		}
+		for key := range got {
+			if !slices.Contains(wantKeys, key) && key != "confirmed_at" {
+				t.Errorf("%s: undocumented field %q in %s", name, key, body)
+			}
+		}
+		return got
+	}
+
+	reqBody, _ := json.Marshal(createInvoiceRequest{OrderRef: "order-fields", AmountUTari: 1000})
+	status, body := doAPI(t, http.MethodPost, srv.URL+"/invoice", reqBody)
+	created := fields("POST /invoice (new)", status, http.StatusCreated, body)
+	if created["amount_seen_utari"] != float64(0) {
+		t.Errorf("new invoice amount_seen_utari = %v, want 0", created["amount_seen_utari"])
+	}
+	id := created["id"].(string)
+
+	recordSeenPayment(t, store, id, "tx-1", 600)
+	status, body = doAPI(t, http.MethodPost, srv.URL+"/invoice", reqBody)
+	if got := fields("POST /invoice (retry)", status, http.StatusOK, body); got["amount_seen_utari"] != float64(600) {
+		t.Errorf("retry amount_seen_utari = %v, want 600", got["amount_seen_utari"])
+	}
+	status, body = doAPI(t, http.MethodGet, srv.URL+"/invoice/"+id, nil)
+	if got := fields("GET /invoice/{id}", status, http.StatusOK, body); got["amount_seen_utari"] != float64(600) || got["amount_received_utari"] != float64(0) {
+		t.Errorf("GET amount_seen_utari = %v, amount_received_utari = %v; want 600, 0", got["amount_seen_utari"], got["amount_received_utari"])
+	}
+
+	other := createTestInvoice(t, srv.URL, "order-fields-cancel")
+	status, body = doAPI(t, http.MethodPost, srv.URL+"/invoice/"+other.ID+"/cancel", nil)
+	if got := fields("POST /invoice/{id}/cancel", status, http.StatusOK, body); got["status"] != invoice.StatusCancelled {
+		t.Errorf("cancel status = %v, want cancelled", got["status"])
 	}
 }
