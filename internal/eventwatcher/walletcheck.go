@@ -189,11 +189,6 @@ const (
 // walletView records how current the gateway's view of one chain's wallet is.
 type walletView struct {
 	mu sync.Mutex
-	// watched reports that something checks this chain's wallet, so expiry of
-	// its invoices waits for a check. A chain nothing checks (Ootle while it is
-	// switched off) expires as before: holding its invoices would only leave
-	// them open for ever.
-	watched bool
 	// checkedAt is the time the wallet has been checked up to: an invoice whose
 	// deadline plus the margin (for Ootle, the larger of the margin and the list
 	// lag) is before it is no longer held. For Ootle it is the start of the last
@@ -217,6 +212,7 @@ type walletView struct {
 	announced    string    // kind of the problem last logged; "" when none is outstanding
 
 	// Ootle only.
+	polled      bool          // an OotlePoller checks this wallet (NewOotlePoller)
 	listLag     time.Duration // WithOotleListLag
 	completedAt time.Time     // when the last complete poll finished, whether it counted or not
 	// uncountedSince is the start of the first complete poll since the last one
@@ -245,9 +241,6 @@ type expiryGate struct {
 func (w *Watcher) WithExpiryGate(status WalletStatusFunc, margin, staleAfter, recoveryDelay time.Duration) *Watcher {
 	w.gate = expiryGate{enabled: true, margin: margin, staleAfter: staleAfter, recoveryDelay: recoveryDelay}
 	w.walletStatus = status
-	w.l1View.mu.Lock()
-	w.l1View.watched = true
-	w.l1View.mu.Unlock()
 	return w
 }
 
@@ -280,6 +273,11 @@ func (w *Watcher) WalletCheckedAt(chain string) time.Time {
 
 // heldForWallet reports whether an invoice on chain whose deadline has passed
 // must stay open because its wallet has not been checked since the deadline.
+//
+// That includes an Ootle invoice when nothing polls the Ootle wallet (Ootle was
+// switched off while the invoice was open): nothing can show it unpaid, so it is
+// held until Ootle is configured again or it is cancelled. The gateway reports
+// such invoices at startup and in GET /health (cmd/gateway's ootleOff).
 func (w *Watcher) heldForWallet(chain string, deadline time.Time) bool {
 	if !w.gate.enabled {
 		return false
@@ -290,9 +288,6 @@ func (w *Watcher) heldForWallet(chain string, deadline time.Time) bool {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if !v.watched {
-		return false
-	}
 	margin := w.gate.margin
 	if v.listLag > margin {
 		// Ootle: an output committed before the deadline may take this long
@@ -603,6 +598,8 @@ func (w *Watcher) waitingFor(chain string) string {
 // be released: the Ootle counterpart of l1Waiting. Called with v.mu held.
 func (w *Watcher) ootleWaiting(v *walletView) string {
 	switch {
+	case !v.polled:
+		return "Ootle is not configured on this gateway (TARIPAY_OOTLE_WALLETD_URL is not set), so nothing checks the Ootle wallet: configure it again, or cancel the invoices"
 	case !v.uncountedSince.IsZero():
 		return fmt.Sprintf("Ootle polls complete but have not counted since %s: the wallet daemon has only just answered again, and its polls count once it has answered for %s", v.uncountedSince.UTC().Format(time.RFC3339), v.listLag)
 	case v.completedAt.IsZero():

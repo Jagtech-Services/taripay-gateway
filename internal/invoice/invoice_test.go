@@ -1135,3 +1135,45 @@ func TestLastCountedOotlePoll(t *testing.T) {
 		t.Errorf("LastCountedOotlePoll() = %v, %v; want %v (the latest stored)", got, err, t0.Add(time.Minute))
 	}
 }
+
+// An Ootle invoice records the resource it is paid in, so a later run configured
+// with another resource can tell; a layer-1 invoice records none, and neither does
+// an Ootle invoice created before the resource was recorded (NULL reads as "").
+func TestCreateOrGetOn_RecordsTheOotleResource(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+	const resource = "resource_abababababababababababababababababababababababababababababababab"
+	s.WithChainResolver(ChainOotle, func(paymentID string) (string, error) { return "otl-address-for-" + paymentID, nil }).WithOotleResource(resource)
+
+	ootleInv, _, err := s.CreateOrGetOn(ctx, ChainOotle, "order-resource-ootle", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("CreateOrGetOn(ootle) error = %v", err)
+	}
+	l1Inv, _, err := s.CreateOrGetOn(ctx, ChainL1, "order-resource-l1", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("CreateOrGetOn(l1) error = %v", err)
+	}
+	if ootleInv.OotleResource != resource || l1Inv.OotleResource != "" {
+		t.Errorf("created: ootle resource %q, l1 resource %q; want %q and none", ootleInv.OotleResource, l1Inv.OotleResource, resource)
+	}
+	open, err := s.ListNonTerminal(ctx)
+	if err != nil {
+		t.Fatalf("ListNonTerminal() error = %v", err)
+	}
+	for _, inv := range open {
+		want := ""
+		if inv.ID == ootleInv.ID {
+			want = resource
+		}
+		if inv.OotleResource != want {
+			t.Errorf("read back invoice %s (%s): resource %q, want %q", inv.ID, inv.Chain, inv.OotleResource, want)
+		}
+	}
+
+	if _, err := s.db.Exec(ctx, `UPDATE invoices SET ootle_resource_address = NULL WHERE id = $1`, ootleInv.ID); err != nil {
+		t.Fatalf("clear the resource: %v", err)
+	}
+	if got, err := s.GetByID(ctx, ootleInv.ID); err != nil || got.OotleResource != "" {
+		t.Errorf("Ootle invoice from before the resource was recorded: resource %q, err %v; want none", got.OotleResource, err)
+	}
+}

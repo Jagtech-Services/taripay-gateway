@@ -72,6 +72,11 @@ type Invoice struct {
 	// native Tari resource), Address is the merchant's Ootle address carrying
 	// PaymentID as its destination tag.
 	Chain string
+
+	// OotleResource is the Ootle resource an Ootle invoice is paid in (see
+	// Store.WithOotleResource; migration 0010). It is "" for a layer-1 invoice, and
+	// for an Ootle invoice created before the resource was recorded.
+	OotleResource string
 }
 
 // Chains an invoice can be paid on (the invoices.chain column, migration 0007).
@@ -81,7 +86,7 @@ const (
 )
 
 // invoiceColumns is the column list every query that feeds scanInvoice selects.
-const invoiceColumns = `id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari, chain`
+const invoiceColumns = `id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, confirmed_at, amount_received_utari, chain, COALESCE(ootle_resource_address, '')`
 
 // ErrChainUnavailable is returned by CreateOrGetOn for a chain the gateway has no
 // wallet configured for.
@@ -157,6 +162,18 @@ type Store struct {
 	// chainResolvers holds the address resolver of every chain other than layer 1
 	// (see WithChainResolver).
 	chainResolvers map[string]ResolveAddressFunc
+	// ootleResource is the resource new Ootle invoices are paid in
+	// (WithOotleResource); "" records none.
+	ootleResource string
+}
+
+// WithOotleResource records resource as the Ootle resource new Ootle invoices are
+// paid in (Invoice.OotleResource), so a later run of the gateway configured with
+// another resource can tell that payments to them would not be listed. Call it
+// before the Store is used.
+func (s *Store) WithOotleResource(resource string) *Store {
+	s.ootleResource = resource
+	return s
 }
 
 // WithChainResolver makes invoices on chain available, with resolve producing the
@@ -368,11 +385,16 @@ func (s *Store) CreateOrGetSnapshot(ctx context.Context, chain, orderRef string,
 		ExpiresAt:   now.Add(ttl),
 		Chain:       chain,
 	}
+	var resource *string // NULL unless an Ootle invoice's resource is known
+	if chain == ChainOotle && s.ootleResource != "" {
+		inv.OotleResource = s.ootleResource
+		resource = &inv.OotleResource
+	}
 
 	_, err = tx.Exec(ctx, `
-		INSERT INTO invoices (id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, chain)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-	`, inv.ID, inv.PaymentID, inv.OrderRef, int64(inv.AmountUTari), inv.Address, inv.Status, inv.CreatedAt, inv.ExpiresAt, inv.Chain)
+		INSERT INTO invoices (id, payment_id, order_ref, amount_utari, address, status, created_at, expires_at, chain, ootle_resource_address)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	`, inv.ID, inv.PaymentID, inv.OrderRef, int64(inv.AmountUTari), inv.Address, inv.Status, inv.CreatedAt, inv.ExpiresAt, inv.Chain, resource)
 	if err != nil {
 		return nil, false, fmt.Errorf("invoice: insert: %w", err)
 	}
@@ -880,7 +902,7 @@ type rowScanner interface {
 func scanInvoice(row rowScanner) (*Invoice, error) {
 	var inv Invoice
 	var amountUTari, amountReceivedUTari int64
-	err := row.Scan(&inv.ID, &inv.PaymentID, &inv.OrderRef, &amountUTari, &inv.Address, &inv.Status, &inv.CreatedAt, &inv.ExpiresAt, &inv.ConfirmedAt, &amountReceivedUTari, &inv.Chain)
+	err := row.Scan(&inv.ID, &inv.PaymentID, &inv.OrderRef, &amountUTari, &inv.Address, &inv.Status, &inv.CreatedAt, &inv.ExpiresAt, &inv.ConfirmedAt, &amountReceivedUTari, &inv.Chain, &inv.OotleResource)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound

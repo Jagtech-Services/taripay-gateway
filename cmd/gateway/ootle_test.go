@@ -338,3 +338,51 @@ func TestOotleWallet_Check(t *testing.T) {
 		t.Error("check() error = nil after the wallet daemon's account changed")
 	}
 }
+
+// testOldOotleResource is an Ootle resource other than the one the tests configure.
+const testOldOotleResource = "resource_abababababababababababababababababababababababababababababababab"
+
+// The gateway restarts configured with another Ootle resource while Ootle invoices
+// issued for the old one are open. Polls list outputs in the configured resource
+// only, so payments to those invoices would never be seen: the account is refused,
+// with a message that names the invoices and the setting, until they are closed or
+// the setting is put back. An Ootle invoice from before resources were recorded is
+// taken to be paid in the configured one.
+func TestOotleWallet_RefusesAResourceOpenInvoicesWereNotIssuedFor(t *testing.T) {
+	ctx := context.Background()
+	account := ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}
+	issued, err := newOotleWallet(&fakeOotleClient{account: account}, testOotleNetwork, "", testOldOotleResource).invoiceAddress("0d8f7a0e-6f0b-4c53-9d0e-2f1f5f7f1a11")
+	if err != nil {
+		t.Fatalf("invoiceAddress() error = %v", err)
+	}
+	stray := &invoice.Invoice{ID: uuid.New(), Chain: invoice.ChainOotle, Address: issued, OotleResource: testOldOotleResource}
+	listOpen := func(context.Context) ([]*invoice.Invoice, error) { return []*invoice.Invoice{stray}, nil }
+
+	client := &fakeOotleClient{account: account}
+	after := newOotleWallet(client, testOotleNetwork, "", ootle.NativeTariResourceAddress).withOpenInvoices(listOpen)
+	_, err = after.account(ctx)
+	if !errors.Is(err, errOotleResourceChanged) {
+		t.Fatalf("account() error = %v, want errOotleResourceChanged", err)
+	}
+	for _, want := range []string{stray.ID.String(), testOldOotleResource, ootle.NativeTariResourceAddress, "TARIPAY_OOTLE_RESOURCE_ADDRESS", "held open"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+	if _, err := after.pollOutputs(ctx); !errors.Is(err, errOotleResourceChanged) {
+		t.Errorf("pollOutputs() error = %v, want errOotleResourceChanged", err)
+	}
+	if _, err := after.invoiceAddress("pid"); !errors.Is(err, errOotleResourceChanged) {
+		t.Errorf("invoiceAddress() error = %v, want errOotleResourceChanged", err)
+	}
+	if client.listResource != "" {
+		t.Errorf("outputs in resource %q were listed", client.listResource)
+	}
+
+	for _, resource := range []string{ootle.NativeTariResourceAddress, ""} {
+		stray.OotleResource = resource
+		if _, err := newOotleWallet(&fakeOotleClient{account: account}, testOotleNetwork, "", ootle.NativeTariResourceAddress).withOpenInvoices(listOpen).account(ctx); err != nil {
+			t.Errorf("open invoice in resource %q: account() error = %v, want nil", resource, err)
+		}
+	}
+}

@@ -100,7 +100,7 @@ test suite at a throwaway database.
 | `POST /invoice` | `Authorization: Bearer <API token>` | Create an invoice for an order, or get back the order's open invoice. |
 | `POST /invoice/{id}/cancel` | `Authorization: Bearer <API token>` | Cancel an invoice no payment has been seen for. Cancelling an invoice that is already cancelled succeeds again, so the call is safe to repeat. |
 | `GET /invoice/{id}` | none (the id is an unguessable UUID) | Read an invoice's status and amounts. |
-| `GET /health` | none | `200` when the layer-1 wallet and the database are reachable, a layer-1 wallet check has counted for expiry in the last 40 minutes (see [Expiry waits for the wallet](#invoice-lifecycle-and-webhook-events)) and (if Ootle invoices are enabled) the gateway has recently completed a poll of the Ootle wallet daemon and its polls have not stopped counting (see [Ootle (layer 2) invoices](#ootle-layer-2-invoices)), otherwise `503`. The body says which: `wallet_connected`, `db_connected`, `wallet_checked`, `ootle_connected`. The wallet and database are checked at the same time, each with a 3-second limit; the layer-1 check and Ootle answers come from the gateway's own last checks, so the probe never waits on them. A `503` for `wallet_checked` alone means the wallet answers but is not seeing new blocks (stuck, catching up, or a network without blocks) and layer-1 invoices past their deadline are being held open. |
+| `GET /health` | none | `200` when the layer-1 wallet and the database are reachable, a layer-1 wallet check has counted for expiry in the last 40 minutes (see [Expiry waits for the wallet](#invoice-lifecycle-and-webhook-events)) and (if Ootle invoices are enabled) the gateway has recently completed a poll of the Ootle wallet daemon and its polls have not stopped counting, or (if they are not) no Ootle invoice from a run that had them is still open (see [Ootle (layer 2) invoices](#ootle-layer-2-invoices)), otherwise `503`. The body says which: `wallet_connected`, `db_connected`, `wallet_checked`, `ootle_connected`. The wallet and database are checked at the same time, each with a 3-second limit; the layer-1 check and Ootle answers come from the gateway's own last checks, so the probe never waits on them. A `503` for `wallet_checked` alone means the wallet answers but is not seeing new blocks (stuck, catching up, or a network without blocks) and layer-1 invoices past their deadline are being held open. |
 
 The API token is `TARIPAY_API_AUTH_TOKEN` (or `api_auth_token` in the config file); like
 the other secrets it has no CLI flag. **If it is not set, both `POST` endpoints are disabled and
@@ -328,6 +328,18 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
   works while no payment has been seen for an invoice; one that has received a payment
   is only released by serving its account again). To move to another account, wait
   until no Ootle invoice is open.
+- Changing `TARIPAY_OOTLE_RESOURCE_ADDRESS` while Ootle invoices are open is treated
+  the same way, because polls list outputs in the configured resource only and would
+  never see payments to invoices issued in the old one. Each Ootle invoice records the
+  resource it is paid in (invoices issued before this was recorded are taken to be in
+  the configured one). Set it back, or wait until no Ootle invoice is open.
+- Switching Ootle off (unsetting `TARIPAY_OOTLE_WALLETD_URL`) while Ootle invoices are
+  open does not expire them unchecked: nothing can show whether they were paid, so
+  they are held open past their deadline. The gateway logs a `WARNING` at startup
+  naming them, and `GET /health` answers `503` with `ootle_connected: false` until
+  Ootle is configured again (their payments are then found and dated as above) or they
+  are cancelled. Once none is open, `ootle_connected` is left out again. To switch
+  Ootle off, wait until no Ootle invoice is open.
 - Every poll lists all of the account's outputs in the resource; there is no
   incremental query. A response larger than 64 MiB is refused with an error that says
   so.

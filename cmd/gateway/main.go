@@ -365,14 +365,15 @@ func main() {
 	log.Printf("gateway: layer-1 payments are confirmed at %d confirmation(s)", cfg.ConfirmationDepth)
 
 	// Ootle (layer 2) invoices are optional: without a wallet daemon URL they are
-	// simply not offered, and a layer-1-only deployment behaves as before. Ootle
-	// payments are found by polling the wallet daemon. While polls are not
-	// completing, Ootle invoices are neither issued (the gateway could not see
-	// them paid) nor expired, and GET /health reports the daemon as unavailable
-	// (startOotle).
+	// not offered, and a layer-1-only deployment behaves as before, except that
+	// Ootle invoices still open from a run that had Ootle on are held and reported
+	// (ootleOff). Ootle payments are found by polling the wallet daemon. While
+	// polls are not completing, Ootle invoices are neither issued (the gateway
+	// could not see them paid) nor expired, and GET /health reports the daemon as
+	// unavailable (startOotle).
 	var ootleHealth ootleHealthFunc
 	if cfg.OotleWalletdURL == "" {
-		log.Printf("gateway: ootle invoices disabled (%s is not set)", "TARIPAY_OOTLE_WALLETD_URL")
+		ootleHealth = ootleOff(ctx, invoiceStore.ListNonTerminal)
 	} else {
 		client := ootle.NewClient(cfg.OotleWalletdURL, cfg.OotleWalletdAPIKey)
 		ootleHealth, err = startOotle(ctx, client, cfg, time.Duration(cfg.OotlePollSeconds)*time.Second, eventwatcher.DefaultOotleListLag, invoiceStore, watcher)
@@ -986,8 +987,10 @@ type healthResponse struct {
 	DBConnected     bool   `json:"db_connected"`
 	// OotleConnected is present only when Ootle invoices are enabled: whether
 	// the gateway has recently completed a poll of the Ootle wallet daemon (which
-	// includes checking that it still serves the account the gateway started
-	// with). It is read from the poller's state, not from a call to the daemon.
+	// includes checking that it still serves the account open Ootle invoices
+	// were issued for). It is read from the poller's state, not from a call to
+	// the daemon. With Ootle not configured it is present, and false, while Ootle
+	// invoices from a run that had it are still open (ootleOff).
 	OotleConnected *bool `json:"ootle_connected,omitempty"`
 	// WalletChecked is present when layer-1 expiry waits for the wallet (it
 	// always does in the gateway): false once no layer-1 wallet check has
@@ -1293,13 +1296,19 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 		var ootleConnected *bool
 		if ootleHealth != nil {
 			ok := true
-			if err := ootleHealth(r.Context()); err != nil {
+			err := ootleHealth(r.Context())
+			switch {
+			case errors.Is(err, errOotleNotInUse):
+				// Ootle is off and no Ootle invoice is open: nothing to report.
+				ootleHealthLog.ok()
+			case err != nil:
 				ootleHealthLog.fail("unavailable", err.Error())
 				ok = false
-			} else {
+				ootleConnected = &ok
+			default:
 				ootleHealthLog.ok()
+				ootleConnected = &ok
 			}
-			ootleConnected = &ok
 		}
 		var l1Checked *bool
 		if walletChecked != nil {
