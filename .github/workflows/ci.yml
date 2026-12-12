@@ -5,12 +5,10 @@ on:
   push:
     branches: [main]
 
-# Least-privilege default (I9/I10 security-boundaries finding): absent an explicit
-# permissions: block, GITHUB_TOKEN inherits whatever the repo-level default is
-# (which may be broader, e.g. read/write) rather than this workflow requesting only
-# what it actually needs. The test job below only checks out code and runs the
-# build/test suite — it never pushes, comments, or otherwise writes back to the
-# repo/GitHub API — so contents: read is the correct (and only) permission needed.
+# Least privilege: without a permissions block, GITHUB_TOKEN gets whatever the
+# repository's default is, which may be read/write. This workflow only checks out
+# the code and runs the checks; it never writes anything back to GitHub, so
+# reading the repository is all it needs.
 permissions:
   contents: read
 
@@ -18,12 +16,10 @@ jobs:
   test:
     runs-on: ubuntu-latest
 
-    # internal/db, internal/invoice, and internal/webhook all require a live
-    # Postgres to run their full suite (see internal/db/migrations_test.go and
-    # internal/invoice/invoice_test.go, which read TARIPAY_TEST_POSTGRES_DSN and
-    # t.Skip() when it's unset) — this repo differs from this org's other Go
-    # services in that respect, hence the services: block below where sibling
-    # repos have none.
+    # Most of the test suite (cmd/gateway, internal/admin, internal/db,
+    # internal/eventwatcher, internal/invoice and internal/webhook) needs a live
+    # Postgres, found through TARIPAY_TEST_POSTGRES_DSN. Those tests skip
+    # themselves when it is not set, so this service is what makes them run.
     services:
       postgres:
         image: postgres:17
@@ -42,12 +38,22 @@ jobs:
     env:
       TARIPAY_TEST_POSTGRES_DSN: postgres://taripay:taripay@localhost:5432/taripay_test
 
+    # Every action is pinned to the full commit SHA of the release named in the
+    # comment, so a moved or re-pushed tag cannot change what runs here.
     steps:
+      # persist-credentials: false keeps the token out of the checkout. Nothing
+      # in this workflow talks to GitHub through git.
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
+      # Installs the Go version go.mod asks for (its "go" directive, or its
+      # "toolchain" directive if it has one). The builder image in
+      # docker/gateway/Dockerfile is pinned to the same version, which the Docker
+      # Build workflow checks.
       - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff  # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -67,24 +73,49 @@ jobs:
           fi
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@db9de0fc1a667e1a49d2291a1a042dff081d78f6  # v9
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a  # v9.3.0
         with:
-          version: v2.13
+          version: v2.13.2
 
-      # -p 1: Phase 1b's own test files already require sequential (non-parallel)
-      # package execution against the shared live schema above; see AGENTS.md /
-      # Phase 1a-1b PR descriptions for the full "why" — parallel packages racing
-      # against one Postgres instance/schema is not safe here.
+      # -p 1 runs one package at a time. The packages' tests share one Postgres
+      # database and schema, and running them in parallel would let them
+      # interfere with each other.
       - name: Test
         id: test
         run: go test -p 1 -count=1 -race -v ./...
 
       - name: Summary
         if: always()
+        env:
+          TEST_OUTCOME: ${{ steps.test.outcome }}
         run: |
-          if [ "${{ steps.test.outcome }}" = "success" ]; then
+          if [ "$TEST_OUTCOME" = "success" ]; then
             echo "### :white_check_mark: CI passed" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "### :x: CI failed" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+
+  # Checks the workflow files themselves with actionlint: their syntax, the
+  # expressions in them, the inputs of called workflows, and the shell scripts
+  # in run steps, which it passes to the shellcheck installed on GitHub's
+  # Ubuntu runners. The release workflows only run for real on main and at
+  # release time, so this is the check they get on a pull request.
+  workflows:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      # A fixed actionlint version, so a new release cannot fail an unrelated
+      # pull request. The Go module checksum database verifies the download.
+      - name: actionlint
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
