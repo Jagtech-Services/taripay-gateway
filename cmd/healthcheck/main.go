@@ -17,6 +17,8 @@ import (
 	"net/http"
 	"os"
 	"time"
+
+	"github.com/Jagtech-Services/taripay-gateway/internal/logline"
 )
 
 // defaultHealthURL matches cmd/gateway's config.DefaultHTTPListenAddr (":8090")
@@ -34,6 +36,12 @@ const defaultHealthURL = "http://127.0.0.1:8090/health"
 const requestTimeout = 5 * time.Second
 
 func main() {
+	// Messages go through a logline.Writer, which keeps each on one physical line,
+	// as the gateway's log is: a URL from the environment or an error can carry a
+	// line break (a YAML block scalar leaves a newline at the end of the value), and
+	// whatever collects this output may take each physical line as its own message.
+	stderr := logline.NewWriter(os.Stderr)
+
 	url := flag.String("url", "", "URL to GET for the health check (env: TARIPAY_HEALTHCHECK_URL; default: "+defaultHealthURL+")")
 	flag.Parse()
 
@@ -48,13 +56,13 @@ func main() {
 	client := &http.Client{Timeout: requestTimeout}
 	resp, err := client.Get(target)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "healthcheck: GET %s: %v\n", target, err)
+		_, _ = fmt.Fprintf(stderr, "healthcheck: GET %s: %v\n", target, err)
 		os.Exit(1)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "healthcheck: GET %s: status = %d, want %d\n", target, resp.StatusCode, http.StatusOK)
+		_, _ = fmt.Fprintf(stderr, "healthcheck: GET %s: status = %d, want %d\n", target, resp.StatusCode, http.StatusOK)
 		os.Exit(1)
 	}
 }
