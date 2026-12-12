@@ -320,24 +320,49 @@ and can be paid again).
   period (`TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES` / `payment_settle_grace_minutes`,
   default 60, `0` to disable).
 - **Expiry waits for the wallet.** An unpaid invoice is only expired once the gateway
-  has had a complete look at its chain's wallet that started at least a minute after
-  the deadline: for layer 1, a pass in which the wallet answered for every open
-  invoice, reported a working connection to its base node and a chain height that has
-  moved in the last 20 minutes; for Ootle, a complete poll. While the wallet is down,
-  offline, stuck or unreachable, invoices past their deadline stay open (the log says
-  how many), so a customer who paid on time is not reported late because the gateway
-  could not see the payment. After a layer-1 wallet outage, and when the gateway
-  starts, checks count again only once the wallet has looked healthy for two minutes,
-  giving it time to scan the blocks it missed. A payment is dated by the block that
-  holds it, so one mined before the deadline is on time however late the wallet finds
-  it; if the gateway cannot read that date when the payment's live event arrives, it
-  waits for its next look at the wallet rather than dating the payment from the
-  event. A payment first seen after the deadline does not close a held invoice
-  either: it is recorded, and reported as late or as an overpayment, only once the
-  invoice has been decided (for layer 1, at the latest by the next look at recently
-  closed invoices). The margins and delays are provisional. An invoice that is held
-  is still `pending` with an `expires_at` in the past; the store should treat it as
-  described in [Retries and billing an order again](#retries-and-billing-an-order-again).
+  can tell that a payment made before its deadline would have been found. For Ootle
+  that is a complete poll of the wallet daemon that started at least a minute after
+  the deadline. For layer 1 the wallet can answer every call while seeing nothing new
+  (its base node may be stuck, or it may still be scanning blocks it missed), and it
+  does not report the chain's tip, so the gateway judges it by how its scanned height
+  moves between its checks (every two minutes). A layer-1 invoice is expired once
+  (1) a check that started more than a minute after the deadline read the wallet's
+  height, (2) a later check found the height had gone up, so the wallet was taking in
+  new blocks after the deadline, and (3) a check that started at least a minute after
+  that looked every open invoice up, all while the wallet was online, answered every
+  lookup, and its height neither went down (a rescan or a reorganisation) nor climbed
+  more than 10 blocks faster than one every two minutes (catching up). After the
+  gateway starts, and after any check that failed one of those tests, the wallet must
+  pass them for two minutes before its checks count again.
+
+  In practice, with two-minute blocks an unpaid layer-1 invoice is expired about 6 to
+  12 minutes after its deadline (median 7; slow blocks make it longer, about 1 in 100
+  takes over 15 minutes); an Ootle invoice 1 to 2 minutes after. After the gateway
+  restarts, or once the wallet is back to normal after an outage, a stall or a
+  catch-up, invoices already past their deadline are expired 6 to 13 minutes later
+  (median 7 to 9). While the wallet is down, offline, stuck, catching up or
+  unreachable, invoices past their deadline stay open however long that lasts, so a
+  customer who paid on time is not reported late because the gateway could not see
+  the payment. The log says when that starts and why (a height that has not moved for
+  20 minutes is reported as stuck), what held invoices are waiting for, and when
+  expiry resumes; if no layer-1 check has counted for 40 minutes (for example, a
+  stuck base node, a wallet that will not catch up, or a network that makes no
+  blocks), `GET /health` answers `503` with `wallet_checked: false`. The gateway
+  cannot tell a wallet catching up slower than about 10 blocks per check from one at
+  the tip, nor a base node following a fork that still makes blocks from a healthy
+  one.
+
+  A payment is dated by the block that holds it, so one mined before the deadline is
+  on time however late the wallet finds it; if the gateway cannot read that date when
+  the payment's live event arrives, it waits for its next look at the wallet rather
+  than dating the payment from the event. A payment first seen after the deadline
+  does not close a held invoice either: it is recorded, and reported as late or as an
+  overpayment, only once the invoice has been decided (for layer 1, at the latest by
+  the next look at recently closed invoices). The one-minute margin, the two-minute
+  settle time, the 20-minute stuck limit, the 10-block catch-up allowance and the
+  40-minute health limit are provisional. An invoice that is held is still `pending`
+  with an `expires_at` in the past; the store should treat it as described in
+  [Retries and billing an order again](#retries-and-billing-an-order-again).
 - Money that arrives on a closed invoice never changes its status. It is still added
   to `amount_received_utari` and reported, so the merchant can decide what to do.
 

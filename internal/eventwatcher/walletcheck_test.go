@@ -156,38 +156,45 @@ func TestExpiryGate_IncompleteChecksDoNotCount(t *testing.T) {
 	}
 }
 
+// A wallet whose scanned height has not moved holds expiry, and the log and the
+// expiry sweep say why; once it takes in new blocks at the chain's pace, the
+// invoice is released. The times are an hour or more apart, so the database's
+// clock need not agree with this process's.
 func TestExpiryGate_StuckWalletHeightHoldsExpiry(t *testing.T) {
 	wallet := newFakeWallet(100)
-	store, w, wantWebhooks := gatedWatcher(t, wallet, time.Nanosecond, 0)
+	store, w, wantWebhooks := gatedWatcher(t, wallet, 20*time.Minute, 0)
 	ctx := context.Background()
 	inv, err := store.Create(ctx, "order-gate-stuck", 1000, time.Hour)
 	if err != nil {
 		t.Fatalf("create invoice: %v", err)
 	}
+	// Two hours ago the wallet was at block 100, and it has not moved since. The
+	// invoice's deadline was an hour ago.
+	w.noteL1Pass(time.Now().Add(-2*time.Hour), WalletStatus{ScannedHeight: 100, Online: true}, true, "")
+	setExpiresAt(t, store, inv, time.Now().Add(-time.Hour))
+	logged := captureLog(t)
 
-	// The first pass sees height 100 move (from nothing); it counts.
 	if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
-	first := w.WalletCheckedAt(invoice.ChainL1)
-	if first.IsZero() {
-		t.Fatalf("first pass did not count")
-	}
-	// The deadline falls after that pass, so only a later pass can release it.
-	time.Sleep(2 * time.Millisecond)
-	setExpiresAt(t, store, inv, time.Now())
-	time.Sleep(2 * time.Millisecond)
-
-	// The height has not moved for longer than staleAfter: the wallet is
-	// treated as stuck and the pass does not count.
-	_, _ = w.Reconcile(ctx, wallet.lookup)
-	if got := w.WalletCheckedAt(invoice.ChainL1); !got.Equal(first) {
-		t.Fatalf("WalletCheckedAt moved to %v on a stuck wallet", got)
+	if got := w.WalletCheckedAt(invoice.ChainL1); !got.IsZero() {
+		t.Fatalf("WalletCheckedAt = %v on a stuck wallet, want zero", got)
 	}
 	mustExpire(t, w, 0)
+	if got := logged.String(); strings.Count(got, "stuck") != 2 || !strings.Contains(got, "holding 1 l1 invoice(s)") {
+		t.Errorf("the log should say once that the wallet is stuck, and the sweep that it holds the invoice because of it:\n%s", got)
+	}
 
-	// A new block: checks count again.
-	wallet.tip = 101
+	// New blocks at the chain's pace: the first pass after them starts a run of
+	// healthy passes, the next sees a new block after a pass of that run, and the
+	// one after that confirms it.
+	for _, tip := range []uint64{101, 102} {
+		wallet.tip = tip
+		if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+		mustExpire(t, w, 0)
+	}
 	if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
@@ -195,7 +202,10 @@ func TestExpiryGate_StuckWalletHeightHoldsExpiry(t *testing.T) {
 	wantWebhooks(EventInvoiceExpired)
 }
 
-func TestExpiryGate_RecoveryDelayAfterAnOutage(t *testing.T) {
+// At startup no pass counts until the wallet has looked healthy for the recovery
+// delay (TestNoteL1Pass_RecoveryDelayAtStartupAndAfterAnOutage covers an outage,
+// and the delay ending).
+func TestExpiryGate_RecoveryDelayAtStartup(t *testing.T) {
 	wallet := newFakeWallet(100)
 	store, w, wantWebhooks := gatedWatcher(t, wallet, 0, time.Hour)
 	ctx := context.Background()
