@@ -37,6 +37,13 @@ type OotlePoller struct {
 	// cache: after a restart every output is fed through again, which the ledger
 	// makes harmless.
 	applied map[string]string
+	// heldBack remembers, per output ID, the date the poll that first saw an output
+	// gave it, for an output held back because its invoice was waiting for a wallet
+	// check (errHeldForWallet). Later polls date it the same way, not as an output
+	// they have just found: on the first poll after the gateway starts, dated now,
+	// it would otherwise be re-dated the list lag before that poll by the next one,
+	// which could turn a late payment into an on-time one.
+	heldBack map[string]time.Time
 	// lastComplete is when the pass new outputs are dated by started: the last
 	// pass that listed and recorded every output and counted (see Poll), or until
 	// one has counted, the first such pass since the gateway started; zero before
@@ -56,7 +63,7 @@ func (w *Watcher) NewOotlePoller(list ListOotleOutputsFunc) *OotlePoller {
 	w.ootleView.mu.Lock()
 	w.ootleView.watched = true
 	w.ootleView.mu.Unlock()
-	return &OotlePoller{watcher: w, list: list, applied: map[string]string{}}
+	return &OotlePoller{watcher: w, list: list, applied: map[string]string{}, heldBack: map[string]time.Time{}}
 }
 
 // ootleOutputStatus maps a wallet output to the ledger's transaction status.
@@ -87,8 +94,9 @@ func ootleOutputStatus(o ootle.Output) string {
 // (neverRecordable) is the exception: it is logged for manual review and skipped,
 // and does not stop the pass counting. An output first seen after the deadline of
 // an invoice the expiry sweep is holding is not a failure either: it is left for a
-// pass after the invoice has been decided (errHeldForWallet). A failure to list
-// the wallet's outputs is returned at once.
+// pass after the invoice has been decided (errHeldForWallet), and keeps the date
+// the pass that first saw it gave it. A failure to list the wallet's outputs is
+// returned at once.
 //
 // An output this pass sees for the first time was not listed when the last
 // complete pass that counted listed the wallet's outputs, so it reached the
@@ -143,11 +151,22 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 			continue
 		}
 		walletStatus := fmt.Sprintf("ootle output %s, on chain: %t", o.Status, o.OnChain)
-		deliveries, err := p.watcher.applyChainTransaction(ctx, invoice.ChainOotle, paymentID, o.ID, ootleOutputStatus(o), walletStatus, o.Value, observedAt)
+		dated, heldBack := p.heldBack[o.ID]
+		if !heldBack {
+			dated = observedAt
+		}
+		deliveries, err := p.watcher.applyChainTransaction(ctx, invoice.ChainOotle, paymentID, o.ID, ootleOutputStatus(o), walletStatus, o.Value, dated)
 		if errors.Is(err, errHeldForWallet) {
 			// Late on an invoice expiry is holding: left (uncached) for a
 			// poll after the invoice has been decided. Not a failure, or the
-			// poll that decides it could never complete.
+			// poll that decides it could never complete. It keeps the date
+			// this poll gave it (zero: now).
+			if !heldBack {
+				if dated.IsZero() {
+					dated = time.Now()
+				}
+				p.heldBack[o.ID] = dated
+			}
 			continue
 		}
 		if err != nil && neverRecordable(err) {
@@ -158,6 +177,7 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 			// changes) and otherwise left alone.
 			log.Printf("eventwatcher: poll ootle: output %s (payment_id=%q, value %d, %s) can never be recorded and is skipped: %v — NEEDS MANUAL REVIEW", o.ID, paymentID, o.Value, walletStatus, err)
 			p.applied[o.ID] = state
+			delete(p.heldBack, o.ID)
 			continue
 		}
 		if err != nil {
@@ -168,6 +188,7 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 			continue
 		}
 		p.applied[o.ID] = state
+		delete(p.heldBack, o.ID)
 		applied++
 		p.watcher.attemptAll(ctx, deliveries)
 	}
