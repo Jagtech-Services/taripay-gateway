@@ -80,6 +80,7 @@ type Watcher struct {
 	l1View       walletView
 	ootleView    walletView
 	heldLog      heldLog
+	held         heldTxs
 
 	// worker sends the webhooks this watcher queues. By default the watcher runs
 	// it inline after each commit; WithAsyncDelivery hands sending to a worker
@@ -432,7 +433,10 @@ func (w *Watcher) applyTransaction(ctx context.Context, paymentID, txID, status 
 // It is not a failure: callers leave the transaction for a later wallet check (a
 // Reconcile pass while the invoice is open, ReconcileClosed or a live event once it
 // is closed, the next Ootle poll) and do not count it against the completeness of
-// the current one, which is what lets the invoice be decided.
+// the current one, which is what lets the invoice be decided. applyChainTransaction
+// also remembers it (Watcher.held), so that if the invoice is then expired or
+// cancelled, the transaction is recorded in the same database transaction
+// (closeInvoiceTx).
 var errHeldForWallet = errors.New("eventwatcher: invoice is waiting for a wallet check")
 
 // applyChainTransaction is applyTransaction for a payment seen on the given chain,
@@ -475,6 +479,7 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 		// pass, which runs while the invoice is open and which expiry waits for,
 		// records it dated by the wallet's record.
 		log.Printf("eventwatcher: invoice %s is past its expires_at and tx_id=%s has no date from the wallet's records yet; it is left for the next wallet check, which dates it by its block", inv.ID, txID)
+		w.held.note(paymentID, heldTx{txID: txID, txStatus: txStatus, walletStatus: status, amount: amount})
 		return nil, errHeldForWallet
 	}
 
@@ -504,9 +509,15 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 		}
 		return nil
 	}
-	commit := func() ([]*webhook.Delivery, error) {
+	// commit commits, leaving the invoice in status final. The transaction is no
+	// longer held, and once the invoice is closed nothing is held for it.
+	commit := func(final string) ([]*webhook.Delivery, error) {
 		if err := tx.Commit(ctx); err != nil {
 			return nil, fmt.Errorf("commit tx: %w", err)
+		}
+		w.held.forget(paymentID, txID)
+		if isTerminalStatus(final) {
+			w.held.forgetAll(paymentID)
 		}
 		return deliveries, nil
 	}
@@ -525,6 +536,9 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 			// invoice now would turn that payment into a late one, so nothing
 			// is recorded; the deferred Rollback undoes the ledger write.
 			log.Printf("eventwatcher: invoice %s is past its deadline and waiting for a wallet check; tx_id=%s, first seen %s (after the deadline), is left for a later wallet check, which records it once the invoice has been decided", inv.ID, txID, summary.TxFirstSeenAt.UTC().Format(time.RFC3339))
+			// Remembered, so that it is recorded together with whatever
+			// closes the invoice (closeInvoiceTx).
+			w.held.note(paymentID, heldTx{txID: txID, txStatus: txStatus, walletStatus: status, amount: amount, observedAt: observedAt})
 			return nil, errHeldForWallet
 		}
 		if err := w.invoiceStore.UpdateStatusTx(ctx, tx, inv.ID, invoice.StatusExpired, nil); err != nil {
@@ -547,7 +561,7 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 				return nil, err
 			}
 		}
-		return commit()
+		return commit(currentStatus)
 	}
 
 	newStatus, event := deriveStatus(total, inv.AmountUTari, summary.SeenCount)
@@ -560,7 +574,7 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 				return nil, err
 			}
 		}
-		return commit()
+		return commit(newStatus)
 	}
 
 	var confirmedAt *time.Time
@@ -573,7 +587,7 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 	if err := queue(newStatus, event, txID, confirmedAt); err != nil {
 		return nil, err
 	}
-	return commit()
+	return commit(newStatus)
 }
 
 // ExpireDue is the expiry sweep: it closes every open invoice that is past its
@@ -582,7 +596,9 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 //
 // Each invoice is decided under its own row lock, in its own database transaction,
 // so the sweep and a concurrent payment event for the same invoice cannot both act
-// on a stale view of it.
+// on a stale view of it. A payment the gateway saw while the invoice was held for a
+// wallet check, and so did not record then, is recorded in the same transaction
+// (closeInvoiceTx).
 func (w *Watcher) ExpireDue(ctx context.Context) (int, error) {
 	ids, err := w.invoiceStore.ListExpiryCandidates(ctx)
 	if err != nil {
@@ -595,7 +611,12 @@ func (w *Watcher) ExpireDue(ctx context.Context) (int, error) {
 		if ctx.Err() != nil {
 			return expired, ctx.Err()
 		}
-		delivery, outcome, err := w.expireOne(ctx, id)
+		deliveries, outcome, err := w.expireOne(ctx, id, true)
+		if errors.Is(err, errRecordHeld) && neverRecordable(err) {
+			// Retrying cannot help, and the invoice must not stay open for it.
+			log.Printf("eventwatcher: expire due: invoice %s: %v — expiring it without that transaction, which a later wallet check may record — NEEDS MANUAL REVIEW", id, err)
+			deliveries, outcome, err = w.expireOne(ctx, id, false)
+		}
 		if err != nil {
 			log.Printf("eventwatcher: expire due: invoice %s: %v (skipping)", id, err)
 			continue
@@ -606,9 +627,7 @@ func (w *Watcher) ExpireDue(ctx context.Context) (int, error) {
 		case expireHeld:
 			held[outcome.chain]++
 		}
-		if delivery != nil {
-			w.attemptAll(ctx, []*webhook.Delivery{delivery})
-		}
+		w.attemptAll(ctx, deliveries)
 	}
 	w.logHeld(held)
 	return expired, nil
@@ -628,7 +647,10 @@ type expireOutcome struct {
 	chain  string
 }
 
-func (w *Watcher) expireOne(ctx context.Context, id uuid.UUID) (*webhook.Delivery, expireOutcome, error) {
+// expireOne expires one invoice if it is due. withHeld records the transactions
+// held for it (closeInvoiceTx); ExpireDue turns it off only for a held transaction
+// the ledger can never record.
+func (w *Watcher) expireOne(ctx context.Context, id uuid.UUID, withHeld bool) ([]*webhook.Delivery, expireOutcome, error) {
 	tx, err := w.invoiceStore.Pool().Begin(ctx)
 	if err != nil {
 		return nil, expireOutcome{}, fmt.Errorf("begin tx: %w", err)
@@ -657,17 +679,78 @@ func (w *Watcher) expireOne(ctx context.Context, id uuid.UUID) (*webhook.Deliver
 		return nil, expireOutcome{result: expireHeld, chain: inv.Chain}, nil
 	}
 
-	if err := w.invoiceStore.UpdateStatusTx(ctx, tx, inv.ID, invoice.StatusExpired, nil); err != nil {
-		return nil, expireOutcome{}, fmt.Errorf("update status to %q: %w", invoice.StatusExpired, err)
+	var held []heldTx
+	if withHeld {
+		held = w.held.list(inv.PaymentID)
 	}
-	delivery, err := w.queueWebhook(ctx, tx, inv, invoice.StatusExpired, EventInvoiceExpired, "", inv.AmountReceivedUTari, nil)
+	deliveries, err := w.closeInvoiceTx(ctx, tx, inv, invoice.StatusExpired, EventInvoiceExpired, held)
 	if err != nil {
 		return nil, expireOutcome{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, expireOutcome{}, fmt.Errorf("commit tx: %w", err)
 	}
-	return delivery, expireOutcome{result: expireDone, chain: inv.Chain}, nil
+	w.held.forgetAll(inv.PaymentID)
+	return deliveries, expireOutcome{result: expireDone, chain: inv.Chain}, nil
+}
+
+// errRecordHeld wraps a failure to record a held transaction in closeInvoiceTx.
+var errRecordHeld = errors.New("eventwatcher: record a transaction held for a wallet check")
+
+// closeInvoiceTx closes inv, locked in tx, as status (expired or cancelled) and
+// queues event for it. First it records held, the transactions applyChainTransaction
+// left for a later wallet check while the invoice was held (errHeldForWallet): the
+// gateway has seen them, so the invoice must show them, in amount_seen_utari or
+// amount_received_utari, from the moment it is closed. Otherwise a store reading
+// the closed invoice would see nothing received or seen and bill the order again,
+// and the payment would only be recorded by the next closed-invoice look-back
+// (ReconcileClosed, every 30 minutes) or a later wallet event. Each is recorded as
+// that call would have recorded it on a closed invoice: its amount and date as
+// held, a confirmed one reported as "payment.late" after event, which carries the
+// received total. A held transaction that is not confirmed yet is settled later by
+// ConfirmDue (layer 1) or the next Ootle poll, like any payment on a closed
+// invoice. A failure to record one wraps errRecordHeld; the caller rolls back.
+func (w *Watcher) closeInvoiceTx(ctx context.Context, tx pgx.Tx, inv *invoice.Invoice, status, event string, held []heldTx) ([]*webhook.Delivery, error) {
+	if err := w.invoiceStore.UpdateStatusTx(ctx, tx, inv.ID, status, nil); err != nil {
+		return nil, fmt.Errorf("update status to %q: %w", status, err)
+	}
+	received := inv.AmountReceivedUTari
+	var late []heldTx
+	for _, h := range held {
+		total, alreadyConfirmed, err := w.invoiceStore.RecordTransactionTx(ctx, tx, inv.ID, h.txID, h.amount, h.txStatus, h.walletStatus, h.observedAt)
+		if err != nil {
+			return nil, fmt.Errorf("%w: tx_id=%s (%d utari, %s): %w", errRecordHeld, h.txID, h.amount, h.walletStatus, err)
+		}
+		received = total
+		if h.txStatus == invoice.StatusConfirmed && !alreadyConfirmed {
+			late = append(late, h)
+		}
+	}
+	if len(held) > 0 {
+		log.Printf("eventwatcher: invoice %s (payment_id=%s, order_ref=%s) closed as %q with %d transaction(s) held for a wallet check recorded on it (received total now %d/%d utari)", inv.ID, inv.PaymentID, inv.OrderRef, status, len(held), received, inv.AmountUTari)
+	}
+
+	var deliveries []*webhook.Delivery
+	queue := func(event, txID string) error {
+		delivery, err := w.queueWebhook(ctx, tx, inv, status, event, txID, received, nil)
+		if err != nil {
+			return err
+		}
+		if delivery != nil {
+			deliveries = append(deliveries, delivery)
+		}
+		return nil
+	}
+	if err := queue(event, ""); err != nil {
+		return nil, err
+	}
+	for _, h := range late {
+		log.Printf("eventwatcher: PAYMENT ON CLOSED INVOICE: invoice %s (payment_id=%s, order_ref=%s, status=%q) received a confirmed transaction (tx_id=%s, %d utari; received total now %d/%d utari) — recorded, status unchanged, firing %s", inv.ID, inv.PaymentID, inv.OrderRef, status, h.txID, h.amount, received, inv.AmountUTari, EventPaymentLate)
+		if err := queue(EventPaymentLate, h.txID); err != nil {
+			return nil, err
+		}
+	}
+	return deliveries, nil
 }
 
 // GetCompletedByPaymentIDFunc matches walletGRPC.GetCompletedTransactionsByPaymentID's
@@ -819,45 +902,60 @@ var ErrNotCancellable = errors.New("eventwatcher: invoice cannot be cancelled")
 // nothing, so the call is safe to retry.
 //
 // A customer can still pay the address of a cancelled invoice. Such a payment is
-// recorded and reported as "payment.late"; it never reopens the invoice.
+// recorded and reported as "payment.late"; it never reopens the invoice. One the
+// gateway has already seen but held for a wallet check (a payment first seen after
+// the deadline of an invoice expiry is holding) is recorded with the cancel
+// (closeInvoiceTx), so the cancelled invoice shows it.
 //
 // The decision is made under the invoice's row lock, in one database transaction
-// with the status change and the webhook row, like every other status change.
+// with the status change and the webhook rows, like every other status change.
 func (w *Watcher) Cancel(ctx context.Context, id uuid.UUID) (*invoice.Invoice, error) {
+	inv, deliveries, err := w.cancelOne(ctx, id, true)
+	if errors.Is(err, errRecordHeld) && neverRecordable(err) {
+		log.Printf("eventwatcher: cancel: invoice %s: %v — cancelling it without that transaction, which a later wallet check may record — NEEDS MANUAL REVIEW", id, err)
+		inv, deliveries, err = w.cancelOne(ctx, id, false)
+	}
+	if err != nil {
+		return inv, err
+	}
+	w.attemptAll(ctx, deliveries)
+	return inv, nil
+}
+
+// cancelOne is Cancel's database transaction; withHeld is expireOne's.
+func (w *Watcher) cancelOne(ctx context.Context, id uuid.UUID, withHeld bool) (*invoice.Invoice, []*webhook.Delivery, error) {
 	tx, err := w.invoiceStore.Pool().Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("eventwatcher: cancel: begin tx: %w", err)
+		return nil, nil, fmt.Errorf("eventwatcher: cancel: begin tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	inv, err := w.invoiceStore.GetByIDForUpdateTx(ctx, tx, id)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	switch inv.Status {
 	case invoice.StatusCancelled:
-		return inv, nil
+		return inv, nil, nil
 	case invoice.StatusPending:
 	default:
-		return inv, fmt.Errorf("%w: invoice %s is %q", ErrNotCancellable, inv.ID, inv.Status)
+		return inv, nil, fmt.Errorf("%w: invoice %s is %q", ErrNotCancellable, inv.ID, inv.Status)
 	}
 
-	if err := w.invoiceStore.UpdateStatusTx(ctx, tx, inv.ID, invoice.StatusCancelled, nil); err != nil {
-		return nil, fmt.Errorf("eventwatcher: cancel: update status: %w", err)
+	var held []heldTx
+	if withHeld {
+		held = w.held.list(inv.PaymentID)
 	}
-	delivery, err := w.queueWebhook(ctx, tx, inv, invoice.StatusCancelled, EventInvoiceCancelled, "", inv.AmountReceivedUTari, nil)
+	deliveries, err := w.closeInvoiceTx(ctx, tx, inv, invoice.StatusCancelled, EventInvoiceCancelled, held)
 	if err != nil {
-		return nil, fmt.Errorf("eventwatcher: cancel: %w", err)
+		return nil, nil, fmt.Errorf("eventwatcher: cancel: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("eventwatcher: cancel: commit tx: %w", err)
+		return nil, nil, fmt.Errorf("eventwatcher: cancel: commit tx: %w", err)
 	}
+	w.held.forgetAll(inv.PaymentID)
 	inv.Status = invoice.StatusCancelled
-
-	if delivery != nil {
-		w.attemptAll(ctx, []*webhook.Delivery{delivery})
-	}
-	return inv, nil
+	return inv, deliveries, nil
 }
 
 // transactionInfoObservedAt is when a transaction found in wallet history should be
