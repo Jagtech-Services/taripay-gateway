@@ -36,7 +36,14 @@ type heldTxs struct {
 
 // note remembers h as held for paymentID. A dated entry keeps its date if h is
 // undated (a live event the wallet's records could not date).
-func (h *heldTxs) note(paymentID string, tx heldTx) {
+//
+// It reports whether this is news: the transaction was not held already, or its
+// ledger status, amount or date changed. A wallet check holds the same transaction
+// again on every pass while its invoice is held (every two minutes on layer 1,
+// every poll on Ootle), so the caller logs it only when note says so. The wallet's
+// status text is not compared: it carries the confirmation count, which changes
+// with every block.
+func (h *heldTxs) note(paymentID string, tx heldTx) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.byPayment == nil {
@@ -47,10 +54,12 @@ func (h *heldTxs) note(paymentID string, tx heldTx) {
 		txs = map[string]heldTx{}
 		h.byPayment[paymentID] = txs
 	}
-	if prev, ok := txs[tx.txID]; ok && tx.observedAt.IsZero() {
+	prev, held := txs[tx.txID]
+	if held && tx.observedAt.IsZero() {
 		tx.observedAt = prev.observedAt
 	}
 	txs[tx.txID] = tx
+	return !held || prev.txStatus != tx.txStatus || prev.amount != tx.amount || !prev.observedAt.Equal(tx.observedAt)
 }
 
 // forget drops one transaction, once it has been recorded.
