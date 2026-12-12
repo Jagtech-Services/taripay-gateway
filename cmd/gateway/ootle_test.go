@@ -237,8 +237,8 @@ func TestPostInvoice_OotleNotEnabled(t *testing.T) {
 	}
 }
 
-// The health probe fails when the wallet daemon does not answer, and when the
-// account it serves is no longer the one the gateway started with.
+// The account check before each poll fails when the wallet daemon does not answer,
+// and when the account it serves is no longer the one the gateway started with.
 func TestOotleWallet_Check(t *testing.T) {
 	client := &fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}
 	w := newOotleWallet(client, testOotleNetwork, "merchant", ootle.NativeTariResourceAddress)

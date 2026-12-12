@@ -344,24 +344,6 @@ func main() {
 	}
 
 	invoiceStore := invoice.NewStore(database.Pool, resolveAddress)
-
-	// Ootle (layer 2) invoices are optional: without a wallet daemon URL they are
-	// simply not offered, and a layer-1-only deployment behaves as before.
-	var ootleWallet *ootleWallet
-	if cfg.OotleWalletdURL == "" {
-		log.Printf("gateway: ootle invoices disabled (%s is not set)", "TARIPAY_OOTLE_WALLETD_URL")
-	} else {
-		ootleWallet = newOotleWallet(ootle.NewClient(cfg.OotleWalletdURL, cfg.OotleWalletdAPIKey), cfg.Network, cfg.OotleAccount, cfg.OotleResourceAddress)
-		checkCtx, cancelCheck := context.WithTimeout(ctx, ootleCallTimeout)
-		if acct, err := ootleWallet.account(checkCtx); errors.Is(err, config.ErrWrongNetwork) {
-			log.Fatalf("gateway: %v", err)
-		} else if err != nil {
-			log.Printf("gateway: WARNING: ootle wallet daemon not reachable yet, ootle invoices will fail until it is: %v", err)
-		} else {
-			log.Printf("gateway: ootle invoices enabled: network %s, account %s, address %s, resource %s", cfg.Network, acct.ComponentAddress, acct.Address, cfg.OotleResourceAddress)
-		}
-		cancelCheck()
-	}
 	webhookStore := webhook.NewStore(database.Pool)
 	sender := webhook.NewSender(cfg.WebhookHMACSecret)
 
@@ -398,26 +380,21 @@ func main() {
 	go runPeriodicCheck(ctx, lookBack, closedLookbackInterval)
 	log.Printf("gateway: layer-1 payments are confirmed at %d confirmation(s)", cfg.ConfirmationDepth)
 
-	// Ootle payments are found by polling the wallet daemon. While polls are not
+	// Ootle (layer 2) invoices are optional: without a wallet daemon URL they are
+	// simply not offered, and a layer-1-only deployment behaves as before. Ootle
+	// payments are found by polling the wallet daemon. While polls are not
 	// completing, Ootle invoices are neither issued (the gateway could not see
-	// them paid) nor expired, and GET /health reports the daemon as unavailable.
+	// them paid) nor expired, and GET /health reports the daemon as unavailable
+	// (startOotle).
 	var ootleHealth ootleHealthFunc
-	if ootleWallet != nil {
-		pollInterval := time.Duration(cfg.OotlePollSeconds) * time.Second
-		poller := watcher.NewOotlePoller(ootleWallet.listOutputs)
-		go runOotlePollLoop(ctx, func(ctx context.Context) (int, error) {
-			if err := ootleWallet.check(ctx); err != nil {
-				return 0, fmt.Errorf("ootle wallet daemon check: %w", err)
-			}
-			return poller.Poll(ctx)
-		}, pollInterval)
-		ootleHealth = ootlePollHealth(watcher, pollInterval, time.Now)
-		invoiceStore.WithChainResolver(invoice.ChainOotle, func(paymentID string) (string, error) {
-			if err := ootleHealth(context.Background()); err != nil {
-				return "", err
-			}
-			return ootleWallet.invoiceAddress(paymentID)
-		})
+	if cfg.OotleWalletdURL == "" {
+		log.Printf("gateway: ootle invoices disabled (%s is not set)", "TARIPAY_OOTLE_WALLETD_URL")
+	} else {
+		client := ootle.NewClient(cfg.OotleWalletdURL, cfg.OotleWalletdAPIKey)
+		ootleHealth, err = startOotle(ctx, client, cfg, time.Duration(cfg.OotlePollSeconds)*time.Second, invoiceStore, watcher)
+		if err != nil {
+			log.Fatalf("gateway: %v", err)
+		}
 	}
 
 	go runTTLSweepLoop(ctx, watcher.ExpireDue, ttlSweepTickerInterval)

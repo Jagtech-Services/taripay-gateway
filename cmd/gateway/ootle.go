@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/config"
+	"github.com/Jagtech-Services/taripay-gateway/internal/eventwatcher"
+	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
 	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 )
 
@@ -70,10 +74,10 @@ func (o *ootleWallet) account(ctx context.Context) (ootle.Account, error) {
 	return acct, nil
 }
 
-// check is the health probe for the Ootle wallet daemon: it must answer, and the
-// account it serves under the configured name must still be the one invoices were
-// issued for. A different account there means payments to existing invoices go to
-// a wallet this gateway is no longer watching.
+// check runs before every poll (pollOutputs): the wallet daemon must answer, and
+// the account it serves under the configured name must still be the one invoices
+// were issued for. A different account there means payments to existing invoices
+// go to a wallet this gateway is no longer watching, so the poll must not count.
 func (o *ootleWallet) check(ctx context.Context) error {
 	acct, err := o.client.GetAccount(ctx, o.accountName)
 	if err != nil {
@@ -105,12 +109,64 @@ func (o *ootleWallet) invoiceAddress(paymentID string) (string, error) {
 	return tagged.String(), nil
 }
 
-// listOutputs is the eventwatcher.ListOotleOutputsFunc: everything the account has
-// received in the configured resource.
+// listOutputs returns everything the account has received in the configured
+// resource.
 func (o *ootleWallet) listOutputs(ctx context.Context) ([]ootle.Output, error) {
 	acct, err := o.account(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return o.client.ListOutputs(ctx, o.resourceAddress, acct.ComponentAddress)
+}
+
+// pollOutputs is the eventwatcher.ListOotleOutputsFunc the poller runs: check, then
+// listOutputs. A failed check is a failed list, so the poll does not count as a
+// look at the wallet (the expiry sweep holds Ootle invoices, GET /health and
+// invoice creation see the poller go stale) and the poller knows the daemon did
+// not answer.
+func (o *ootleWallet) pollOutputs(ctx context.Context) ([]ootle.Output, error) {
+	if err := o.check(ctx); err != nil {
+		return nil, fmt.Errorf("ootle wallet daemon check: %w", err)
+	}
+	return o.listOutputs(ctx)
+}
+
+// guardOotleResolver is the invoice.ResolveAddressFunc for Ootle invoices: it hands
+// out an address only while health (ootlePollHealth) reports a recent complete
+// poll, so no customer is given an address the gateway could not see paid.
+func guardOotleResolver(health ootleHealthFunc, resolve invoice.ResolveAddressFunc) invoice.ResolveAddressFunc {
+	return func(paymentID string) (string, error) {
+		if err := health(context.Background()); err != nil {
+			return "", err
+		}
+		return resolve(paymentID)
+	}
+}
+
+// startOotle turns Ootle (layer 2) invoices on, against the wallet daemon client
+// talks to. It looks the receiving account up once, so the log says which account
+// and address payments go to; a daemon whose account is on another network than
+// cfg.Network is an error, which stops the gateway. A daemon that is not up yet is
+// only logged. It then polls the daemon for payments every pollInterval until ctx
+// ends, lets store issue Ootle invoices only while polls are completing, and
+// returns the check GET /health reports as ootle_connected.
+func startOotle(ctx context.Context, client ootleWalletClient, cfg *config.Config, pollInterval time.Duration, store *invoice.Store, watcher *eventwatcher.Watcher) (ootleHealthFunc, error) {
+	wallet := newOotleWallet(client, cfg.Network, cfg.OotleAccount, cfg.OotleResourceAddress)
+	checkCtx, cancel := context.WithTimeout(ctx, ootleCallTimeout)
+	acct, err := wallet.account(checkCtx)
+	cancel()
+	switch {
+	case errors.Is(err, config.ErrWrongNetwork):
+		return nil, err
+	case err != nil:
+		log.Printf("gateway: WARNING: ootle wallet daemon not reachable yet, ootle invoices will fail until it is: %v", err)
+	default:
+		log.Printf("gateway: ootle invoices enabled: network %s, account %s, address %s, resource %s", cfg.Network, acct.ComponentAddress, acct.Address, cfg.OotleResourceAddress)
+	}
+
+	poller := watcher.NewOotlePoller(wallet.pollOutputs)
+	go runOotlePollLoop(ctx, poller.Poll, pollInterval)
+	health := ootlePollHealth(watcher, pollInterval, time.Now)
+	store.WithChainResolver(invoice.ChainOotle, guardOotleResolver(health, wallet.invoiceAddress))
+	return health, nil
 }
