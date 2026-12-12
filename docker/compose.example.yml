@@ -218,9 +218,13 @@ services:
   # is on another network, and stops at startup if it finds one.
   #
   # No "ports:" on purpose. Only the gateway shares the "ootle" network with
-  # it. Keep OOTLE_WALLETD_AUTHENTICATION at "webauthn" (the default) and give
-  # the gateway a read-only API key. With "none", anything that can reach the
-  # port can spend the wallet.
+  # it: attach nothing else. The daemon serves plain HTTP and the gateway
+  # believes whatever answers as "walletd", so another container on that
+  # network could read the gateway's API key, or answer in the daemon's place
+  # and have the gateway confirm invoices that were never paid. Keep
+  # OOTLE_WALLETD_AUTHENTICATION at "webauthn" (the default) and give the
+  # gateway a read-only API key. With "none", anything that can reach the port
+  # can spend the wallet.
   # ---------------------------------------------------------------------------
   # walletd:
   #   image: ghcr.io/tari-project/ootle-walletd:development
