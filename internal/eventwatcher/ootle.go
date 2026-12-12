@@ -2,6 +2,7 @@ package eventwatcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -72,7 +73,9 @@ func ootleOutputStatus(o ootle.Output) string {
 // output is logged and retried on the next pass; the pass then returns an error
 // after trying every output, and does not count as a complete look at the wallet
 // for the expiry sweep (see walletcheck.go). A failure to list the wallet's
-// outputs is returned at once.
+// outputs is returned at once. An output first seen after the deadline of an
+// invoice the expiry sweep is holding is not a failure: it is left for a pass
+// after the invoice has been decided (errHeldForWallet).
 //
 // An output this pass sees for the first time was not in the wallet when the last
 // complete pass listed its outputs, so it arrived after that pass started. It is
@@ -106,6 +109,12 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 		}
 		walletStatus := fmt.Sprintf("ootle output %s, on chain: %t", o.Status, o.OnChain)
 		deliveries, err := p.watcher.applyChainTransaction(ctx, invoice.ChainOotle, paymentID, o.ID, ootleOutputStatus(o), walletStatus, o.Value, observedAt)
+		if errors.Is(err, errHeldForWallet) {
+			// Late on an invoice expiry is holding: left (uncached) for a
+			// poll after the invoice has been decided. Not a failure, or the
+			// poll that decides it could never complete.
+			continue
+		}
 		if err != nil {
 			failed++
 			log.Printf("eventwatcher: poll ootle: apply output %s (payment_id=%q): %v (will retry next pass)", o.ID, paymentID, err)

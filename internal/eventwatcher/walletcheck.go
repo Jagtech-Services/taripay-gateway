@@ -28,6 +28,10 @@ import (
 // gateway starts, passes count again only once the wallet has looked healthy for
 // a recovery period, which gives a wallet that is catching up on missed blocks
 // time to find payments in them.
+//
+// Nothing else closes a held invoice either: a transaction first seen after its
+// deadline (which would otherwise close it as late) is not recorded until the
+// invoice has been decided (errHeldForWallet in applyChainTransaction).
 
 // The three defaults below are PROVISIONAL choices for the project owner, not
 // settled policy; they only decide how long after its deadline an unpaid invoice

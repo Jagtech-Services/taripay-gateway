@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -101,10 +102,13 @@ func (w *Watcher) depthStatus(walletStatus string, minedHeight, tip uint64) (txS
 // ledger status has already been decided. It reports whether the transaction was
 // recorded; on an error nothing was (applyChainTransaction rolls back), and the
 // next Reconcile or ConfirmDue pass reads the transaction from the wallet again.
+// errHeldForWallet is passed on unlogged (applyChainTransaction logs it).
 func (w *Watcher) handleMappedTransaction(ctx context.Context, paymentID, txID, txStatus, walletStatus string, amount uint64, observedAt time.Time) error {
 	deliveries, err := w.applyChainTransaction(ctx, invoice.ChainL1, paymentID, txID, txStatus, walletStatus, amount, observedAt)
 	if err != nil {
-		log.Printf("eventwatcher: apply transaction (payment_id=%q, tx_id=%s, status=%q): %v (will retry on the next wallet check)", paymentID, txID, walletStatus, err)
+		if !errors.Is(err, errHeldForWallet) {
+			log.Printf("eventwatcher: apply transaction (payment_id=%q, tx_id=%s, status=%q): %v (will retry on the next wallet check)", paymentID, txID, walletStatus, err)
+		}
 		return err
 	}
 	w.attemptAll(ctx, deliveries)
@@ -156,8 +160,10 @@ func (w *Watcher) walletTransactionStatus(txn *tari_generated.TransactionInfo, t
 
 // applyWalletTransaction applies one transaction record read from the wallet, with
 // the confirmation depth applied against tip. It reports whether the transaction
-// was recorded: false with a nil error for a status the gateway does not
-// recognise (logged), false with an error when the database write failed.
+// was dealt with: recorded, or left for a later wallet check because its invoice
+// is waiting for one (errHeldForWallet, which is not an error here). It returns
+// false with a nil error for a status the gateway does not recognise (logged), and
+// false with an error when the database write failed.
 func (w *Watcher) applyWalletTransaction(ctx context.Context, paymentID string, txn *tari_generated.TransactionInfo, tip uint64) (bool, error) {
 	txID := strconv.FormatUint(txn.TxId, 10)
 	txStatus, recorded := w.walletTransactionStatus(txn, tip)
@@ -165,45 +171,79 @@ func (w *Watcher) applyWalletTransaction(ctx context.Context, paymentID string, 
 		log.Printf("eventwatcher: unrecognised wallet status %q (payment_id=%q, tx_id=%s) — ignoring", transactionInfoStatusText(txn.Status), paymentID, txID)
 		return false, nil
 	}
-	if err := w.handleMappedTransaction(ctx, paymentID, txID, txStatus, recorded, txn.Amount, transactionInfoObservedAt(txn, time.Now())); err != nil {
+	err := w.handleMappedTransaction(ctx, paymentID, txID, txStatus, recorded, txn.Amount, transactionInfoObservedAt(txn, time.Now()))
+	switch {
+	case errors.Is(err, errHeldForWallet):
+		return true, nil
+	case err != nil:
 		return false, err
 	}
 	return true, nil
 }
 
-// applyPaymentHistory applies every inbound transaction the wallet holds for a
-// payment ID and reports the IDs of the transactions it recorded. The error is
-// the lookup's, or the first failure to record a transaction (the others are
-// still attempted); either way a later pass reads the history again.
+// applyPaymentHistory looks up every transaction the wallet holds for a payment ID
+// and applies them (applyWalletTransactions). The error is the lookup's, with a
+// nil map, or applyWalletTransactions'; either way a later pass reads the history
+// again.
 func (w *Watcher) applyPaymentHistory(ctx context.Context, paymentID string, lookup GetCompletedByPaymentIDFunc, tip uint64) (map[string]bool, error) {
 	txns, err := lookup(paymentID)
 	if err != nil {
 		return nil, err
 	}
-	applied := make(map[string]bool, len(txns))
-	var firstErr error
+	return w.applyWalletTransactions(ctx, paymentID, txns, tip)
+}
+
+// applyWalletTransactions applies the inbound transactions among txns (outbound
+// ones are this wallet's own sends), oldest first, and reports the IDs of the ones
+// it dealt with (see applyWalletTransaction). The error is the first failure to
+// record one; the others are still attempted.
+//
+// The wallet returns a payment's transactions in no guaranteed order (its
+// payment-ID query has no ORDER BY). Applied as returned, a late payment could
+// close the invoice before an on-time one in the same history was recorded, and
+// the on-time one would then be reported late. Oldest first, every on-time
+// payment is in the ledger before a late one is judged.
+func (w *Watcher) applyWalletTransactions(ctx context.Context, paymentID string, txns []*tari_generated.TransactionInfo, tip uint64) (map[string]bool, error) {
+	inbound := make([]*tari_generated.TransactionInfo, 0, len(txns))
 	for _, txn := range txns {
-		if txn == nil || !transactionInfoIsInbound(txn) {
-			// Outbound transactions are this wallet's own sends.
-			continue
+		if txn != nil && transactionInfoIsInbound(txn) {
+			inbound = append(inbound, txn)
 		}
+	}
+	now := time.Now()
+	sort.SliceStable(inbound, func(i, j int) bool {
+		return transactionInfoObservedAt(inbound[i], now).Before(transactionInfoObservedAt(inbound[j], now))
+	})
+
+	handled := make(map[string]bool, len(inbound))
+	var firstErr error
+	for _, txn := range inbound {
 		ok, err := w.applyWalletTransaction(ctx, paymentID, txn, tip)
 		if err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("record tx_id=%d: %w", txn.TxId, err)
 		}
 		if ok {
-			applied[strconv.FormatUint(txn.TxId, 10)] = true
+			handled[strconv.FormatUint(txn.TxId, 10)] = true
 		}
 	}
-	return applied, firstErr
+	return handled, firstErr
 }
 
 // handleGatedEvent handles a live event while depth gating is on. The event only
 // says that something changed: it carries no mined height, so the payment's
-// transactions are read back from the wallet and judged by depth. If the wallet's
-// records do not (yet) include the event's transaction, or it could not be
-// recorded from them, it is recorded as seen and ConfirmDue settles it later. If
-// even that fails (the database is down), the next Reconcile pass finds it.
+// transactions are read back from the wallet and judged by depth.
+//
+// If the event's transaction could not be recorded from the wallet's records
+// (they do not hold it yet, its status there is not one the gateway knows, or
+// writing it failed), it is recorded as seen from the event, and ConfirmDue
+// settles it later. It is dated by the wallet's record when there is one, and
+// otherwise now. A transaction dated now is after the deadline of an overdue
+// invoice, so while expiry is holding that invoice for a wallet check it is not
+// recorded at all (errHeldForWallet): the next Reconcile pass, which expiry
+// waits for, records it with the wallet's own date. The date is set once, so
+// recording it now could make a payment mined before the deadline late for
+// good. If recording fails (the database is down), the next Reconcile pass
+// finds it too.
 func (w *Watcher) handleGatedEvent(ctx context.Context, paymentID, txID, walletStatus string, amount uint64) {
 	txStatus := mapStatus(walletStatus)
 	if txStatus == "" || txStatus == invoice.StatusRejected || paymentID == "" || w.lookup == nil {
@@ -215,13 +255,24 @@ func (w *Watcher) handleGatedEvent(ctx context.Context, paymentID, txID, walletS
 	if err != nil {
 		log.Printf("eventwatcher: %v (holding tx_id=%s as seen)", err, txID)
 	}
-	applied, err := w.applyPaymentHistory(ctx, paymentID, w.lookup, tip)
+	txns, err := w.lookup(paymentID)
 	if err != nil {
-		log.Printf("eventwatcher: look up transactions for payment_id %q: %v (holding tx_id=%s as seen)", paymentID, err, txID)
+		log.Printf("eventwatcher: look up transactions for payment_id %q: %v (falling back to the event for tx_id=%s)", paymentID, err, txID)
 	}
-	if !applied[txID] {
-		_ = w.handleMappedTransaction(ctx, paymentID, txID, invoice.StatusSeen, walletStatus, amount, time.Time{})
+	handled, err := w.applyWalletTransactions(ctx, paymentID, txns, tip)
+	if err != nil {
+		log.Printf("eventwatcher: payment_id %q: %v (falling back to the event for tx_id=%s)", paymentID, err, txID)
 	}
+	if handled[txID] {
+		return
+	}
+	var observedAt time.Time // now, unless the wallet's history dates it
+	for _, txn := range txns {
+		if txn != nil && transactionInfoIsInbound(txn) && strconv.FormatUint(txn.TxId, 10) == txID {
+			observedAt = transactionInfoObservedAt(txn, time.Now())
+		}
+	}
+	_ = w.handleMappedTransaction(ctx, paymentID, txID, invoice.StatusSeen, walletStatus, amount, observedAt)
 }
 
 // ConfirmDue re-checks every layer-1 payment that has been seen but not yet

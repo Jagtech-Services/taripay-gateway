@@ -467,3 +467,295 @@ func setExpiresAt(t *testing.T, store *invoice.Store, inv *invoice.Invoice, at t
 		t.Fatalf("set expires_at: %v", err)
 	}
 }
+
+// heldOverdueInvoice creates an invoice whose deadline passed while the wallet
+// could not be reached, so expiry is holding it for a wallet check, and brings the
+// wallet back.
+func heldOverdueInvoice(t *testing.T, store *invoice.Store, w *Watcher, wallet *fakeWallet, orderRef string) *invoice.Invoice {
+	t.Helper()
+	ctx := context.Background()
+	inv, err := store.Create(ctx, orderRef, 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	makeOverdue(t, store, inv)
+	wallet.statusErr = errors.New("connection refused")
+	wallet.lookupErr = errors.New("connection refused")
+	if _, err := w.Reconcile(ctx, wallet.lookup); err == nil {
+		t.Fatalf("Reconcile() with the wallet down: error = nil, want an incomplete pass")
+	}
+	mustExpire(t, w, 0)
+	wallet.statusErr, wallet.lookupErr = nil, nil
+	return inv
+}
+
+// failNextLedgerInsert makes the next insert into the ledger fail once, as a brief
+// database fault would. The count is kept in a sequence, which the failed
+// transaction's rollback does not undo.
+func failNextLedgerInsert(t *testing.T, store *invoice.Store) {
+	t.Helper()
+	ctx := context.Background()
+	pool := store.Pool()
+	for _, q := range []string{
+		`DROP SEQUENCE IF EXISTS test_fail_once_seq`,
+		`CREATE SEQUENCE test_fail_once_seq`,
+		`CREATE OR REPLACE FUNCTION test_fail_once() RETURNS trigger LANGUAGE plpgsql AS $$
+		 BEGIN
+		   IF nextval('test_fail_once_seq') = 1 THEN
+		     RAISE EXCEPTION 'test: transient ledger failure';
+		   END IF;
+		   RETURN NEW;
+		 END $$`,
+		`CREATE TRIGGER test_fail_once BEFORE INSERT ON invoice_transactions FOR EACH ROW EXECUTE FUNCTION test_fail_once()`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = pool.Exec(ctx, `DROP TRIGGER IF EXISTS test_fail_once ON invoice_transactions`)
+		_, _ = pool.Exec(ctx, `DROP FUNCTION IF EXISTS test_fail_once()`)
+		_, _ = pool.Exec(ctx, `DROP SEQUENCE IF EXISTS test_fail_once_seq`)
+	})
+}
+
+// firstSeenAt returns the ledger's first_seen_at for one of inv's transactions.
+func firstSeenAt(t *testing.T, store *invoice.Store, inv *invoice.Invoice, txID string) time.Time {
+	t.Helper()
+	var at time.Time
+	if err := store.Pool().QueryRow(context.Background(), `SELECT first_seen_at FROM invoice_transactions WHERE invoice_id = $1 AND tx_id = $2`, inv.ID, txID).Scan(&at); err != nil {
+		t.Fatalf("ledger row for tx_id=%s: %v", txID, err)
+	}
+	return at
+}
+
+// A live event for a payment mined before the deadline arrives after the deadline,
+// and the gateway cannot read the payment's date from the wallet at that moment
+// (the lookup fails, or recording the wallet's record fails). The payment must not
+// be dated "now" and so made late: it is dated by the wallet's record (straight
+// away when the event's lookup returned it, otherwise by the next wallet check,
+// which expiry waits for), and it settles as paid.
+func TestExpiryGate_LiveEventFallbackDoesNotMakeAnOnTimePaymentLate(t *testing.T) {
+	lookupFails := func(_ *testing.T, _ *invoice.Store, wallet *fakeWallet) func() {
+		wallet.lookupErr = errors.New("rpc error: code = DeadlineExceeded desc = context deadline exceeded")
+		return func() { wallet.lookupErr = nil }
+	}
+	insertFailsOnce := func(t *testing.T, store *invoice.Store, _ *fakeWallet) func() {
+		failNextLedgerInsert(t, store)
+		return func() {}
+	}
+	for _, tc := range []struct {
+		name string
+		// held: expiry is holding the invoice because the wallet was down at
+		// the deadline. margin: it is holding it because the deadline is more
+		// recent than the check margin, with the wallet healthy throughout.
+		// checked: a complete check after the deadline found nothing, so it is
+		// not holding it at all.
+		state  string
+		margin time.Duration
+		fail   func(*testing.T, *invoice.Store, *fakeWallet) (restore func())
+	}{
+		{"lookup fails", "held", 0, lookupFails},
+		{"ledger insert fails once", "held", 0, insertFailsOnce},
+		{"lookup fails inside the check margin", "margin", 5 * time.Minute, lookupFails},
+		{"ledger insert fails once after a complete check", "checked", 0, insertFailsOnce},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wallet := newFakeWallet(100)
+			invoiceStore, webhookStore := setupStores(t)
+			w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil).
+				WithSettleGrace(time.Hour).
+				WithConfirmationDepth(10, wallet.tipHeight, wallet.lookup).
+				WithExpiryGate(wallet.status, tc.margin, 0, 0)
+			ctx := context.Background()
+			var inv *invoice.Invoice
+			if tc.state == "held" {
+				inv = heldOverdueInvoice(t, invoiceStore, w, wallet, "order-fallback-held")
+			} else {
+				var err error
+				if inv, err = invoiceStore.Create(ctx, "order-fallback-"+tc.state, 1000, time.Hour); err != nil {
+					t.Fatalf("create invoice: %v", err)
+				}
+				makeOverdue(t, invoiceStore, inv)
+				if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+					t.Fatalf("Reconcile() error = %v", err)
+				}
+				if held := w.heldForWallet(invoice.ChainL1, mustInvoice(t, invoiceStore, inv.ID).ExpiresAt); held != (tc.state == "margin") {
+					t.Fatalf("heldForWallet = %t in state %q", held, tc.state)
+				}
+			}
+
+			// Mined five minutes ago (four before the deadline), 2 of 10
+			// confirmations.
+			txn := minedTxn(oneSidedUnconfirmed, 7, 1000, 99)
+			txn.Timestamp = uint64(time.Now().Add(-5 * time.Minute).Unix())
+			wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{txn}
+
+			restore := tc.fail(t, invoiceStore, wallet)
+			w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Unconfirmed", "7", 1000))
+			restore()
+			if got := mustInvoice(t, invoiceStore, inv.ID); got.Status == invoice.StatusExpired {
+				t.Fatalf("status %q right after the event: an on-time payment closed the invoice", got.Status)
+			}
+
+			if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+				t.Fatalf("Reconcile() error = %v", err)
+			}
+			mustExpire(t, w, 0)
+			if got, want := firstSeenAt(t, invoiceStore, inv, "7"), time.Unix(int64(txn.Timestamp), 0); !got.Equal(want) {
+				t.Errorf("first_seen_at = %v, want the wallet's date %v", got, want)
+			}
+			wallet.tip = 120
+			if _, err := w.ConfirmDue(ctx, wallet.lookup); err != nil {
+				t.Fatalf("ConfirmDue() error = %v", err)
+			}
+			if got := mustInvoice(t, invoiceStore, inv.ID); got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 1000 {
+				t.Fatalf("status %q received %d, want confirmed / 1000", got.Status, got.AmountReceivedUTari)
+			}
+			wantEvents(t, webhookStore, EventPaymentSeen, EventPaymentConfirmed)
+		})
+	}
+}
+
+// A rejected transaction says nothing about whether the invoice was paid on time,
+// so it must not close an invoice that expiry is holding.
+func TestExpiryGate_RejectedEventDoesNotCloseAHeldInvoice(t *testing.T) {
+	wallet := newFakeWallet(100)
+	store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	inv := heldOverdueInvoice(t, store, w, wallet, "order-rejected-held")
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Rejected", "9", 1000))
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending {
+		t.Fatalf("status %q after a rejected event, want pending (still held)", got.Status)
+	}
+
+	onTime := minedTxn(oneSidedConfirmed, 7, 1000, 80)
+	onTime.Timestamp = uint64(time.Now().Add(-5 * time.Minute).Unix())
+	wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{onTime}
+	if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {
+		t.Fatalf("status %q, want confirmed (paid on time)", got.Status)
+	}
+	wantWebhooks(EventPaymentConfirmed)
+}
+
+// A payment first seen after the deadline does not close an invoice that expiry is
+// holding: it is left for a later wallet check, the pass still counts as
+// complete, and once the invoice has been decided the payment is recorded and
+// reported as late.
+func TestExpiryGate_LatePaymentWaitsForTheInvoiceToBeDecided(t *testing.T) {
+	wallet := newFakeWallet(100)
+	store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	inv := heldOverdueInvoice(t, store, w, wallet, "order-late-held")
+
+	late := minedTxn(oneSidedConfirmed, 8, 1000, 80)
+	late.Timestamp = uint64(time.Now().Add(-10 * time.Second).Unix())
+	wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{late}
+	if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+		t.Fatalf("Reconcile() error = %v; a payment left for later must not make the pass incomplete", err)
+	}
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending || got.AmountReceivedUTari != 0 {
+		t.Fatalf("status %q received %d while held, want pending / 0", got.Status, got.AmountReceivedUTari)
+	}
+	wantWebhooks()
+
+	mustExpire(t, w, 1)
+	if _, err := w.ReconcileClosed(ctx, wallet.lookup, time.Now().Add(-24*time.Hour)); err != nil {
+		t.Fatalf("ReconcileClosed() error = %v", err)
+	}
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 1000 {
+		t.Fatalf("status %q received %d, want expired / 1000", got.Status, got.AmountReceivedUTari)
+	}
+	wantWebhooks(EventInvoiceExpired, EventPaymentLate)
+}
+
+// The wallet's history is applied oldest payment first, whatever order the wallet
+// returns it in (its payment-ID query has no ORDER BY). Applied the other way, a
+// late payment would close the invoice before an on-time one was recorded, and the
+// on-time one would then be reported late.
+func TestReconcile_AppliesWalletRecordsOldestFirst(t *testing.T) {
+	for _, gate := range []string{"held", "open"} {
+		for _, depth := range []string{"at depth", "in flight"} {
+			for _, order := range []string{"late first", "on time first"} {
+				t.Run(gate+"/"+depth+"/"+order, func(t *testing.T) {
+					wallet := newFakeWallet(100)
+					store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+					ctx := context.Background()
+					var inv *invoice.Invoice
+					if gate == "held" {
+						inv = heldOverdueInvoice(t, store, w, wallet, "order-oldest-first")
+					} else {
+						// A complete check after the deadline found nothing; the
+						// wallet only finds both payments afterwards.
+						var err error
+						if inv, err = store.Create(ctx, "order-oldest-first", 1000, time.Hour); err != nil {
+							t.Fatalf("create invoice: %v", err)
+						}
+						makeOverdue(t, store, inv)
+						if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+							t.Fatalf("Reconcile() error = %v", err)
+						}
+					}
+					mined := uint64(90) // 11 confirmations at tip 100
+					if depth == "in flight" {
+						mined = 99 // 2 confirmations
+					}
+					onTime := minedTxn(oneSidedConfirmed, 7, 1000, mined)
+					onTime.Timestamp = uint64(time.Now().Add(-5 * time.Minute).Unix())
+					late := minedTxn(oneSidedConfirmed, 8, 1000, mined)
+					late.Timestamp = uint64(time.Now().Add(-10 * time.Second).Unix())
+					wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{late, onTime}
+					if order == "on time first" {
+						wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{onTime, late}
+					}
+
+					if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+						t.Fatalf("Reconcile() error = %v", err)
+					}
+					got := mustInvoice(t, store, inv.ID)
+					if depth == "at depth" {
+						if got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 2000 {
+							t.Fatalf("status %q received %d, want confirmed / 2000 (paid on time, then overpaid)", got.Status, got.AmountReceivedUTari)
+						}
+						wantWebhooks(EventPaymentConfirmed, EventPaymentOverpaid)
+						return
+					}
+					if got.Status != invoice.StatusSeen {
+						t.Fatalf("status %q, want seen (an on-time payment is waiting to confirm)", got.Status)
+					}
+					wantWebhooks(EventPaymentSeen)
+				})
+			}
+		}
+	}
+}
+
+// An Ootle output first seen after the deadline is left for a later poll while
+// the invoice is held, without making the poll incomplete, and is recorded by the
+// first poll after the invoice has been decided.
+func TestOotlePoll_LateOutputLeavesAHeldInvoiceOpen(t *testing.T) {
+	store, w, wantWebhooks := ootleStores(t)
+	w.WithExpiryGate(nil, 0, 0, 0)
+	inv := ootleInvoice(t, store, "order-ootle-late-held", 1000)
+	makeOverdue(t, store, inv)
+	// The first poll since the gateway started has no earlier poll to date from,
+	// so the output is dated now: after the deadline.
+	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-late", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	p := w.NewOotlePoller(wallet.list)
+
+	mustPoll(t, p, 0)
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending {
+		t.Fatalf("status %q after the first poll, want pending (held until a complete poll)", got.Status)
+	}
+	mustExpire(t, w, 1)
+	mustPoll(t, p, 1)
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 1000 {
+		t.Fatalf("status %q received %d, want expired / 1000", got.Status, got.AmountReceivedUTari)
+	}
+	wantWebhooks(EventInvoiceExpired, EventPaymentLate)
+}
