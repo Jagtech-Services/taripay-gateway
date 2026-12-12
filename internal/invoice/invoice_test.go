@@ -102,6 +102,9 @@ func TestCreate_WalletResolutionFailureInsertsNoRow(t *testing.T) {
 	if !errors.Is(err, wantErr) {
 		t.Errorf("Create() error = %v, want it to wrap %v", err, wantErr)
 	}
+	if !errors.Is(err, ErrAddressUnavailable) {
+		t.Errorf("Create() error = %v, want it to wrap ErrAddressUnavailable", err)
+	}
 
 	// No orphan row should exist for order-456.
 	var count int
@@ -632,8 +635,13 @@ func TestCreateOrGet(t *testing.T) {
 		t.Errorf("repeat CreateOrGet() returned %s, want the existing %s", again.ID, first.ID)
 	}
 
-	if _, _, err := s.CreateOrGet(ctx, "order-cog", 999, time.Hour); !errors.Is(err, ErrOrderRefConflict) {
+	// A conflict returns the open invoice it conflicts with.
+	conflicting, created, err := s.CreateOrGet(ctx, "order-cog", 999, time.Hour)
+	if !errors.Is(err, ErrOrderRefConflict) {
 		t.Errorf("CreateOrGet() with a different amount: error = %v, want ErrOrderRefConflict", err)
+	}
+	if conflicting == nil || conflicting.ID != first.ID || created {
+		t.Errorf("CreateOrGet() with a different amount = %+v, created %v; want the existing invoice %s, not created", conflicting, created, first.ID)
 	}
 
 	// A pending invoice past its expires_at is about to be swept: it must not
@@ -763,4 +771,221 @@ func TestCreateOrGetOn_Chains(t *testing.T) {
 	if _, err := s.Pool().Exec(ctx, `UPDATE invoices SET chain = 'bitcoin' WHERE id = $1`, l1.ID); err == nil {
 		t.Error("an unknown chain value was accepted by the database")
 	}
+}
+
+// countingResolver is a resolveAddress that counts its calls and runs before (if
+// set) first, so a test can act while the wallet call is in progress.
+type countingResolver struct {
+	calls  int
+	before func(call int)
+}
+
+func (r *countingResolver) resolve(paymentID string) (string, error) {
+	r.calls++
+	if r.before != nil {
+		r.before(r.calls)
+	}
+	return "fake-address-for-" + paymentID, nil
+}
+
+// A retry for an order that already has an open invoice, and a request that
+// conflicts with it, are answered from the database without asking the wallet.
+func TestCreateOrGetSnapshot_ExistingInvoiceNeedsNoWalletCall(t *testing.T) {
+	resolver := &countingResolver{}
+	s := setupStore(t, resolver.resolve)
+	ctx := context.Background()
+
+	first, created, err := s.CreateOrGetSnapshot(ctx, ChainL1, "order-no-wallet", 1000, time.Hour)
+	if err != nil || !created {
+		t.Fatalf("first CreateOrGetSnapshot() = created %v, err %v; want created, nil", created, err)
+	}
+	if first.AmountSeenUTari != 0 {
+		t.Errorf("new invoice AmountSeenUTari = %d, want 0", first.AmountSeenUTari)
+	}
+	if resolver.calls != 1 {
+		t.Fatalf("wallet calls after creating = %d, want 1", resolver.calls)
+	}
+
+	again, created, err := s.CreateOrGetSnapshot(ctx, ChainL1, "order-no-wallet", 1000, time.Hour)
+	if err != nil || created || again.Invoice.ID != first.Invoice.ID {
+		t.Errorf("retry = %+v, created %v, err %v; want the first invoice", again, created, err)
+	}
+	conflict, created, err := s.CreateOrGetSnapshot(ctx, ChainL1, "order-no-wallet", 2000, time.Hour)
+	if !errors.Is(err, ErrOrderRefConflict) || created || conflict == nil || conflict.Invoice.ID != first.Invoice.ID {
+		t.Errorf("different amount = %+v, created %v, err %v; want ErrOrderRefConflict with the first invoice", conflict, created, err)
+	}
+	if resolver.calls != 1 {
+		t.Errorf("wallet calls after a retry and a conflict = %d, want still 1", resolver.calls)
+	}
+}
+
+// The wallet call that resolves a new invoice's address runs with no database
+// connection checked out and without the order's advisory lock, so a slow wallet
+// can neither exhaust the pool nor block anyone else.
+func TestCreateOrGetSnapshot_WalletCallHoldsNoConnectionOrLock(t *testing.T) {
+	const orderRef = "order-wallet-outside-tx"
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var s *Store
+	resolver := &countingResolver{before: func(int) {
+		if n := s.Pool().Stat().AcquiredConns(); n != 0 {
+			t.Errorf("database connections checked out during the wallet call = %d, want 0", n)
+		}
+		tx, err := s.Pool().Begin(ctx)
+		if err != nil {
+			t.Errorf("Begin() error = %v", err)
+			return
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		var locked bool
+		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))`, orderRef).Scan(&locked); err != nil {
+			t.Errorf("try advisory lock: %v", err)
+			return
+		}
+		if !locked {
+			t.Error("the order's advisory lock is held during the wallet call")
+		}
+	}}
+	s = setupStore(t, resolver.resolve)
+
+	if _, created, err := s.CreateOrGetSnapshot(ctx, ChainL1, orderRef, 1000, time.Hour); err != nil || !created {
+		t.Fatalf("CreateOrGetSnapshot() = created %v, err %v; want created, nil", created, err)
+	}
+	if resolver.calls != 1 {
+		t.Errorf("wallet calls = %d, want 1", resolver.calls)
+	}
+}
+
+// When another request creates the order's invoice while this one is waiting for
+// the wallet, this one returns that invoice (or conflicts with it) instead of
+// creating a second one.
+func TestCreateOrGetSnapshot_InvoiceCreatedDuringWalletCallWins(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		otherAmount  uint64
+		wantConflict bool
+	}{
+		{"same amount", 1000, false},
+		{"different amount", 2000, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const orderRef = "order-race-during-wallet-call"
+			// Bounded so that a regression that holds the lock during the
+			// wallet call fails here instead of hanging.
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			var (
+				s     *Store
+				other *Snapshot
+			)
+			resolver := &countingResolver{before: func(call int) {
+				if call != 1 {
+					return
+				}
+				var err error
+				other, _, err = s.CreateOrGetSnapshot(ctx, ChainL1, orderRef, tc.otherAmount, time.Hour)
+				if err != nil {
+					t.Errorf("concurrent CreateOrGetSnapshot() error = %v", err)
+				}
+			}}
+			s = setupStore(t, resolver.resolve)
+
+			got, created, err := s.CreateOrGetSnapshot(ctx, ChainL1, orderRef, 1000, time.Hour)
+			if other == nil {
+				t.Fatal("the concurrent request created no invoice")
+			}
+			if created {
+				t.Error("created = true, want false: the concurrent request's invoice must win")
+			}
+			if gotConflict := errors.Is(err, ErrOrderRefConflict); gotConflict != tc.wantConflict || (!gotConflict && err != nil) {
+				t.Errorf("error = %v, want conflict %v", err, tc.wantConflict)
+			}
+			if got == nil || got.Invoice.ID != other.Invoice.ID {
+				t.Errorf("returned %+v, want the concurrent request's invoice %s", got, other.Invoice.ID)
+			}
+
+			var rows int
+			if err := s.db.QueryRow(ctx, `SELECT count(*) FROM invoices WHERE order_ref = $1`, orderRef).Scan(&rows); err != nil {
+				t.Fatalf("count rows: %v", err)
+			}
+			if rows != 1 {
+				t.Errorf("invoice rows for the order = %d, want 1", rows)
+			}
+		})
+	}
+}
+
+// AmountSeenUTari is the sum of the invoice's ledger rows still "seen": not
+// confirmed ones, not rejected ones, and not another invoice's.
+func TestGetSnapshot_AmountSeen(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+
+	if _, err := s.GetSnapshot(ctx, uuid.New()); !errors.Is(err, ErrNotFound) {
+		t.Errorf("GetSnapshot(unknown id) error = %v, want ErrNotFound", err)
+	}
+
+	inv, err := s.Create(ctx, "order-seen-total", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	other, err := s.Create(ctx, "order-seen-other", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create(other) error = %v", err)
+	}
+
+	check := func(step string, wantSeen, wantReceived uint64) {
+		t.Helper()
+		snap, err := s.GetSnapshot(ctx, inv.ID)
+		if err != nil {
+			t.Fatalf("%s: GetSnapshot() error = %v", step, err)
+		}
+		if snap.Invoice.ID != inv.ID || snap.Invoice.OrderRef != "order-seen-total" {
+			t.Errorf("%s: GetSnapshot() returned invoice %s (%s)", step, snap.Invoice.ID, snap.Invoice.OrderRef)
+		}
+		if snap.AmountSeenUTari != wantSeen || snap.Invoice.AmountReceivedUTari != wantReceived {
+			t.Errorf("%s: seen %d, received %d; want seen %d, received %d", step, snap.AmountSeenUTari, snap.Invoice.AmountReceivedUTari, wantSeen, wantReceived)
+		}
+	}
+
+	check("no payments", 0, 0)
+	for _, r := range []struct {
+		paymentID, txID, status string
+		amount                  uint64
+	}{
+		{inv.PaymentID, "tx-seen-1", StatusSeen, 300},
+		{inv.PaymentID, "tx-seen-2", StatusSeen, 200},
+		{inv.PaymentID, "tx-confirmed", StatusConfirmed, 100},
+		{inv.PaymentID, "tx-rejected", StatusRejected, 50},
+		{other.PaymentID, "tx-other", StatusSeen, 7000},
+	} {
+		if _, _, err := recordTx(t, s, r.paymentID, r.txID, r.amount, r.status); err != nil {
+			t.Fatalf("record %s: %v", r.txID, err)
+		}
+	}
+	check("two seen, one confirmed, one rejected", 500, 100)
+
+	// The same total is reported when the open invoice is returned for a retry
+	// and when it is returned with a conflict.
+	retry, _, err := s.CreateOrGetSnapshot(ctx, ChainL1, "order-seen-total", 1000, time.Hour)
+	if err != nil || retry.AmountSeenUTari != 500 {
+		t.Errorf("retry: snapshot %+v, err %v; want AmountSeenUTari 500", retry, err)
+	}
+	conflict, _, err := s.CreateOrGetSnapshot(ctx, ChainL1, "order-seen-total", 1, time.Hour)
+	if !errors.Is(err, ErrOrderRefConflict) || conflict == nil || conflict.AmountSeenUTari != 500 {
+		t.Errorf("conflict: snapshot %+v, err %v; want ErrOrderRefConflict with AmountSeenUTari 500", conflict, err)
+	}
+
+	// A payment that confirms moves from the seen total to the received total.
+	if _, _, err := recordTx(t, s, inv.PaymentID, "tx-seen-1", 300, StatusConfirmed); err != nil {
+		t.Fatalf("confirm tx-seen-1: %v", err)
+	}
+	check("one seen payment confirmed", 200, 400)
+	// A payment the wallet rejects drops out of the seen total.
+	if _, _, err := recordTx(t, s, inv.PaymentID, "tx-seen-2", 200, StatusRejected); err != nil {
+		t.Fatalf("reject tx-seen-2: %v", err)
+	}
+	check("the other seen payment rejected", 0, 400)
 }

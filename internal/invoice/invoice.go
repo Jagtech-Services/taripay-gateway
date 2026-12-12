@@ -25,7 +25,7 @@
 // downtime.
 //
 // The 2026-09-13 idempotent-invoice-creation fix (task brief part 1, I5/AI-16) adds
-// one more: the GetActiveByOrderRef method, which Create now calls internally to
+// one more: the GetActiveByOrderRef method, whose lookup Create runs internally to
 // make invoice creation idempotent on order_ref for the lifetime of a non-terminal
 // invoice — see both methods' doc comments for the exact contract.
 package invoice
@@ -213,7 +213,50 @@ func (s *Store) Create(ctx context.Context, orderRef string, amountUTari uint64,
 // invoice for a DIFFERENT amount. Returning that invoice would hand the caller an
 // address for the wrong amount; creating a second one would leave two open invoices
 // for one order.
+//
+// The conflicting invoice is returned alongside this error (as the invoice result,
+// not inside the error), so the caller can show it, read it later or cancel it.
 var ErrOrderRefConflict = errors.New("invoice: order_ref has an open invoice for a different amount or chain")
+
+// ErrAddressUnavailable (wrapped) means the wallet could not supply an address for a
+// new invoice, so none was created. Any other error from CreateOrGet is a failure of
+// the gateway's own database.
+var ErrAddressUnavailable = errors.New("invoice: wallet could not supply an address")
+
+// Snapshot is an invoice together with the total of its payments that the wallet has
+// seen but that are not confirmed yet, both read by one SQL statement so they agree
+// with each other. It is what the store-facing invoice API reports.
+type Snapshot struct {
+	Invoice *Invoice
+
+	// AmountSeenUTari is the sum of the invoice's ledger rows whose status is still
+	// "seen": payments the wallet knows about that have not reached the
+	// confirmation depth yet (layer 1) or have not been committed (Ootle). This is
+	// UNCONFIRMED money: it can go down again (a payment the wallet rejects drops
+	// out), it moves into Invoice.AmountReceivedUTari when a payment confirms, and
+	// it must never be used to release goods. Payments that arrive after the
+	// invoice has closed are included while they wait to confirm.
+	AmountSeenUTari uint64
+}
+
+// snapshotColumns is invoiceColumns followed by the invoice's unconfirmed ("seen")
+// ledger total, for queries that select FROM invoices and feed scanSnapshot. The
+// subquery runs in the same statement as the invoice read, so both come from one
+// view of the database.
+const snapshotColumns = invoiceColumns + `,
+	(SELECT COALESCE(SUM(t.amount_utari), 0)::bigint
+	 FROM invoice_transactions t
+	 WHERE t.invoice_id = invoices.id AND t.status = '` + StatusSeen + `')`
+
+// GetSnapshot is GetByID plus the invoice's unconfirmed total (see Snapshot).
+// Returns ErrNotFound if no such invoice exists.
+func (s *Store) GetSnapshot(ctx context.Context, id uuid.UUID) (*Snapshot, error) {
+	row := s.db.QueryRow(ctx, `
+		SELECT `+snapshotColumns+`
+		FROM invoices WHERE id = $1
+	`, id)
+	return scanSnapshot(row)
+}
 
 // CreateOrGet is Create, additionally reporting whether a new invoice was created
 // (true) or an existing open one for the same orderRef and amount was returned
@@ -222,14 +265,13 @@ var ErrOrderRefConflict = errors.New("invoice: order_ref has an open invoice for
 // Rules:
 //   - An open (non-terminal) invoice for orderRef with the same amount is returned
 //     as-is, so a retried request gets the same invoice and address.
-//   - An open invoice for orderRef with a different amount is ErrOrderRefConflict.
+//   - An open invoice for orderRef with a different amount is ErrOrderRefConflict,
+//     returned together with that invoice.
 //   - An invoice that is still "pending" but already past its expires_at is about to
 //     be closed by the expiry sweep; it is not reused, and a new invoice is created.
 //
-// The check and the insert run in one database transaction holding an advisory lock
-// on orderRef, so two concurrent requests for the same order cannot both create an
-// invoice. The wallet call that resolves the address happens while that lock is
-// held; it only ever blocks another request for the same orderRef.
+// See CreateOrGetSnapshot for how concurrent requests and the wallet call are
+// handled.
 func (s *Store) CreateOrGet(ctx context.Context, orderRef string, amountUTari uint64, ttl time.Duration) (*Invoice, bool, error) {
 	return s.CreateOrGetOn(ctx, ChainL1, orderRef, amountUTari, ttl)
 }
@@ -239,12 +281,50 @@ func (s *Store) CreateOrGet(ctx context.Context, orderRef string, amountUTari ui
 // the customer may already be paying it. ErrChainUnavailable (wrapped) means the
 // gateway has no wallet configured for the chain.
 func (s *Store) CreateOrGetOn(ctx context.Context, chain, orderRef string, amountUTari uint64, ttl time.Duration) (*Invoice, bool, error) {
+	snap, created, err := s.CreateOrGetSnapshot(ctx, chain, orderRef, amountUTari, ttl)
+	if snap == nil {
+		return nil, created, err
+	}
+	return snap.Invoice, created, err
+}
+
+// CreateOrGetSnapshot is CreateOrGetOn returning a Snapshot, so the caller also
+// learns how much has been paid towards an existing invoice but not confirmed yet.
+// A new invoice's AmountSeenUTari is always 0.
+//
+// The wallet is only asked for an address when no usable open invoice exists, and
+// never while a database transaction or lock is held:
+//
+//  1. A lock-free lookup answers a retry for an order that already has an open
+//     invoice (or conflicts with one) from the database alone.
+//  2. Otherwise the address for a new payment ID is resolved, with no transaction
+//     open, so a slow wallet holds no pooled connection and blocks nobody.
+//  3. Then, in one transaction holding an advisory lock on orderRef, the lookup is
+//     repeated and the invoice inserted only if there is still no usable open
+//     invoice. Two concurrent requests for the same order therefore never both
+//     create one. A request that loses that race returns the winner's invoice, and
+//     the address it resolved is never handed out. That is harmless: the address
+//     is derived from a payment ID that no invoice row, and so no payment, will
+//     ever refer to.
+func (s *Store) CreateOrGetSnapshot(ctx context.Context, chain, orderRef string, amountUTari uint64, ttl time.Duration) (*Snapshot, bool, error) {
 	resolveAddress := s.resolveAddress
 	if chain != ChainL1 {
 		resolveAddress = s.chainResolvers[chain]
 	}
 	if resolveAddress == nil {
 		return nil, false, fmt.Errorf("%w: %q", ErrChainUnavailable, chain)
+	}
+
+	if existing, err := openInvoiceFor(ctx, s.db, chain, orderRef, amountUTari); existing != nil || err != nil {
+		return existing, false, err
+	}
+
+	id := uuid.New()
+	paymentID := id.String()
+
+	address, err := resolveAddress(paymentID)
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: payment_id %s: %w", ErrAddressUnavailable, paymentID, err)
 	}
 
 	tx, err := s.db.Begin(ctx)
@@ -256,30 +336,10 @@ func (s *Store) CreateOrGetOn(ctx context.Context, chain, orderRef string, amoun
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, orderRef); err != nil {
 		return nil, false, fmt.Errorf("invoice: lock order_ref %s: %w", orderRef, err)
 	}
-
-	existing, err := getActiveByOrderRef(ctx, tx, orderRef)
-	switch {
-	case err == nil:
-		aboutToExpire := existing.Status == StatusPending && time.Now().After(existing.ExpiresAt)
-		if !aboutToExpire {
-			if existing.Chain != chain {
-				return nil, false, fmt.Errorf("%w: order_ref %s, existing invoice %s is on chain %q, requested %q", ErrOrderRefConflict, orderRef, existing.ID, existing.Chain, chain)
-			}
-			if existing.AmountUTari != amountUTari {
-				return nil, false, fmt.Errorf("%w: order_ref %s, existing invoice %s is for %d utari, requested %d", ErrOrderRefConflict, orderRef, existing.ID, existing.AmountUTari, amountUTari)
-			}
-			return existing, false, nil
-		}
-	case !errors.Is(err, ErrNotFound):
-		return nil, false, fmt.Errorf("invoice: check active order_ref %s: %w", orderRef, err)
-	}
-
-	id := uuid.New()
-	paymentID := id.String()
-
-	address, err := resolveAddress(paymentID)
-	if err != nil {
-		return nil, false, fmt.Errorf("invoice: resolve address for payment_id %s: %w", paymentID, err)
+	if existing, err := openInvoiceFor(ctx, tx, chain, orderRef, amountUTari); existing != nil || err != nil {
+		// Another request created an invoice for this order while the address
+		// was being resolved; its invoice is the answer.
+		return existing, false, err
 	}
 
 	now := time.Now().UTC()
@@ -306,7 +366,37 @@ func (s *Store) CreateOrGetOn(ctx context.Context, chain, orderRef string, amoun
 		return nil, false, fmt.Errorf("invoice: commit: %w", err)
 	}
 
-	return inv, true, nil
+	return &Snapshot{Invoice: inv}, true, nil
+}
+
+// openInvoiceFor looks up orderRef's open invoice through db (the pool, or a
+// transaction) and decides what it means for a request for amountUTari on chain:
+//
+//   - (invoice, nil): the request is answered by this invoice;
+//   - (invoice, ErrOrderRefConflict): this invoice conflicts with the request;
+//   - (nil, nil): there is no usable open invoice, so a new one is to be created.
+//     A "pending" invoice already past its expires_at counts as none: the expiry
+//     sweep is about to close it;
+//   - (nil, other error): the lookup failed.
+func openInvoiceFor(ctx context.Context, db queryRower, chain, orderRef string, amountUTari uint64) (*Snapshot, error) {
+	existing, err := getActiveSnapshotByOrderRef(ctx, db, orderRef)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("invoice: check active order_ref %s: %w", orderRef, err)
+	}
+
+	inv := existing.Invoice
+	switch {
+	case inv.Status == StatusPending && time.Now().After(inv.ExpiresAt):
+		return nil, nil
+	case inv.Chain != chain:
+		return existing, fmt.Errorf("%w: order_ref %s, existing invoice %s is on chain %q, requested %q", ErrOrderRefConflict, orderRef, inv.ID, inv.Chain, chain)
+	case inv.AmountUTari != amountUTari:
+		return existing, fmt.Errorf("%w: order_ref %s, existing invoice %s is for %d utari, requested %d", ErrOrderRefConflict, orderRef, inv.ID, inv.AmountUTari, amountUTari)
+	}
+	return existing, nil
 }
 
 // GetByID looks up an invoice by its primary key. Returns ErrNotFound if no such
@@ -337,7 +427,7 @@ func (s *Store) GetByPaymentID(ctx context.Context, paymentID string) (*Invoice,
 // fine to create — see Create's doc comment).
 //
 // Added for the idempotent-invoice-creation fix (task brief part 1, I5/AI-16):
-// Create calls this first so a lost-response retry from the cart plugin doesn't
+// Create runs the same lookup first so a lost-response retry from the cart plugin doesn't
 // mint a second invoice/address for the same order. "Most recent" (ORDER BY
 // created_at DESC LIMIT 1) matters only in the pathological case of more than one
 // non-terminal row somehow existing for the same orderRef (e.g. a race between two
@@ -346,27 +436,31 @@ func (s *Store) GetByPaymentID(ctx context.Context, paymentID string) (*Invoice,
 // race is accepted rather than closed with a DB-level uniqueness constraint); the
 // normal case is at most one non-terminal row per orderRef.
 func (s *Store) GetActiveByOrderRef(ctx context.Context, orderRef string) (*Invoice, error) {
-	return getActiveByOrderRef(ctx, s.db, orderRef)
+	snap, err := getActiveSnapshotByOrderRef(ctx, s.db, orderRef)
+	if err != nil {
+		return nil, err
+	}
+	return snap.Invoice, nil
 }
 
 type queryRower interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-func getActiveByOrderRef(ctx context.Context, db queryRower, orderRef string) (*Invoice, error) {
+func getActiveSnapshotByOrderRef(ctx context.Context, db queryRower, orderRef string) (*Snapshot, error) {
 	terminal := make([]string, 0, len(TerminalStatuses))
 	for status := range TerminalStatuses {
 		terminal = append(terminal, status)
 	}
 
 	row := db.QueryRow(ctx, `
-		SELECT `+invoiceColumns+`
+		SELECT `+snapshotColumns+`
 		FROM invoices
 		WHERE order_ref = $1 AND status != ALL($2)
 		ORDER BY created_at DESC
 		LIMIT 1
 	`, orderRef, terminal)
-	return scanInvoice(row)
+	return scanSnapshot(row)
 }
 
 // execer is the subset of *pgxpool.Pool's and pgx.Tx's identical Exec signature this
@@ -735,4 +829,28 @@ func scanInvoice(row rowScanner) (*Invoice, error) {
 	inv.AmountUTari = uint64(amountUTari)
 	inv.AmountReceivedUTari = uint64(amountReceivedUTari)
 	return &inv, nil
+}
+
+// scanSnapshot scans a row selected with snapshotColumns.
+func scanSnapshot(row rowScanner) (*Snapshot, error) {
+	var seen int64
+	inv, err := scanInvoice(scanAlso{row: row, extra: []any{&seen}})
+	if err != nil {
+		return nil, err
+	}
+	return &Snapshot{Invoice: inv, AmountSeenUTari: uint64(seen)}, nil
+}
+
+// scanAlso adds extra destinations after the ones each Scan call passes, so
+// scanInvoice can read a row that has more columns than invoiceColumns.
+type scanAlso struct {
+	row   rowScanner
+	extra []any
+}
+
+func (s scanAlso) Scan(dest ...any) error {
+	all := make([]any, 0, len(dest)+len(s.extra))
+	all = append(all, dest...)
+	all = append(all, s.extra...)
+	return s.row.Scan(all...)
 }

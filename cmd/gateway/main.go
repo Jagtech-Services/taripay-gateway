@@ -695,30 +695,39 @@ type createInvoiceRequest struct {
 	Chain string `json:"chain"`
 }
 
-// invoiceResponse is the JSON shape returned for a single invoice, by both POST
-// /invoice and GET /invoice/{id}.
+// invoiceResponse is the JSON shape returned for a single invoice by POST /invoice,
+// POST /invoice/{id}/cancel and GET /invoice/{id}, and nested in their 409 bodies.
+// README.md documents every field; keep the two in step.
 type invoiceResponse struct {
 	ID          string `json:"id"`
 	PaymentID   string `json:"payment_id"`
 	OrderRef    string `json:"order_ref"`
 	AmountUTari uint64 `json:"amount_utari"`
 	// AmountReceivedUTari is the confirmed amount received so far.
-	AmountReceivedUTari uint64  `json:"amount_received_utari"`
-	Address             string  `json:"address"`
-	Chain               string  `json:"chain"`
-	Status              string  `json:"status"`
-	CreatedAt           string  `json:"created_at"`
-	ExpiresAt           string  `json:"expires_at"`
-	ConfirmedAt         *string `json:"confirmed_at,omitempty"`
+	AmountReceivedUTari uint64 `json:"amount_received_utari"`
+	// AmountSeenUTari is the total of payments the wallet has seen for this
+	// invoice that are not confirmed yet (invoice.Snapshot.AmountSeenUTari). It is
+	// UNCONFIRMED: it lets a checkout page show that a payment is on its way, and
+	// whether it falls short, while it confirms. It must never be used to release
+	// goods; only status "confirmed" means paid.
+	AmountSeenUTari uint64  `json:"amount_seen_utari"`
+	Address         string  `json:"address"`
+	Chain           string  `json:"chain"`
+	Status          string  `json:"status"`
+	CreatedAt       string  `json:"created_at"`
+	ExpiresAt       string  `json:"expires_at"`
+	ConfirmedAt     *string `json:"confirmed_at,omitempty"`
 }
 
-func toInvoiceResponse(inv *invoice.Invoice) invoiceResponse {
+func toInvoiceResponse(snap *invoice.Snapshot) invoiceResponse {
+	inv := snap.Invoice
 	resp := invoiceResponse{
 		ID:                  inv.ID.String(),
 		PaymentID:           inv.PaymentID,
 		OrderRef:            inv.OrderRef,
 		AmountUTari:         inv.AmountUTari,
 		AmountReceivedUTari: inv.AmountReceivedUTari,
+		AmountSeenUTari:     snap.AmountSeenUTari,
 		Address:             inv.Address,
 		Chain:               inv.Chain,
 		Status:              inv.Status,
@@ -730,6 +739,15 @@ func toInvoiceResponse(inv *invoice.Invoice) invoiceResponse {
 		resp.ConfirmedAt = &s
 	}
 	return resp
+}
+
+// conflictResponse is the 409 body of POST /invoice and POST /invoice/{id}/cancel:
+// the error and the invoice the request conflicts with, so the store can adopt,
+// read or cancel that invoice without any other lookup. Both endpoints require the
+// API token, so this exposes nothing a caller could not already read.
+type conflictResponse struct {
+	Error   string          `json:"error"`
+	Invoice invoiceResponse `json:"invoice"`
 }
 
 // errorResponse is the JSON shape returned for any 4xx/5xx error.
@@ -884,24 +902,28 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 			return
 		}
 
-		inv, created, err := store.CreateOrGetOn(r.Context(), req.Chain, req.OrderRef, req.AmountUTari, defaultTTL)
+		snap, created, err := store.CreateOrGetSnapshot(r.Context(), req.Chain, req.OrderRef, req.AmountUTari, defaultTTL)
 		if err != nil {
-			if errors.Is(err, invoice.ErrOrderRefConflict) {
-				writeError(w, http.StatusConflict, "order_ref already has an open invoice for a different amount or chain")
-				return
-			}
-			if errors.Is(err, invoice.ErrChainUnavailable) {
+			switch {
+			case errors.Is(err, invoice.ErrOrderRefConflict):
+				// The order's open invoice comes back with the error, so a
+				// store that lost the first response can still find it.
+				writeJSON(w, http.StatusConflict, conflictResponse{
+					Error:   "order_ref already has an open invoice for a different amount or chain",
+					Invoice: toInvoiceResponse(snap),
+				})
+			case errors.Is(err, invoice.ErrChainUnavailable):
 				writeError(w, http.StatusBadRequest, fmt.Sprintf("chain %q is not enabled on this gateway", req.Chain))
-				return
+			case errors.Is(err, invoice.ErrAddressUnavailable):
+				// 502: the request was well-formed, but the wallet could not
+				// supply an address. The real error (which may contain the
+				// wallet gRPC dial address) is logged server-side only, never
+				// returned to the client.
+				writeGenericError(w, http.StatusBadGateway, "create invoice", err, "failed to create invoice: an upstream dependency (the wallet) could not complete this request")
+			default:
+				// The gateway's own database failed; same no-leak treatment.
+				writeGenericError(w, http.StatusInternalServerError, "create invoice", err, "failed to create invoice")
 			}
-			// Wallet address resolution failure (or any other Create failure) is
-			// reported as a 502: the request was well-formed, but this gateway
-			// could not complete it because an upstream dependency (the wallet)
-			// failed. The real error (which may contain the wallet gRPC dial
-			// address) is logged server-side only — task brief part 3, I4
-			// security-boundaries persona — never returned verbatim to this
-			// unauthenticated client.
-			writeGenericError(w, http.StatusBadGateway, "create invoice", err, "failed to create invoice: an upstream dependency (the wallet) could not complete this request")
 			return
 		}
 
@@ -911,26 +933,38 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 		if created {
 			status = http.StatusCreated
 		}
-		writeJSON(w, status, toInvoiceResponse(inv))
+		writeJSON(w, status, toInvoiceResponse(snap))
 	})
 	// POST /invoice/{id}/cancel closes an invoice nobody has paid (the store's
 	// order was abandoned or cancelled). 200 with the invoice when it is now
-	// cancelled (including when it already was); 409 with the invoice's actual
-	// status when it has a payment against it or is otherwise closed.
+	// cancelled (including when it already was); 409 with the invoice, in its
+	// current status, when it has a payment against it or is otherwise closed.
 	cancel := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id, err := uuid.Parse(r.PathValue("id"))
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid invoice id: "+err.Error())
 			return
 		}
-		inv, err := cancelInvoice(r.Context(), id)
+		_, err = cancelInvoice(r.Context(), id)
 		switch {
-		case err == nil:
-			writeJSON(w, http.StatusOK, toInvoiceResponse(inv))
+		case err == nil, errors.Is(err, eventwatcher.ErrNotCancellable):
+			// Read the invoice back so the response has every field of the
+			// invoice response (amount_seen_utari included) as it stands now.
+			snap, readErr := store.GetSnapshot(r.Context(), id)
+			if readErr != nil {
+				writeGenericError(w, http.StatusInternalServerError, "cancel invoice: read invoice", readErr, "failed to read the invoice")
+				return
+			}
+			if err == nil {
+				writeJSON(w, http.StatusOK, toInvoiceResponse(snap))
+				return
+			}
+			writeJSON(w, http.StatusConflict, conflictResponse{
+				Error:   fmt.Sprintf("invoice is %q and cannot be cancelled: only a pending invoice (no payment seen, not closed) can be", snap.Invoice.Status),
+				Invoice: toInvoiceResponse(snap),
+			})
 		case errors.Is(err, invoice.ErrNotFound):
 			writeError(w, http.StatusNotFound, "invoice not found")
-		case errors.Is(err, eventwatcher.ErrNotCancellable):
-			writeError(w, http.StatusConflict, fmt.Sprintf("invoice is %q and cannot be cancelled: only an invoice with no payment seen can be", inv.Status))
 		default:
 			writeGenericError(w, http.StatusInternalServerError, "cancel invoice", err, "failed to cancel invoice")
 		}
@@ -968,13 +1002,13 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 			return
 		}
 
-		inv, err := store.GetByID(r.Context(), id)
+		snap, err := store.GetSnapshot(r.Context(), id)
 		if err != nil {
 			if errors.Is(err, invoice.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "invoice not found")
 				return
 			}
-			// Any other GetByID failure is a genuine internal error (e.g. a
+			// Any other GetSnapshot failure is a genuine internal error (e.g. a
 			// pgx/SQL-level failure) — same "log full detail server-side,
 			// return a generic correlatable message" treatment as the
 			// wallet failure above (task brief part 3, I4 security-
@@ -984,7 +1018,7 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 			return
 		}
 
-		writeJSON(w, http.StatusOK, toInvoiceResponse(inv))
+		writeJSON(w, http.StatusOK, toInvoiceResponse(snap))
 	})
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
