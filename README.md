@@ -26,6 +26,10 @@ the flags.
 | Config file to read | `-config` | `TARIPAY_CONFIG_FILE` | (none) | none: no file is read |
 | Tari network the wallets must be on | `-network` | `TARIPAY_NETWORK` | `network` | `mainnet` |
 | Layer-1 wallet gRPC address | `-wallet-grpc-addr` | `TARIPAY_WALLET_GRPC_ADDR` | `wallet_grpc_address` | `127.0.0.1:18143` |
+| Wallet gRPC username | `-wallet-grpc-username` | `TARIPAY_WALLET_GRPC_USERNAME` | `wallet_grpc_username` | none: no credentials are sent |
+| Wallet gRPC password (secret) | none | `TARIPAY_WALLET_GRPC_PASSWORD` | `wallet_grpc_password` | none: required when a username is set |
+| Wallet gRPC TLS CA file | `-wallet-grpc-tls-ca-file` | `TARIPAY_WALLET_GRPC_TLS_CA_FILE` | `wallet_grpc_tls_ca_file` | none: the connection is not encrypted |
+| Wallet gRPC TLS server name | `-wallet-grpc-tls-server-name` | `TARIPAY_WALLET_GRPC_TLS_SERVER_NAME` | `wallet_grpc_tls_server_name` | the host in the wallet gRPC address |
 | HTTP listen address | `-http-addr` | `TARIPAY_HTTP_LISTEN_ADDR` | `http_listen_addr` | `:8090` |
 | Postgres DSN (secret) | none | `TARIPAY_POSTGRES_DSN` | `postgres_dsn` | none: required |
 | Layer-1 confirmation depth | `-confirmation-depth` | `TARIPAY_CONFIRMATION_DEPTH` | `confirmation_depth` | `10` (at least 1) |
@@ -41,8 +45,8 @@ the flags.
 | Ootle resource invoices are paid in | none | `TARIPAY_OOTLE_RESOURCE_ADDRESS` | `ootle_resource_address` | native Tari |
 | Ootle poll interval, in seconds | none | `TARIPAY_OOTLE_POLL_SECONDS` | `ootle_poll_seconds` | `15` (at least 1) |
 
-The Postgres DSN, the webhook HMAC secret, the invoice API token and the Ootle API key
-have no command-line flag on purpose: a flag's value can be read by any local user
+The Postgres DSN, the wallet gRPC password, the webhook HMAC secret, the invoice API
+token and the Ootle API key have no command-line flag on purpose: a flag's value can be read by any local user
 through `ps` or `/proc/<pid>/cmdline`, and often ends up in shell history. The admin
 token still has a flag for compatibility, but the environment variable or the config
 file is the safer place for it.
@@ -61,13 +65,31 @@ test suite at a throwaway database.
 - **Effective configuration.** The gateway logs every setting once when it starts.
   Secrets appear only as `set` or `unset`, and passwords and query values inside URLs
   are masked.
-- **Weak secrets.** The admin token, the API token and the webhook HMAC secret should
-  each be at least 32 random characters, for example the output of
+- **Weak secrets.** The admin token, the API token, the webhook HMAC secret and the
+  wallet gRPC password should each be at least 32 random characters, for example the output of
   `openssl rand -hex 32`. A shorter one is accepted but logged with an `INSECURE`
   warning: a short HMAC secret can be recovered offline from a single captured
   webhook. Every request refused by the admin UI or the invoice API is also logged
   with its path and remote address, at most about one line per second, with a count
   of the refusals in between.
+- **Wallet connection.** The wallet gRPC settings are checked before anything talks
+  to the wallet: a username without a password or the other way round, a username
+  containing `:` or longer than 256 bytes, a TLS server name without a CA file, and a
+  CA file that cannot be read or holds no certificate (or holds a private key) each
+  stop the gateway with an error naming the setting. Then the gateway calls the
+  layer-1 wallet once with each gRPC method it uses (all of them read-only; it holds
+  the event stream open for up to two seconds) and stops if the wallet refuses its
+  credentials, or any method because the wallet's `grpc_server_allow_methods` leaves
+  it out; the error says which settings to check or lists every method to add. A
+  wallet TLS certificate the gateway rejects (issued by another CA than the CA
+  file's, not naming the server name, or expired) stops it too, with the TLS
+  settings to check. A wallet that cannot be reached yet only gets a warning, and
+  the gateway starts. A wallet reached across a network (an address that is neither
+  a loopback address nor a unix socket) is warned about while TLS is off, loudly
+  (`INSECURE`) when a password would be sent with it in clear, and loudly whenever no
+  wallet credentials are set, TLS or not: a wallet the gateway can use without
+  credentials answers anyone who can reach it. See
+  [Securing the wallet connection](#securing-the-wallet-connection).
 - **Network.** Every address a wallet hands out for an invoice must belong to the
   configured network: `mainnet`, `esmeralda`, `nextnet`, `stagenet`, `igor` or
   `localnet`. At startup the gateway asks each wallet for its address, logs the
@@ -92,6 +114,167 @@ test suite at a throwaway database.
   lifetime, settle grace period or Ootle poll interval longer than about 292 years,
   the longest time span the gateway can represent: a larger value would wrap around
   to a negative one, and every invoice would be created already expired.
+
+## Securing the wallet connection
+
+The gateway reaches `minotari_console_wallet` over gRPC. The wallet's own defaults
+only suit a wallet and a gateway on the same host: its gRPC server asks for no
+credentials, does not use TLS, and serves every method, `transfer` and the other
+methods that spend included. Anyone who can reach that port can spend the wallet's
+funds. Keep the wallet's `grpc_address` on `127.0.0.1` when the gateway runs on the
+same host, and lock the wallet down as below whenever the gateway reaches it across a
+network (another host, another container, a shared Docker network) or other people
+can run programs on the host.
+
+The wallet settings below go in the `[wallet]` section of the wallet's config file.
+Their names, and the `create-tls-certs` command, were checked against the
+tari-project/tari source at release `v6.3.0` and on the `development` branch (commit
+`21e28a8`) on 2026-12-11.
+
+**`grpc_server_allow_methods` needs `minotari_console_wallet` v6.3.0 or later** (it
+first appeared in the pre-release `v6.3.0-pre.6`). Credentials and TLS are older:
+`v6.2.0` already has them. An earlier wallet does not know the allowlist: with
+`grpc_server_allow_methods` in its config file it refuses to start, blaming "an
+environment variable or -p override" for an unrecognized config field, and without
+it it serves every method, `transfer` included. Do not delete the setting to get
+such a wallet running; upgrade the wallet. If a later wallet refuses a setting,
+compare with its `common/config/presets/d_console_wallet.toml` and
+`base_layer/wallet/src/config.rs`; the method names the allowlist accepts are in
+`base_layer/wallet/src/grpc_method.rs`.
+
+### On the wallet
+
+**Credentials.** Give the wallet a username and password, and give the gateway the
+same pair:
+
+```toml
+[wallet]
+grpc_authentication = { username = "taripay", password = "<at least 32 random characters>" }
+```
+
+The wallet also reads them from `TARI_WALLET__GRPC_AUTHENTICATION__USERNAME` and
+`TARI_WALLET__GRPC_AUTHENTICATION__PASSWORD`, which keeps the password out of the
+file; if it is in the file, make the file readable only by the wallet's user. The
+username must not contain `:` and may be at most 256 bytes. The wallet accepts an
+empty username, but the gateway needs a non-empty one. With credentials set, the
+wallet answers any call without them with `Unauthenticated`.
+
+**TLS.** Have the wallet make a certificate, then turn TLS on. With the wallet
+stopped, run
+
+```sh
+minotari_console_wallet --auto-exit create-tls-certs
+```
+
+The command opens the wallet like any other wallet command (so it needs the wallet's
+password), writes three files to the wallet's config directory (its `config_dir`, by
+default `config/wallet` in the wallet's base directory), `wallet_ca.pem`, `server.pem`
+and `server.key`, and exits. Run it as the wallet's own user, with the same
+`--base-path`, `--network` and `-c`/`--config` options the wallet normally runs with
+(as in its systemd unit or container command): the base directory is the base path
+plus the network, so without them the command opens, or starts creating, a wallet
+under `~/.tari/<network>/` instead, and the real wallet then fails to start with TLS
+on because its own config directory has no `server.pem`. The command writes
+`server.key` with the default file mode, readable by every user on the host under the
+usual umask, so restrict it at once:
+
+```sh
+chmod 600 <config_dir>/server.key
+```
+
+Anyone who can read that key can pose as the wallet to the gateway (for example on
+the wallet's port while the wallet is down), feeding it invented payments and
+collecting its credentials. Then set
+
+```toml
+grpc_tls_enabled = true
+```
+
+and restart the wallet; it serves TLS with `server.pem` and `server.key` from that
+directory. Copy only `wallet_ca.pem` to the gateway's host. `server.key` stays with the
+wallet, and the gateway refuses a CA file that holds a private key. The command does
+not keep the CA's own private key, so no other certificate can ever chain to
+`wallet_ca.pem`: trusting it trusts this wallet's certificate and nothing else. (The
+wallet warns, when it makes them, that self-signed certificates are risky. The risk is
+a client that cannot tell such a certificate from an attacker's; the gateway accepts
+only a certificate that chains to the CA file you give it, never one from the
+system's CA store.) TLS proves the wallet to the gateway, not the gateway to the
+wallet: the wallet asks clients for no certificate, so it is the credentials above
+that keep others from using its port.
+
+The certificate names only `localhost`, `127.0.0.1` and `0.0.0.0`. A gateway that
+reaches the wallet by any other name, such as a Docker service name like `wallet` or
+a LAN address, must check it against one of those:
+`TARIPAY_WALLET_GRPC_TLS_SERVER_NAME=localhost`. The CA file is what proves the
+wallet is the wallet, so this is safe. Alternatively, give the wallet a certificate of
+your own (replace `server.pem` and `server.key`) that names the host the gateway
+dials, and give the gateway its CA.
+
+**Allowed methods.** The gateway needs eight methods, none of which can spend. List
+exactly these:
+
+```toml
+grpc_server_allow_methods = [
+    "get_complete_address",
+    "get_payment_id_address",
+    "get_completed_transactions",
+    "get_state",
+    "check_connectivity",
+    "identify",
+    "get_balance",
+    "stream_transaction_events",
+]
+```
+
+A config file the wallet created at v6.3.0 or later already has a
+`grpc_server_allow_methods` list with every method in it: replace that list rather
+than adding a second one. The wallet never rewrites a config file that exists, so one
+created by an earlier version has no list after an upgrade, and a wallet whose config
+has none serves every method: add the list. The gateway's startup check only confirms
+that the eight methods it needs are allowed; it cannot tell whether the others are
+refused, so read the list back yourself. Without
+`transfer` and the other spending methods, someone who takes over the gateway's host,
+or its place on the network, and with it the gateway's credentials, can read the
+wallet's balance and payments through this port but cannot spend from it. The wallet
+answers a method left out with `PermissionDenied`. The list applies to everything that
+uses the wallet's gRPC port, so a tool that needs to spend over gRPC needs a wallet of
+its own.
+
+If the gateway runs on another host or container, the wallet must also listen where
+the gateway can reach it, for example `grpc_address = "/ip4/0.0.0.0/tcp/18143"`. Then
+limit who can reach that port (a firewall, a private network) and use all three of
+the protections above.
+
+### On the gateway
+
+| Setting | What to set it to |
+|---|---|
+| `TARIPAY_WALLET_GRPC_USERNAME` / `wallet_grpc_username` (flag `-wallet-grpc-username`) | The wallet's `grpc_authentication` username. |
+| `TARIPAY_WALLET_GRPC_PASSWORD` / `wallet_grpc_password` | The wallet's `grpc_authentication` password. Environment variable or config file only, never a flag. |
+| `TARIPAY_WALLET_GRPC_TLS_CA_FILE` / `wallet_grpc_tls_ca_file` (flag `-wallet-grpc-tls-ca-file`) | The path of the copied `wallet_ca.pem` (or of your own CA's certificate). Setting it turns TLS on; at least TLS 1.2 is used. |
+| `TARIPAY_WALLET_GRPC_TLS_SERVER_NAME` / `wallet_grpc_tls_server_name` (flag `-wallet-grpc-tls-server-name`) | Only needed when the wallet's certificate does not name the host in the wallet gRPC address: `localhost` for a certificate from `create-tls-certs`. |
+
+The credentials go with every call, the event stream included, as HTTP Basic
+credentials (`authorization: Basic …` metadata), the form the wallet expects. They
+are sent whether or not TLS is on, because a wallet on loopback without TLS is the
+common setup; over a network without TLS they can be read on the way, which the
+gateway warns about at startup. It also warns about a wallet across a network with
+no credentials set, even with TLS on.
+
+At startup the gateway checks all of this (see
+[Checks at startup](#checks-at-startup)): a refused credential or method, or a wallet
+certificate it rejects, stops it. While it runs, every log line about a wallet call
+the wallet refused says why and what to change: the credentials settings above for
+`Unauthenticated`, or the method to add to `grpc_server_allow_methods` for
+`PermissionDenied`. A failed TLS handshake is logged with the TLS settings to check.
+A wallet that starts refusing the gateway while it runs (restarted with other
+credentials or a shorter allowlist) does not stop it. The refusal is logged as soon as
+a check meets it, even when that check was already failing because the wallet was
+down, and from then on like any other failing check (see
+[Invoice lifecycle and webhook events](#invoice-lifecycle-and-webhook-events));
+`GET /health` answers `503` with `wallet_connected: false` while `check_connectivity`
+is refused; and layer-1 invoices past their deadline are held open while the calls
+expiry waits for (`get_state`, `get_completed_transactions`) are refused.
 
 ## Invoice API
 
