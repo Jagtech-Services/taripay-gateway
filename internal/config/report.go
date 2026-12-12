@@ -261,7 +261,10 @@ func (c *Config) ootleWalletdWarnings() []string {
 // ootleHostIsRemote reports whether host is plainly another machine: an IP address
 // that is not a loopback address, or a name with a dot in it that is not
 // "localhost". A single-label name ("walletd") is taken to be a container on the
-// same Docker network.
+// same Docker network. Not warned about, that is safe only if nothing but the
+// gateway and the daemon is attached to that network (DEPLOYMENT.md, "Nothing else
+// on the ootle network"): anything else on it could read the API key or answer in
+// the daemon's place, and the gateway cannot see what is attached.
 func ootleHostIsRemote(host string) bool {
 	if safeurl.IsLoopbackHost(host) {
 		return false

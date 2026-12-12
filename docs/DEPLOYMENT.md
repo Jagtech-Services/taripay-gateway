@@ -719,6 +719,23 @@ Get these right:
   `http://` URL whose host is an IP address other than loopback, or a name with a
   dot in it, is logged as `INSECURE` at every start. The gateway never follows a
   redirect from the daemon.
+- **Nothing else on the `ootle` network.** The gateway believes whatever answers
+  at `walletd` on that network, over plain HTTP, and has no way to check it. Any
+  other container attached to the network can therefore get between the two: by
+  joining it under the name or alias `walletd`, or by intercepting traffic on the
+  network (for example ARP spoofing, which Docker's default container capabilities
+  allow). It can then read the gateway's API key, which reads the account and
+  every payment it received, and, worse, answer in the daemon's place: a made-up
+  `stealth_utxos.list` answer listing outputs tagged with invoices' payment IDs
+  makes the gateway confirm invoices that were never paid, and the store ship
+  their orders. Only the gateway and the daemon belong on the network, as in the
+  example. After every change to the Compose file, check that these two are all
+  it lists:
+  `docker network inspect taripay_ootle --format '{{range .Containers}}{{.Name}} {{end}}'`
+  (`taripay` is the project name the example sets). The gateway's `INSECURE` check
+  cannot see this: a single-label host name such as `walletd` is taken to be a
+  container on its own Docker network and is not warned about, whatever else is
+  attached to that network.
 - **The network.** Set `TARI_NETWORK` explicitly (`esmeralda` was tested; use `mainnet`
   for production). Do not rely on the daemon's default. It must be the network in
   `TARIPAY_NETWORK`: the gateway stops at startup if the receiving account's address
