@@ -13,6 +13,7 @@ import (
 
 	"github.com/Jagtech-Services/go-tari-lib/v3/walletGRPC"
 
+	"github.com/Jagtech-Services/taripay-gateway/internal/config"
 	"github.com/Jagtech-Services/taripay-gateway/internal/eventwatcher"
 	"github.com/Jagtech-Services/taripay-gateway/internal/walletconn"
 )
@@ -24,8 +25,44 @@ import (
 // one round trip after the stream opens, so this only has to cover a slow network;
 // it delays every startup against a healthy, idle wallet by this much.
 //
-// 2s is a PLACEHOLDER, UNCONFIRMED value, same caveat as this file's other tunables.
+// 2s is a PLACEHOLDER, UNCONFIRMED value, same caveat as the tunables in main.go: a
+// reasonable-sounding guess, not project-owner-approved.
 const eventStreamProbeWindow = 2 * time.Second
+
+// newWalletClient returns go-tari-lib's client for the layer-1 wallet at
+// cfg.WalletGRPCAddress, connected with cfg's credentials and TLS settings through
+// walletconn's dial options. walletGRPC.New performs no I/O (the connection is made
+// on first use), so a wallet that is down surfaces through the calls, not here.
+// Building the dial options reads the CA file, so a bad one is an error here,
+// before anything talks to the wallet.
+func newWalletClient(cfg *config.Config) (*walletGRPC.Client, error) {
+	opts, err := walletconn.DialOptions(walletconn.Settings{
+		Username:   cfg.WalletGRPCUsername,
+		Password:   cfg.WalletGRPCPassword,
+		CAFile:     cfg.WalletGRPCTLSCAFile,
+		ServerName: cfg.WalletGRPCTLSServerName,
+	})
+	if err != nil {
+		return nil, err
+	}
+	wallet, err := walletGRPC.New(cfg.WalletGRPCAddress, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("wallet grpc client: %w", err)
+	}
+	return wallet, nil
+}
+
+// checkL1WalletAtStartup runs the layer-1 wallet's startup checks, in order:
+// whether it accepts the gateway's connection, credentials and every method the
+// gateway uses (checkWalletAccess, holding the event stream open for up to
+// streamWindow), then which network it is on (checkL1WalletNetwork). An error means
+// the gateway must not start; a wallet that is down only gets warnings.
+func checkL1WalletAtStartup(ctx context.Context, wallet *walletGRPC.Client, network string, streamWindow time.Duration) error {
+	if err := checkWalletAccess(ctx, walletAccessProbes(wallet, streamWindow)); err != nil {
+		return err
+	}
+	return checkL1WalletNetwork(ctx, wallet.GetAddresses, network)
+}
 
 // startupProbePaymentID is the payment ID the startup check asks the wallet about.
 // No invoice uses it: invoice payment IDs are UUIDs.
@@ -81,11 +118,12 @@ func walletAccessProbes(wallet *walletGRPC.Client, streamWindow time.Duration) [
 
 // checkWalletAccess makes each probe once, each within walletRPCTimeout, and
 // returns an error, which stops the gateway, when the wallet refuses the gateway's
-// credentials or any of the methods it needs: that is a configuration error to fix
-// (in the gateway's credentials or the wallet's grpc_authentication and
-// grpc_server_allow_methods), not an outage that will pass. A credentials refusal
-// ends the check at once; refused methods are collected, so one error names all of
-// them.
+// credentials or any of the methods it needs, or when the gateway rejects the
+// wallet's TLS certificate (walletconn.IsCertificateRejected): each is a
+// configuration error to fix (in the gateway's credentials and TLS settings or the
+// wallet's grpc_authentication, certificate and grpc_server_allow_methods), not an
+// outage that will pass. A refused credential or certificate ends the check at once;
+// refused methods are collected, so one error names all of them.
 //
 // A wallet that cannot be reached only gets a warning and ends the check, as at
 // startup before: the gateway starts and waits for it. Any other error from one
@@ -108,6 +146,9 @@ func checkWalletAccess(ctx context.Context, probes []walletAccessProbe) error {
 			return fmt.Errorf("layer-1 wallet: %w; refusing to start", err)
 		case code == codes.PermissionDenied:
 			refused = append(refused, p.method)
+		case walletconn.IsCertificateRejected(err):
+			// Checked before walletUnreachable: gRPC reports it as Unavailable too.
+			return fmt.Errorf("layer-1 wallet: %w; refusing to start", err)
 		case walletUnreachable(err):
 			if len(refused) == 0 {
 				log.Printf("gateway: WARNING: layer-1 wallet not reachable yet, so whether it accepts the gateway's gRPC credentials and allows the methods the gateway uses could not be checked at startup: %v", err)

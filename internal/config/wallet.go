@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"strings"
 	"unicode/utf8"
@@ -89,26 +90,48 @@ func checkWalletGRPCCredentials(username, password string) error {
 	return nil
 }
 
-// walletGRPCHost returns the host in a gRPC dial target: "wallet" for
-// "wallet:18143" or "dns:///wallet:18143", "::1" for "[::1]:18143". An empty host
-// (":18143") is "localhost", because gRPC dials the local machine for it as
-// net.Dial does. It reports false for a target with no host, such as a unix socket,
-// or a resolver scheme it does not know.
-func walletGRPCHost(target string) (string, bool) {
-	endpoint := target
-	if scheme, rest, ok := strings.Cut(target, "://"); ok {
-		switch scheme {
-		case "dns", "passthrough":
-			// scheme://[authority]/endpoint
-			_, ep, found := strings.Cut(rest, "/")
-			if !found {
-				return "", false
-			}
-			endpoint = ep
-		default:
-			return "", false
+// splitWalletGRPCTarget reads a gRPC dial target the way grpc-go does
+// (ClientConn.initParsedTargetAndResolverBuilder and resolver.Target.Endpoint,
+// checked at v1.72.0): the target is parsed as a URL, and when its scheme names one
+// of gRPC's built-in resolvers ("dns", "passthrough", "unix", "unix-abstract"; the
+// gateway registers no others) the endpoint is the URL's path, or its opaque part,
+// without a leading "/". That covers "dns:///wallet:18143",
+// "dns://8.8.8.8/wallet:18143" and the opaque "dns:wallet:18143" alike. Any other
+// target, including "wallet:18143" (which parses with the scheme "wallet"), is
+// dialled as host:port through gRPC's default dns resolver, so it is returned whole
+// with the scheme "dns".
+//
+// A target with "://" and a scheme gRPC has no resolver for is returned with that
+// scheme and no endpoint: gRPC would dial it as a host name, which fails.
+func splitWalletGRPCTarget(target string) (scheme, endpoint string) {
+	u, err := url.Parse(target)
+	if err != nil {
+		// Such as "127.0.0.1:18143" or "[::1]:18143", which are not URLs.
+		return "dns", target
+	}
+	switch u.Scheme {
+	case "dns", "passthrough", "unix", "unix-abstract":
+		endpoint = u.Path
+		if endpoint == "" {
+			endpoint = u.Opaque
 		}
-	} else if strings.HasPrefix(target, "unix:") || strings.HasPrefix(target, "unix-abstract:") {
+		return u.Scheme, strings.TrimPrefix(endpoint, "/")
+	}
+	if strings.Contains(target, "://") {
+		return u.Scheme, ""
+	}
+	return "dns", target
+}
+
+// walletGRPCHost returns the host in a gRPC dial target: "wallet" for
+// "wallet:18143", "dns:///wallet:18143" or "dns:wallet:18143", "::1" for
+// "[::1]:18143". An empty host (":18143") is "localhost", because gRPC dials the
+// local machine for it as net.Dial does. It reports false for a target with no
+// host, such as a unix socket, or a resolver scheme gRPC does not know (see
+// splitWalletGRPCTarget).
+func walletGRPCHost(target string) (string, bool) {
+	scheme, endpoint := splitWalletGRPCTarget(target)
+	if scheme != "dns" && scheme != "passthrough" {
 		return "", false
 	}
 	host, _, err := net.SplitHostPort(endpoint)
@@ -126,7 +149,7 @@ func walletGRPCHost(target string) (string, bool) {
 // a network: on a loopback address, by the name localhost, or over a unix socket.
 // Anything else, including a target whose host cannot be read, counts as remote.
 func walletGRPCIsLocal(target string) bool {
-	if strings.HasPrefix(target, "unix:") || strings.HasPrefix(target, "unix-abstract:") {
+	if scheme, _ := splitWalletGRPCTarget(target); scheme == "unix" || scheme == "unix-abstract" {
 		return true
 	}
 	host, ok := walletGRPCHost(target)

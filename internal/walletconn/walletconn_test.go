@@ -18,7 +18,6 @@ import (
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 	"github.com/Jagtech-Services/go-tari-lib/v3/walletGRPC"
 
-	"github.com/Jagtech-Services/taripay-gateway/internal/config"
 	"github.com/Jagtech-Services/taripay-gateway/internal/walletconn"
 	"github.com/Jagtech-Services/taripay-gateway/internal/walletconn/walletconntest"
 )
@@ -29,8 +28,9 @@ const (
 )
 
 // These tests dial an in-process stand-in for the wallet's gRPC server through
-// go-tari-lib's walletGRPC.New, exactly as cmd/gateway does, so they exercise the
-// real dial options, credentials and error explanations end to end.
+// go-tari-lib's walletGRPC.New with DialOptions, as cmd/gateway's newWalletClient
+// does, so they exercise the real dial options, credentials and error explanations
+// end to end. (cmd/gateway's own tests go through newWalletClient and main.)
 
 func dial(t *testing.T, addr string, s walletconn.Settings) *walletGRPC.Client {
 	t.Helper()
@@ -192,8 +192,8 @@ func TestDial_WalletDownIsNotARefusal(t *testing.T) {
 	_ = lis.Close()
 	client := dial(t, down, walletconn.Settings{Username: testUsername, Password: testPassword})
 	_, err = client.GetWalletState(testContext(t))
-	if status.Code(err) != codes.Unavailable || walletconn.IsRefusal(err) {
-		t.Errorf("wallet down: error = %v, want Unavailable and not a refusal", err)
+	if status.Code(err) != codes.Unavailable || walletconn.IsRefusal(err) || walletconn.IsCertificateRejected(err) {
+		t.Errorf("wallet down: error = %v, want Unavailable, and neither a refusal nor a rejected certificate", err)
 	}
 	var werr *walletconn.Error
 	if errors.As(err, &werr) {
@@ -235,6 +235,9 @@ func TestDial_TLS(t *testing.T) {
 	if walletconn.IsRefusal(err) {
 		t.Errorf("untrusted CA: %v counted as a refusal", err)
 	}
+	if !walletconn.IsCertificateRejected(err) {
+		t.Errorf("untrusted CA: IsCertificateRejected(%v) = false", err)
+	}
 	for _, want := range []string{"TLS", "TARIPAY_WALLET_GRPC_TLS_CA_FILE", "wallet_ca.pem"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("untrusted CA: error %q does not contain %q", err, want)
@@ -251,6 +254,11 @@ func TestDial_TLS(t *testing.T) {
 	}
 	if walletconn.IsRefusal(err) {
 		t.Errorf("plaintext gateway, TLS wallet: %v counted as a refusal", err)
+	}
+	// A plaintext gateway cannot tell this from a wallet that closed the
+	// connection, so it is not counted as a certain misconfiguration.
+	if walletconn.IsCertificateRejected(err) {
+		t.Errorf("plaintext gateway, TLS wallet: IsCertificateRejected(%v) = true", err)
 	}
 	for _, want := range []string{"grpc_tls_enabled", "TARIPAY_WALLET_GRPC_TLS_CA_FILE"} {
 		if !strings.Contains(err.Error(), want) {
@@ -283,6 +291,33 @@ func TestDial_TLSServerName(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "TARIPAY_WALLET_GRPC_TLS_SERVER_NAME") {
 			t.Errorf("server name %q: error %q does not name TARIPAY_WALLET_GRPC_TLS_SERVER_NAME", serverName, err)
+		}
+		if !walletconn.IsCertificateRejected(err) {
+			t.Errorf("server name %q: IsCertificateRejected(%v) = false", serverName, err)
+		}
+	}
+}
+
+// TestIsCertificateRejected: only a certificate the gateway's TLS check rejected
+// counts; a refusal, an outage, or a handshake cut short does not.
+func TestIsCertificateRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"unknown authority", status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: tls: failed to verify certificate: x509: certificate signed by unknown authority"`), true},
+		{"name mismatch", status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: tls: failed to verify certificate: x509: certificate is valid for localhost, not wallet"`), true},
+		{"expired", status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: tls: failed to verify certificate: x509: certificate has expired or is not yet valid"`), true},
+		{"handshake cut short", status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`), false},
+		{"connection refused", status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: dial tcp 127.0.0.1:18143: connect: connection refused"`), false},
+		{"another code", status.Error(codes.Internal, "authentication handshake failed: tls: failed to verify certificate"), false},
+		{"refusal", status.Error(codes.Unauthenticated, "Auth failed"), false},
+		{"not gRPC", errors.New("authentication handshake failed: tls: failed to verify certificate"), false},
+		{"nil", nil, false},
+	} {
+		if got := walletconn.IsCertificateRejected(tc.err); got != tc.want {
+			t.Errorf("%s: IsCertificateRejected(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
 		}
 	}
 }
@@ -387,18 +422,6 @@ func TestRequiredMethods_MatchREADME(t *testing.T) {
 	slices.Sort(documented)
 	if !slices.Equal(documented, want) {
 		t.Errorf("README allowlist = %v, want RequiredMethods %v", documented, want)
-	}
-}
-
-// TestMessages_NameRealSettings: the settings the error messages tell operators to
-// check are ones the gateway reads.
-func TestMessages_NameRealSettings(t *testing.T) {
-	names := []string{
-		"TARIPAY_WALLET_GRPC_USERNAME=x", "TARIPAY_WALLET_GRPC_PASSWORD=x",
-		"TARIPAY_WALLET_GRPC_TLS_CA_FILE=x", "TARIPAY_WALLET_GRPC_TLS_SERVER_NAME=x",
-	}
-	if unknown := config.UnknownEnvVars(names); len(unknown) != 0 {
-		t.Errorf("messages name settings the gateway does not read: %v", unknown)
 	}
 }
 

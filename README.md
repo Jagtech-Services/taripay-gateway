@@ -81,9 +81,14 @@ test suite at a throwaway database.
   the event stream open for up to two seconds) and stops if the wallet refuses its
   credentials, or any method because the wallet's `grpc_server_allow_methods` leaves
   it out; the error says which settings to check or lists every method to add. A
-  wallet that cannot be reached yet only gets a warning, and the gateway starts. A
-  wallet address that is not a loopback address while TLS is off is warned about,
-  loudly (`INSECURE`) when a password would be sent with it in clear. See
+  wallet TLS certificate the gateway rejects (issued by another CA than the CA
+  file's, not naming the server name, or expired) stops it too, with the TLS
+  settings to check. A wallet that cannot be reached yet only gets a warning, and
+  the gateway starts. A wallet reached across a network (an address that is neither
+  a loopback address nor a unix socket) is warned about while TLS is off, loudly
+  (`INSECURE`) when a password would be sent with it in clear, and loudly whenever no
+  wallet credentials are set, TLS or not: a wallet the gateway can use without
+  credentials answers anyone who can reach it. See
   [Securing the wallet connection](#securing-the-wallet-connection).
 - **Network.** Every address a wallet hands out for an invoice must belong to the
   configured network: `mainnet`, `esmeralda`, `nextnet`, `stagenet`, `igor` or
@@ -124,8 +129,18 @@ can run programs on the host.
 The wallet settings below go in the `[wallet]` section of the wallet's config file.
 Their names, and the `create-tls-certs` command, were checked against the
 tari-project/tari source at release `v6.3.0` and on the `development` branch (commit
-`21e28a8`) on 2026-12-11. If a later wallet refuses one, compare with its
-`common/config/presets/d_console_wallet.toml` and `base_layer/wallet/src/config.rs`.
+`21e28a8`) on 2026-12-11.
+
+**`grpc_server_allow_methods` needs `minotari_console_wallet` v6.3.0 or later** (it
+first appeared in the pre-release `v6.3.0-pre.6`). Credentials and TLS are older:
+`v6.2.0` already has them. An earlier wallet does not know the allowlist: with
+`grpc_server_allow_methods` in its config file it refuses to start, blaming "an
+environment variable or -p override" for an unrecognized config field, and without
+it it serves every method, `transfer` included. Do not delete the setting to get
+such a wallet running; upgrade the wallet. If a later wallet refuses a setting,
+compare with its `common/config/presets/d_console_wallet.toml` and
+`base_layer/wallet/src/config.rs`; the method names the allowlist accepts are in
+`base_layer/wallet/src/grpc_method.rs`.
 
 ### On the wallet
 
@@ -154,7 +169,22 @@ minotari_console_wallet --auto-exit create-tls-certs
 The command opens the wallet like any other wallet command (so it needs the wallet's
 password), writes three files to the wallet's config directory (its `config_dir`, by
 default `config/wallet` in the wallet's base directory), `wallet_ca.pem`, `server.pem`
-and `server.key`, and exits. Then set
+and `server.key`, and exits. Run it as the wallet's own user, with the same
+`--base-path`, `--network` and `-c`/`--config` options the wallet normally runs with
+(as in its systemd unit or container command): the base directory is the base path
+plus the network, so without them the command opens, or starts creating, a wallet
+under `~/.tari/<network>/` instead, and the real wallet then fails to start with TLS
+on because its own config directory has no `server.pem`. The command writes
+`server.key` with the default file mode, readable by every user on the host under the
+usual umask, so restrict it at once:
+
+```sh
+chmod 600 <config_dir>/server.key
+```
+
+Anyone who can read that key can pose as the wallet to the gateway (for example on
+the wallet's port while the wallet is down), feeding it invented payments and
+collecting its credentials. Then set
 
 ```toml
 grpc_tls_enabled = true
@@ -168,7 +198,9 @@ not keep the CA's own private key, so no other certificate can ever chain to
 wallet warns, when it makes them, that self-signed certificates are risky. The risk is
 a client that cannot tell such a certificate from an attacker's; the gateway accepts
 only a certificate that chains to the CA file you give it, never one from the
-system's CA store.)
+system's CA store.) TLS proves the wallet to the gateway, not the gateway to the
+wallet: the wallet asks clients for no certificate, so it is the credentials above
+that keep others from using its port.
 
 The certificate names only `localhost`, `127.0.0.1` and `0.0.0.0`. A gateway that
 reaches the wallet by any other name, such as a Docker service name like `wallet` or
@@ -194,8 +226,13 @@ grpc_server_allow_methods = [
 ]
 ```
 
-The wallet's default config file already has a `grpc_server_allow_methods` list with
-every method in it: replace that list rather than adding a second one. Without
+A config file the wallet created at v6.3.0 or later already has a
+`grpc_server_allow_methods` list with every method in it: replace that list rather
+than adding a second one. The wallet never rewrites a config file that exists, so one
+created by an earlier version has no list after an upgrade, and a wallet whose config
+has none serves every method: add the list. The gateway's startup check only confirms
+that the eight methods it needs are allowed; it cannot tell whether the others are
+refused, so read the list back yourself. Without
 `transfer` and the other spending methods, someone who takes over the gateway's host,
 or its place on the network, and with it the gateway's credentials, can read the
 wallet's balance and payments through this port but cannot spend from it. The wallet
@@ -221,12 +258,14 @@ The credentials go with every call, the event stream included, as HTTP Basic
 credentials (`authorization: Basic …` metadata), the form the wallet expects. They
 are sent whether or not TLS is on, because a wallet on loopback without TLS is the
 common setup; over a network without TLS they can be read on the way, which the
-gateway warns about at startup.
+gateway warns about at startup. It also warns about a wallet across a network with
+no credentials set, even with TLS on.
 
 At startup the gateway checks all of this (see
-[Checks at startup](#checks-at-startup)). While it runs, every log line about a
-wallet call the wallet refused says why and what to change: the credentials settings
-above for `Unauthenticated`, or the method to add to `grpc_server_allow_methods` for
+[Checks at startup](#checks-at-startup)): a refused credential or method, or a wallet
+certificate it rejects, stops it. While it runs, every log line about a wallet call
+the wallet refused says why and what to change: the credentials settings above for
+`Unauthenticated`, or the method to add to `grpc_server_allow_methods` for
 `PermissionDenied`. A failed TLS handshake is logged with the TLS settings to check.
 
 ## Invoice API
