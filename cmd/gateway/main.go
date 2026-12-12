@@ -116,7 +116,12 @@ const (
 
 // eventWatcherHealthyRun is how long the live event stream must stay open for the
 // reconnect backoff to start again from eventWatcherInitialBackoff, so one long
-// outage does not slow every later reconnect.
+// outage does not slow every later reconnect. It is also how long a stream that
+// had been failing must stay open to be logged as succeeding again
+// (runEventWatcherWithBackoff), so the log calls the stream recovered exactly when
+// the backoff does. One minute is a PLACEHOLDER, UNCONFIRMED value: long enough
+// that a wallet which accepts the stream and drops it at once is not counted as
+// back, short against the two-minute wallet check that covers the gap.
 const eventWatcherHealthyRun = time.Minute
 
 // walletRPCTimeout bounds every unary wallet gRPC call this gateway makes (address
