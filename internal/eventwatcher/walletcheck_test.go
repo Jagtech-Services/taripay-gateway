@@ -280,12 +280,57 @@ func TestReconcileClosed_FindsLatePaymentTheStreamMissed(t *testing.T) {
 	if n, err := w.Reconcile(ctx, wallet.lookup); err != nil || n != 0 {
 		t.Fatalf("Reconcile() = %d, %v; want 0 open invoices", n, err)
 	}
-	// A window that ends before the invoice's expiry does not include it.
-	if n, err := w.ReconcileClosed(ctx, wallet.lookup, time.Now()); err != nil || n != 0 {
-		t.Fatalf("ReconcileClosed(now) = %d, %v; want 0, nil", n, err)
+	// A window that starts after the invoice expired and closed does not include
+	// it. (A minute ahead, in case the database's clock, which dates the close,
+	// runs a little ahead of this process's.)
+	if n, err := w.ReconcileClosed(ctx, wallet.lookup, time.Now().Add(time.Minute)); err != nil || n != 0 {
+		t.Fatalf("ReconcileClosed(now+1m) = %d, %v; want 0, nil", n, err)
 	}
 	if n, err := w.ReconcileClosed(ctx, wallet.lookup, time.Now().Add(-24*time.Hour)); err != nil || n != 1 {
 		t.Fatalf("ReconcileClosed(-24h) = %d, %v; want 1, nil", n, err)
+	}
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 1000 {
+		t.Fatalf("status %q received %d, want expired / 1000", got.Status, got.AmountReceivedUTari)
+	}
+	wantWebhooks(EventInvoiceExpired, EventPaymentLate)
+}
+
+// An invoice the expiry gate held open past the look-back window (its deadline is
+// 25 hours old when the wallet comes back) has only just closed, so the look-back
+// still covers it: a payment to it from a stale checkout page whose live event was
+// missed is recorded and reported late. The window counts from when the invoice
+// closed, not from its deadline.
+func TestReconcileClosed_FindsPaymentToAnInvoiceHeldPastTheWindow(t *testing.T) {
+	wallet := newFakeWallet(100)
+	store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	inv, err := store.Create(ctx, "order-held-past-window", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	setExpiresAt(t, store, inv, time.Now().Add(-25*time.Hour))
+
+	// The wallet is down: the invoice is held.
+	wallet.statusErr = errors.New("connection refused")
+	if _, err := w.Reconcile(ctx, wallet.lookup); err == nil {
+		t.Fatal("Reconcile() with the wallet down: error = nil")
+	}
+	mustExpire(t, w, 0)
+
+	// The wallet is back, nothing was paid: the invoice is expired now.
+	wallet.statusErr = nil
+	if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	mustExpire(t, w, 1)
+
+	// A payment arrives after it closed, and its live event is missed.
+	txn := minedTxn(oneSidedConfirmed, 9, 1000, 90)
+	txn.Timestamp = uint64(time.Now().Unix())
+	wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{txn}
+
+	if n, err := w.ReconcileClosed(ctx, wallet.lookup, time.Now().Add(-24*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("ReconcileClosed(-24h) = %d, %v; want the invoice that closed just now, although its deadline is 25 hours old", n, err)
 	}
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 1000 {
 		t.Fatalf("status %q received %d, want expired / 1000", got.Status, got.AmountReceivedUTari)

@@ -472,10 +472,16 @@ type execer interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 }
 
+// updateStatus also records when the invoice closed: closed_at is set the first
+// time it reaches a terminal status and kept after that, and is NULL while it is
+// open. ListClosedPaymentIDsSince keys on it.
 func updateStatus(ctx context.Context, db execer, id uuid.UUID, status string, confirmedAt *time.Time) error {
 	tag, err := db.Exec(ctx, `
-		UPDATE invoices SET status = $2, confirmed_at = $3 WHERE id = $1
-	`, id, status, confirmedAt)
+		UPDATE invoices
+		SET status = $2, confirmed_at = $3,
+		    closed_at = CASE WHEN $4::boolean THEN COALESCE(closed_at, now()) END
+		WHERE id = $1
+	`, id, status, confirmedAt, TerminalStatuses[status])
 	if err != nil {
 		return fmt.Errorf("invoice: update status: %w", err)
 	}
@@ -810,11 +816,15 @@ func (s *Store) ListUnsettledPaymentIDs(ctx context.Context, chain string) ([]st
 }
 
 // ListClosedPaymentIDsSince returns the payment IDs of closed (terminal) invoices
-// on chain whose expires_at is after since, oldest first. The expiry time stands
-// in for the time the invoice closed: an invoice is never closed long after it
-// expires, and one cancelled or confirmed early still has its expiry within the
-// window. It feeds the look-back that catches payments to recently closed
-// invoices that the live event stream missed.
+// on chain that closed, or whose expires_at passed, after since: the later of
+// closed_at and expires_at is after since. Oldest first. It feeds the look-back
+// that catches payments to recently closed invoices that the live event stream
+// missed. closed_at matters because expiry waits for the wallet: an unpaid invoice
+// can be closed long after its expires_at (for as long as the wallet is down,
+// stuck or catching up), and a payment to it from a stale checkout page must
+// still be looked for. expires_at matters for one cancelled or confirmed early,
+// which a customer can still pay until its deadline, and for invoices closed
+// before closed_at was recorded (NULL, which GREATEST ignores).
 func (s *Store) ListClosedPaymentIDsSince(ctx context.Context, chain string, since time.Time) ([]string, error) {
 	terminal := make([]string, 0, len(TerminalStatuses))
 	for status := range TerminalStatuses {
@@ -823,8 +833,8 @@ func (s *Store) ListClosedPaymentIDsSince(ctx context.Context, chain string, sin
 	rows, err := s.db.Query(ctx, `
 		SELECT payment_id
 		FROM invoices
-		WHERE chain = $1 AND status = ANY($2) AND expires_at > $3
-		ORDER BY expires_at ASC
+		WHERE chain = $1 AND status = ANY($2) AND GREATEST(expires_at, closed_at) > $3
+		ORDER BY GREATEST(expires_at, closed_at) ASC
 	`, chain, terminal, since)
 	if err != nil {
 		return nil, fmt.Errorf("invoice: list closed payment ids: %w", err)
