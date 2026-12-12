@@ -80,7 +80,9 @@ import (
 //
 // Nothing else closes a held invoice either: a transaction first seen after its
 // deadline (which would otherwise close it as late) is not recorded until the
-// invoice has been decided (errHeldForWallet in applyChainTransaction).
+// invoice has been decided (errHeldForWallet in applyChainTransaction). If the
+// invoice is then expired, the sweep records it in the same database transaction
+// (closeInvoiceTx), so the expired invoice shows it from the start.
 //
 // The Ootle wallet daemon lists an output only after its next periodic scan, so
 // for Ootle the margin is at least that scan delay (WithOotleListLag), and after a

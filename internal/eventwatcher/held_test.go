@@ -1,0 +1,269 @@
+package eventwatcher
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
+
+	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
+	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
+	"github.com/Jagtech-Services/taripay-gateway/internal/webhook"
+)
+
+// webhookPayload returns the payload of the one queued webhook for event, failing
+// the test if there is not exactly one.
+func webhookPayload(t *testing.T, webhookStore *webhook.Store, event string) webhook.Payload {
+	t.Helper()
+	deliveries, err := webhookStore.ListRecent(context.Background(), 100)
+	if err != nil {
+		t.Fatalf("ListRecent() error = %v", err)
+	}
+	var found []webhook.Payload
+	for _, d := range deliveries {
+		var p webhook.Payload
+		if err := json.Unmarshal(d.Payload, &p); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		if p.Event == event {
+			found = append(found, p)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("%d %s webhooks queued, want 1", len(found), event)
+	}
+	return found[0]
+}
+
+// mustSnapshot reads an invoice with its unconfirmed total, as GET /invoice does.
+func mustSnapshot(t *testing.T, store *invoice.Store, inv *invoice.Invoice) *invoice.Snapshot {
+	t.Helper()
+	snap, err := store.GetSnapshot(context.Background(), inv.ID)
+	if err != nil {
+		t.Fatalf("GetSnapshot() error = %v", err)
+	}
+	return snap
+}
+
+// A layer-1 payment first seen after the deadline of an invoice expiry is holding
+// is not recorded while the invoice is held (errHeldForWallet). When the sweep then
+// expires the invoice, the payment the gateway has already seen must be on the
+// invoice when invoice.expired goes out, in the same database transaction: a store
+// that reads the expired invoice must see the money and not bill the order again.
+// Before, it showed nothing received or seen until the next closed-invoice
+// look-back, up to 30 minutes later.
+func TestExpiryGate_HeldLatePaymentIsRecordedWithInvoiceExpired(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// minedAt is the payment's block at tip 100 with depth 10: 98 is in
+		// flight, 80 is at depth.
+		minedAt      uint64
+		wantSeen     uint64
+		wantReceived uint64
+		wantEvents   []string
+		// liveEvent: the payment arrives as a live event while the invoice is
+		// held, and expiry is released without a Reconcile pass reading it again.
+		liveEvent bool
+	}{
+		{"found by a wallet check, in flight", 98, 1000, 0, []string{EventInvoiceExpired}, false},
+		{"found by a wallet check, at depth", 80, 0, 1000, []string{EventInvoiceExpired, EventPaymentLate}, false},
+		{"live event, in flight", 98, 1000, 0, []string{EventInvoiceExpired}, true},
+		{"live event, at depth", 80, 0, 1000, []string{EventInvoiceExpired, EventPaymentLate}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wallet := newFakeWallet(100)
+			invoiceStore, webhookStore := setupStores(t)
+			w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil).
+				WithSettleGrace(time.Hour).
+				WithConfirmationDepth(10, wallet.tipHeight, wallet.lookup).
+				WithExpiryGate(wallet.status, 0, 0, 0)
+			ctx := context.Background()
+			inv := heldOverdueInvoice(t, invoiceStore, w, wallet, "order-held-late")
+
+			status := tari_generated.TransactionStatus_TRANSACTION_STATUS_ONE_SIDED_UNCONFIRMED
+			if tc.minedAt <= 91 {
+				status = oneSidedConfirmed
+			}
+			late := minedTxn(status, 12, 1000, tc.minedAt)
+			late.Timestamp = uint64(time.Now().Add(-30 * time.Second).Unix()) // after the deadline
+			wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{late}
+
+			if tc.liveEvent {
+				w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Unconfirmed", "12", 1000))
+				if snap := mustSnapshot(t, invoiceStore, inv); snap.Invoice.Status != invoice.StatusPending || snap.AmountSeenUTari != 0 {
+					t.Fatalf("after the live event: status %q seen %d, want pending / 0 (held)", snap.Invoice.Status, snap.AmountSeenUTari)
+				}
+				// A complete check that did not read the payment again releases
+				// the invoice.
+				w.noteL1Pass(time.Now(), WalletStatus{ScannedHeight: 100, Online: true}, true, "")
+			} else {
+				if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+					t.Fatalf("Reconcile() error = %v", err)
+				}
+				if snap := mustSnapshot(t, invoiceStore, inv); snap.Invoice.Status != invoice.StatusPending || snap.AmountSeenUTari != 0 {
+					t.Fatalf("after the releasing pass: status %q seen %d, want pending / 0 (held)", snap.Invoice.Status, snap.AmountSeenUTari)
+				}
+			}
+
+			mustExpire(t, w, 1)
+			snap := mustSnapshot(t, invoiceStore, inv)
+			if snap.Invoice.Status != invoice.StatusExpired || snap.AmountSeenUTari != tc.wantSeen || snap.Invoice.AmountReceivedUTari != tc.wantReceived {
+				t.Fatalf("after expiry: status %q seen %d received %d, want expired / %d / %d: the store would read nothing received and bill the order again",
+					snap.Invoice.Status, snap.AmountSeenUTari, snap.Invoice.AmountReceivedUTari, tc.wantSeen, tc.wantReceived)
+			}
+			if got := webhookPayload(t, webhookStore, EventInvoiceExpired).AmountReceivedUTari; got != tc.wantReceived {
+				t.Errorf("invoice.expired amount_received_utari = %d, want %d", got, tc.wantReceived)
+			}
+			if got, want := firstSeenAt(t, invoiceStore, inv, "12"), time.Unix(int64(late.Timestamp), 0); !got.Equal(want) {
+				t.Errorf("first_seen_at = %v, want the wallet's date %v", got, want)
+			}
+			wantEvents(t, webhookStore, tc.wantEvents...)
+			if n := len(w.held.list(inv.PaymentID)); n != 0 {
+				t.Errorf("%d held transaction(s) still remembered after the invoice closed, want 0", n)
+			}
+
+			// The order may not be billed again: the store reads money on it.
+			// Later wallet checks change nothing.
+			if _, err := w.ReconcileClosed(ctx, wallet.lookup, time.Now().Add(-24*time.Hour)); err != nil {
+				t.Fatalf("ReconcileClosed() error = %v", err)
+			}
+			wantEvents(t, webhookStore, tc.wantEvents...)
+		})
+	}
+}
+
+// The same for an Ootle output held back while its invoice was held: it is on the
+// invoice when invoice.expired goes out, not only after the next poll.
+func TestOotlePoll_HeldOutputIsRecordedWithInvoiceExpired(t *testing.T) {
+	store, w, wantWebhooks := ootleStores(t)
+	w.WithExpiryGate(nil, 0, 0, 0)
+	inv := ootleInvoice(t, store, "order-ootle-held-expired", 1000)
+	makeOverdue(t, store, inv)
+	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-late", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	p := w.NewOotlePoller(wallet.list)
+
+	mustPoll(t, p, 0) // held, and the poll releases the invoice
+	mustExpire(t, w, 1)
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 1000 {
+		t.Fatalf("right after expiry: status %q received %d, want expired / 1000", got.Status, got.AmountReceivedUTari)
+	}
+	wantWebhooks(EventInvoiceExpired, EventPaymentLate)
+
+	// The next poll finds it recorded and reports nothing more.
+	mustPoll(t, p, 1)
+	wantWebhooks(EventInvoiceExpired, EventPaymentLate)
+	if len(p.heldBack) != 0 {
+		t.Errorf("heldBack = %v after the output was recorded, want empty", p.heldBack)
+	}
+}
+
+// Cancelling an invoice whose late payment the gateway has seen but held records
+// the payment with the cancel, so the cancelled invoice shows it.
+func TestCancel_RecordsAHeldLatePayment(t *testing.T) {
+	wallet := newFakeWallet(100)
+	store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	inv := heldOverdueInvoice(t, store, w, wallet, "order-held-cancel")
+	late := minedTxn(oneSidedUnconfirmed, 12, 1000, 98)
+	late.Timestamp = uint64(time.Now().Add(-30 * time.Second).Unix())
+	wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{late}
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Unconfirmed", "12", 1000))
+
+	if _, err := w.Cancel(ctx, inv.ID); err != nil {
+		t.Fatalf("Cancel() error = %v", err)
+	}
+	if snap := mustSnapshot(t, store, inv); snap.Invoice.Status != invoice.StatusCancelled || snap.AmountSeenUTari != 1000 {
+		t.Fatalf("after cancel: status %q seen %d, want cancelled / 1000", snap.Invoice.Status, snap.AmountSeenUTari)
+	}
+	wantWebhooks(EventInvoiceCancelled)
+	if n := len(w.held.list(inv.PaymentID)); n != 0 {
+		t.Errorf("%d held transaction(s) still remembered after the cancel, want 0", n)
+	}
+
+	// It confirms later: reported as late.
+	wallet.tip = 120
+	if _, err := w.ConfirmDue(ctx, wallet.lookup); err != nil {
+		t.Fatalf("ConfirmDue() error = %v", err)
+	}
+	wantWebhooks(EventInvoiceCancelled, EventPaymentLate)
+}
+
+// A held transaction the ledger can never record must not keep its invoice from
+// expiring: the invoice is expired without it, and the log says so.
+func TestExpiryGate_HeldTransactionThatCannotBeRecordedDoesNotBlockExpiry(t *testing.T) {
+	wallet := newFakeWallet(100)
+	store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+	inv := heldOverdueInvoice(t, store, w, wallet, "order-held-unrecordable")
+	// Remembered as held, with an amount the ledger refuses.
+	w.held.note(inv.PaymentID, heldTx{txID: "13", txStatus: invoice.StatusConfirmed, walletStatus: "One-Sided Confirmed", amount: 1 << 63, observedAt: time.Now()})
+	w.noteL1Pass(time.Now(), WalletStatus{ScannedHeight: 100, Online: true}, true, "")
+
+	logged := captureLog(t)
+	mustExpire(t, w, 1)
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 0 {
+		t.Fatalf("status %q received %d, want expired / 0", got.Status, got.AmountReceivedUTari)
+	}
+	wantWebhooks(EventInvoiceExpired)
+	if !strings.Contains(logged.String(), "NEEDS MANUAL REVIEW") {
+		t.Errorf("log does not flag the transaction that could not be recorded:\n%s", logged)
+	}
+}
+
+// A transient failure recording a held transaction leaves the invoice for the next
+// sweep, rather than expiring it without the payment.
+func TestExpiryGate_HeldTransactionRecordFailureIsRetried(t *testing.T) {
+	wallet := newFakeWallet(100)
+	store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	inv := heldOverdueInvoice(t, store, w, wallet, "order-held-retry")
+	late := minedTxn(oneSidedUnconfirmed, 12, 1000, 98)
+	late.Timestamp = uint64(time.Now().Add(-30 * time.Second).Unix())
+	wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{late}
+	if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+
+	failNextLedgerInsert(t, store)
+	mustExpire(t, w, 0)
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending {
+		t.Fatalf("status %q after a failed expiry, want pending", got.Status)
+	}
+	mustExpire(t, w, 1)
+	if snap := mustSnapshot(t, store, inv); snap.Invoice.Status != invoice.StatusExpired || snap.AmountSeenUTari != 1000 {
+		t.Fatalf("status %q seen %d, want expired / 1000", snap.Invoice.Status, snap.AmountSeenUTari)
+	}
+	wantWebhooks(EventInvoiceExpired)
+}
+
+// A held transaction that is later recorded some other way (here: the invoice is
+// paid on time after all, and the late payment is recorded as an overpayment) is
+// forgotten.
+func TestHeldTransactionsAreForgottenOnceRecorded(t *testing.T) {
+	wallet := newFakeWallet(100)
+	store, w, _ := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	inv := heldOverdueInvoice(t, store, w, wallet, "order-held-forget")
+	late := minedTxn(oneSidedConfirmed, 12, 1000, 80)
+	late.Timestamp = uint64(time.Now().Add(-30 * time.Second).Unix())
+	wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{late}
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Confirmed", "12", 1000))
+	if n := len(w.held.list(inv.PaymentID)); n != 1 {
+		t.Fatalf("%d held transaction(s) remembered, want 1", n)
+	}
+
+	onTime := minedTxn(oneSidedConfirmed, 11, 1000, 80)
+	onTime.Timestamp = uint64(time.Now().Add(-5 * time.Minute).Unix())
+	wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{late, onTime}
+	if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 2000 {
+		t.Fatalf("status %q received %d, want confirmed / 2000", got.Status, got.AmountReceivedUTari)
+	}
+	if n := len(w.held.list(inv.PaymentID)); n != 0 {
+		t.Errorf("%d held transaction(s) still remembered, want 0", n)
+	}
+}
