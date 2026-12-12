@@ -2,6 +2,7 @@ package eventwatcher
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -11,53 +12,133 @@ import (
 
 // Expiry waits for the wallet.
 //
-// An unpaid invoice is only expired once the gateway has had a complete look at
-// the wallet that started after the invoice's deadline. Without that rule, an
-// invoice paid on time would be expired whenever the wallet was down, behind or
-// unreachable at its deadline, and the payment would later be reported as late,
-// leaving the merchant to sort out a paid but cancelled order by hand.
+// An unpaid invoice is only expired once the gateway can tell that a payment made
+// before its deadline would have been found. Without that rule, an invoice paid on
+// time would be expired whenever the wallet was down, behind or unreachable at its
+// deadline, and the payment would later be reported as late, leaving the merchant
+// to sort out a paid but cancelled order by hand.
 //
-// For layer 1, a complete look is a Reconcile pass in which the wallet answered
-// for every open invoice and reported itself online with a chain height that is
-// still moving. For Ootle it is a poll that listed the wallet's outputs and
-// recorded all of them. The gateway also waits a short margin past the deadline,
-// so a payment mined (or committed) just before the deadline has time to reach
-// the wallet.
+// For Ootle that is a poll that listed the wallet's outputs and recorded all of
+// them, and that started at least the check margin after the deadline.
 //
-// After the layer-1 wallet has been unreachable, offline or stuck, and when the
-// gateway starts, passes count again only once the wallet has looked healthy for
-// a recovery period, which gives a wallet that is catching up on missed blocks
-// time to find payments in them.
+// For layer 1 it takes more, because the wallet can answer every call while seeing
+// nothing new: its base node may be stuck, or the wallet may still be scanning
+// blocks it missed. The wallet's state (GetState) gives only the height it has
+// scanned the chain to and whether it has a base-node connection, not the chain's
+// tip; its has_done_initial_validation flag has been seen to stay false for over
+// fifteen minutes on a healthy wallet, so it cannot be used either. So the
+// gateway judges the wallet by how its scanned height moves between Reconcile
+// passes, which run every couple of minutes, and an invoice whose deadline is D is
+// released once:
+//
+//  1. a pass that started more than the margin after D read the scanned height,
+//  2. a later pass read a greater height: the wallet took in a new block after the
+//     first pass started, so it was following the chain then, and
+//  3. a pass that started at least the margin after the second one has looked up
+//     every open invoice. A wallet or base node that was still taking in a run of
+//     blocks when the second pass read its height has had time to finish, so
+//     every block made before D has been scanned when the invoice is looked up.
+//
+// and all three are in one run of healthy passes (online, every lookup answered,
+// the height neither going down nor climbing faster than the chain makes blocks)
+// that had already lasted the recovery delay when the first of them started.
+//
+// What the rule buys. A scanned height that does not move proves nothing, however
+// long the gateway has watched it, so a stuck wallet holds every deadline after
+// its last new block from the first minute, and a restart of the gateway does not
+// forget that it is stuck (before, the first height seen after a start counted as
+// moving, and a stalled base node went unnoticed for 20 minutes). A height that
+// climbs more than walletCatchUpSlack blocks above the chain's target rate between
+// two passes, or goes down, is a wallet catching up on blocks it missed (or
+// rescanning): those passes do not count, and the recovery delay starts again
+// once the height moves at the chain's pace, so a wallet back from a long outage
+// is not trusted halfway through its scan.
+//
+// What it costs. Expiry now waits for the chain as well as for the wallet. With
+// two-minute blocks and the gateway's settings (a pass every two minutes, the
+// expiry sweep every minute), an unpaid invoice is expired about 6 to 12 minutes
+// after its deadline (median 7, mean 8; slow blocks make it longer: 1 in 100
+// takes over 15 minutes), where it was 1 to 4 minutes before. After a restart of
+// the gateway, and when the wallet is back to normal after an outage, a stall or
+// a catch-up, the recovery delay comes first: invoices already past their
+// deadline are expired 6 to 13 minutes later (median 7 to 9, depending on whether
+// the pass two minutes in starts just after or just before the delay is up).
+// These figures come from simulating Poisson blocks against this code. A network
+// that makes no blocks (a private test network nobody mines) never releases a
+// layer-1 invoice; the log says why, and GET /health fails once no check has
+// counted for walletCheckOverdueFactor times the stuck-height limit
+// (L1CheckOverdue). A false "catching up" (a burst of blocks on a test network)
+// only delays expiry by a few minutes.
+//
+// What it cannot see. A wallet that catches up slower than about walletCatchUpSlack
+// blocks a pass looks like one at the tip, and a base node on a fork that keeps
+// making blocks looks healthy: without the chain's real tip neither can be told
+// apart. Wallets scan missed blocks far faster than that (a seven-minute gap was
+// scanned within six seconds on Esmeralda, 2026-12-12).
 //
 // Nothing else closes a held invoice either: a transaction first seen after its
 // deadline (which would otherwise close it as late) is not recorded until the
 // invoice has been decided (errHeldForWallet in applyChainTransaction).
 
-// The three defaults below are PROVISIONAL choices for the project owner, not
-// settled policy; they only decide how long after its deadline an unpaid invoice
-// is expired and how long the gateway waits for a wallet to settle.
+// The defaults below are PROVISIONAL choices for the project owner, not settled
+// policy; they only decide how long after its deadline an unpaid invoice is
+// expired and how long the gateway waits for a wallet to settle.
 const (
 	// DefaultWalletCheckMargin is how long after an invoice's deadline a wallet
-	// check must start before the invoice can be expired. One minute covers a
-	// block being propagated to the wallet's base node and scanned; it is not
-	// derived from any upstream setting. PLACEHOLDER.
+	// check must start before the invoice can be expired, and, for layer 1, how
+	// long after the wallet was seen to take in new blocks a pass must start to
+	// confirm that it has finished. One minute covers a block being propagated to
+	// the wallet's base node and scanned; it is not derived from any upstream
+	// setting. PLACEHOLDER.
 	DefaultWalletCheckMargin = time.Minute
 
 	// DefaultWalletStaleAfter is how long the layer-1 wallet's scanned height may
-	// stand still before the gateway treats the wallet as stuck (for example, it
-	// lost its base node) and stops expiring layer-1 invoices. Twenty minutes is
-	// ten of mainnet's two-minute target blocks; the chance of no block at all in
-	// that time is about 1 in 22,000. On a network that can go much longer
-	// without a block (a private test network), invoices are simply held longer.
-	// PLACEHOLDER.
+	// stand still before the gateway reports the wallet as stuck (for example, its
+	// base node stopped following the chain). Holding invoices does not wait for
+	// it: no layer-1 invoice is released without a new block. It decides when the
+	// log says "stuck", when the wallet must settle again once it moves, and (twice
+	// it) when GET /health fails. Twenty minutes is ten of mainnet's two-minute
+	// target blocks; the chance of no block at all in that time is about 1 in
+	// 22,000. PLACEHOLDER.
 	DefaultWalletStaleAfter = 20 * time.Minute
 
-	// DefaultWalletRecoveryDelay is how long the layer-1 wallet must look healthy
-	// after an outage (or after the gateway starts) before its checks count for
-	// expiry again. On Esmeralda (2026-12-12) a wallet stopped for seven minutes
+	// DefaultWalletRecoveryDelay is how long the layer-1 wallet must have looked
+	// healthy, with its height moving at the chain's pace, before a pass can start
+	// a check that counts: after an outage, a stall, a catch-up, and when the
+	// gateway starts. On Esmeralda (2026-12-12) a wallet stopped for seven minutes
 	// had scanned the blocks it missed within six seconds of starting; two
-	// minutes leaves room for longer outages. PLACEHOLDER.
+	// minutes leaves room for longer outages, and is one Reconcile interval, so a
+	// catch-up has to show up in at least one pass's reading. PLACEHOLDER.
 	DefaultWalletRecoveryDelay = 2 * time.Minute
+)
+
+// When the layer-1 wallet counts as catching up, and when GET /health fails (see
+// the comment at the top of this file). PLACEHOLDER values for the project owner.
+const (
+	// walletBlockTarget is the chain's target block time: two minutes on mainnet
+	// and on Esmeralda, the same figure the README's confirmation-depth guidance
+	// uses. Between two passes the wallet's height may rise by the number of
+	// target blocks in between plus walletCatchUpSlack before it counts as
+	// catching up.
+	walletBlockTarget = 2 * time.Minute
+
+	// walletCatchUpSlack is that allowance: with passes two minutes apart, more
+	// than 11 blocks counts as catching up. On mainnet more than 11 blocks in two
+	// minutes has a chance of about 1 in a billion. Esmeralda's blocks are often
+	// under a minute apart; a burst five times faster than the target still
+	// passes almost always, and one that does not only delays expiry by a few
+	// minutes. A wallet scanning missed blocks moves far faster (see the recovery
+	// delay).
+	walletCatchUpSlack = 10
+
+	// walletCheckOverdueFactor times the stuck-height limit is how long no
+	// layer-1 check may count before GET /health fails (L1CheckOverdue): 40
+	// minutes with the defaults. Twice the stuck limit, so a quiet spell on a
+	// healthy chain does not fail the probe (no block for 36 minutes, which a
+	// check needs about four minutes on top of, has a chance of about 1 in 66
+	// million on mainnet), while a wallet that will not catch up, a stuck base
+	// node or a network that makes no blocks is reported within the hour.
+	walletCheckOverdueFactor = 2
 )
 
 // WalletStatus is the layer-1 wallet's own view of its sync state.
@@ -71,6 +152,18 @@ type WalletStatus struct {
 // WalletStatusFunc reads the layer-1 wallet's sync state (GetState in production).
 type WalletStatusFunc func(ctx context.Context) (WalletStatus, error)
 
+// Kinds of layer-1 problem. The log names a problem when one starts and again
+// when its kind changes, not every time its text does (a catch-up's block count
+// changes on every pass).
+const (
+	problemIncomplete = "incomplete pass"
+	problemNoHeight   = "no height"
+	problemOffline    = "offline"
+	problemWentDown   = "height went down"
+	problemCatchingUp = "catching up"
+	problemStuck      = "stuck"
+)
+
 // walletView records how current the gateway's view of one chain's wallet is.
 type walletView struct {
 	mu sync.Mutex
@@ -79,15 +172,25 @@ type walletView struct {
 	// switched off) expires as before: holding its invoices would only leave
 	// them open for ever.
 	watched bool
-	// checkedAt is the start of the last complete, healthy check.
+	// checkedAt is the time the wallet has been checked up to: an invoice whose
+	// deadline plus the margin is before it is no longer held. For Ootle (and for
+	// layer 1 without height checks) it is the start of the last complete,
+	// healthy check; for layer 1 it is the start of the first pass of the rule at
+	// the top of this file.
 	checkedAt time.Time
 
 	// Layer 1 only.
-	height          uint64
-	heightChangedAt time.Time
-	healthySince    time.Time // start of the current run of healthy passes
-	problemAt       time.Time // start of the latest pass that did not count
-	problem         string    // why the last pass did not count; "" when it did
+	firstPass    time.Time // start of the first pass noted since the gateway started
+	lastPass     time.Time // start of the latest pass noted
+	readAt       time.Time // start of the latest pass that read the wallet's height
+	height       uint64    // the height it read; 0 until one is read
+	heightSince  time.Time // start of the first pass that read that height
+	healthySince time.Time // start of the current run of healthy passes; zero outside one
+	riseFrom     time.Time // a rise waiting to be confirmed: the pass before it...
+	riseSeen     time.Time // ...and the pass that saw it; zero when none is waiting
+	creditedAt   time.Time // start of the pass that last moved checkedAt
+	problem      string    // why the latest pass did not count; "" when it was healthy
+	announced    string    // kind of the problem last logged; "" when none is outstanding
 }
 
 // expiryGate holds the settings of the rule above.
@@ -100,11 +203,13 @@ type expiryGate struct {
 
 // WithExpiryGate makes expiry wait for the wallet (see the comment at the top of
 // this file). margin, staleAfter and recoveryDelay are DefaultWalletCheckMargin,
-// DefaultWalletStaleAfter and DefaultWalletRecoveryDelay in production; a
-// staleAfter of 0 turns the stuck-height check off. status, if not nil, supplies
-// the layer-1 wallet's online state and height for the checks; without it the
-// height comes from the confirmation-depth tip function and the wallet is assumed
-// online.
+// DefaultWalletStaleAfter and DefaultWalletRecoveryDelay in production. A
+// staleAfter of 0 turns every layer-1 height check off (for tests and tools with
+// no chain to watch): a complete pass on an online wallet then counts on its own,
+// once the wallet has looked healthy for recoveryDelay. status, if not nil,
+// supplies the layer-1 wallet's online state and height for the checks; without
+// it the height comes from the confirmation-depth tip function and the wallet is
+// assumed online.
 func (w *Watcher) WithExpiryGate(status WalletStatusFunc, margin, staleAfter, recoveryDelay time.Duration) *Watcher {
 	w.gate = expiryGate{enabled: true, margin: margin, staleAfter: staleAfter, recoveryDelay: recoveryDelay}
 	w.walletStatus = status
@@ -127,8 +232,9 @@ func (w *Watcher) view(chain string) *walletView {
 	}
 }
 
-// WalletCheckedAt returns when the last complete, healthy check of chain's
-// wallet started, or the zero time if there has been none since the gateway
+// WalletCheckedAt returns the time chain's wallet has been checked up to: an
+// invoice whose deadline plus the margin is before it is no longer held for a
+// wallet check. It is the zero time if no check has counted since the gateway
 // started.
 func (w *Watcher) WalletCheckedAt(chain string) time.Time {
 	v := w.view(chain)
@@ -173,62 +279,200 @@ func (w *Watcher) readWalletStatus(ctx context.Context) (status WalletStatus, kn
 	}
 }
 
-// noteL1Pass records the outcome of one Reconcile pass that started at start.
-// problem is "" when the wallet answered every lookup and every result was
-// recorded; otherwise it says what went wrong.
+// noteL1Pass records the outcome of one Reconcile pass that started at start and
+// read the wallet's state as status (known is false when there was nothing to
+// read it from). problem is "" when the wallet answered every lookup and every
+// result was recorded; otherwise it says what went wrong.
 func (w *Watcher) noteL1Pass(start time.Time, status WalletStatus, known bool, problem string) {
 	v := &w.l1View
 	v.mu.Lock()
 	defer v.mu.Unlock()
-
-	if problem == "" && known {
-		if status.ScannedHeight != v.height || v.heightChangedAt.IsZero() {
-			v.height = status.ScannedHeight
-			v.heightChangedAt = start
-		}
-		switch {
-		case status.ScannedHeight == 0:
-			problem = "the wallet reports no chain height yet"
-		case !status.Online:
-			problem = "the wallet reports no working connection to its base node"
-		case w.gate.staleAfter > 0 && start.Sub(v.heightChangedAt) > w.gate.staleAfter:
-			problem = "the wallet's scanned height has not moved since " + v.heightChangedAt.UTC().Format(time.RFC3339) + " (stuck at block " + uitoa(v.height) + ")"
-		}
+	if v.firstPass.IsZero() {
+		v.firstPass = start
 	}
 
+	kind := ""
+	switch {
+	case problem != "":
+		kind = problemIncomplete
+	case known && status.ScannedHeight == 0:
+		problem, kind = "the wallet reports no chain height yet", problemNoHeight
+	case known && !status.Online:
+		problem, kind = "the wallet reports no working connection to its base node", problemOffline
+	}
+
+	if !start.After(v.lastPass) {
+		// Passes can overlap (the periodic check and a reconnect's catch-up).
+		// This one started before a pass already noted: its height reading is
+		// older than what is known, and a healthy outcome says nothing about the
+		// wallet after the later pass started, so it is ignored. A failure still
+		// counts, as it may have happened after the later pass started.
+		if problem != "" {
+			w.l1Problem(v, kind, problem)
+		}
+		return
+	}
+	v.lastPass = start
+
+	heights := known && w.gate.staleAfter > 0
+	prevAt, prev := v.readAt, v.height
+	if known && status.ScannedHeight > 0 {
+		if problem == "" && heights {
+			problem, kind = w.l1HeightProblem(v, start, status.ScannedHeight)
+		}
+		if status.ScannedHeight != v.height {
+			v.heightSince = start
+		}
+		v.readAt, v.height = start, status.ScannedHeight
+	}
 	if problem != "" {
-		if start.After(v.problemAt) {
-			v.problemAt = start
-		}
-		if v.problem == "" && w.gate.enabled {
-			log.Printf("eventwatcher: layer-1 wallet check incomplete: %s — unpaid layer-1 invoices past their deadline are held open until a complete check", problem)
-		}
-		v.problem = problem
-		v.healthySince = time.Time{}
+		w.l1Problem(v, kind, problem)
 		return
 	}
-	if !start.After(v.problemAt) && !v.problemAt.IsZero() {
-		// Passes can overlap (the periodic check and a reconnect's catch-up). A
-		// healthy pass that started before a failed one says nothing about the
-		// wallet after that failure.
-		return
-	}
+
+	v.problem = ""
 	if v.healthySince.IsZero() {
 		v.healthySince = start
 	}
-	if start.Sub(v.healthySince) < w.gate.recoveryDelay {
-		if v.problem == "" {
-			v.problem = "waiting for the wallet to settle"
+	settledAt := v.healthySince.Add(w.gate.recoveryDelay)
+	if !heights {
+		if !start.Before(settledAt) {
+			w.l1Credit(v, start, start)
 		}
 		return
 	}
-	if v.problem != "" && w.gate.enabled && !v.checkedAt.IsZero() {
+	// Step 3 of the rule: a rise seen at least the margin before this pass is
+	// confirmed, and this pass has looked up every open invoice.
+	if !v.riseSeen.IsZero() && !start.Before(v.riseSeen.Add(w.gate.margin)) {
+		w.l1Credit(v, start, v.riseFrom)
+		v.riseSeen = time.Time{}
+	}
+	// Steps 1 and 2: the height rose since the previous pass, which was in this
+	// run and started after the run had lasted the recovery delay (so it was a
+	// healthy pass). While a rise is waiting, a newer one is not recorded: the
+	// waiting one is confirmed sooner, and the next rise after it is recorded
+	// then.
+	if v.riseSeen.IsZero() && status.ScannedHeight > prev && !prevAt.IsZero() && !prevAt.Before(settledAt) {
+		v.riseFrom, v.riseSeen = prevAt, start
+	}
+}
+
+// l1HeightProblem judges a height reading against the one before it (see the
+// comment at the top of this file). Called with v.mu held, before the reading is
+// recorded.
+func (w *Watcher) l1HeightProblem(v *walletView, start time.Time, height uint64) (problem, kind string) {
+	prevAt, prev := v.readAt, v.height
+	elapsed := start.Sub(prevAt)
+	switch {
+	case prev == 0:
+		// The first height this process reads: nothing to compare it with.
+	case height < prev:
+		return fmt.Sprintf("the wallet's scanned height went down from block %d to %d (it is rescanning, or the chain reorganised)", prev, height), problemWentDown
+	case height-prev > catchUpAllowance(elapsed):
+		return fmt.Sprintf("the wallet is catching up: its scanned height rose %d blocks in %s, faster than the chain makes them", height-prev, roundForLog(elapsed)), problemCatchingUp
+	case height == prev && start.Sub(v.heightSince) > w.gate.staleAfter:
+		return "the wallet's scanned height has stayed at block " + uitoa(prev) + " since at least " + v.heightSince.UTC().Format(time.RFC3339) + " (stuck)", problemStuck
+	}
+	return "", ""
+}
+
+// roundForLog rounds a duration to seconds, or to milliseconds below a second
+// (overlapping passes can start a moment apart).
+func roundForLog(d time.Duration) time.Duration {
+	if d < time.Second {
+		return d.Round(time.Millisecond)
+	}
+	return d.Round(time.Second)
+}
+
+// catchUpAllowance is how many blocks the wallet's height may rise by over
+// elapsed before it counts as catching up.
+func catchUpAllowance(elapsed time.Duration) uint64 {
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	return uint64(elapsed/walletBlockTarget) + walletCatchUpSlack
+}
+
+// l1Problem records a pass that does not count: the run of healthy passes ends,
+// and a rise waiting to be confirmed is dropped. It logs the problem when it
+// starts and when its kind changes. Called with v.mu held.
+func (w *Watcher) l1Problem(v *walletView, kind, problem string) {
+	v.problem = problem
+	v.healthySince = time.Time{}
+	v.riseSeen = time.Time{}
+	if !w.gate.enabled {
+		return
+	}
+	switch v.announced {
+	case kind:
+		return
+	case "":
+		log.Printf("eventwatcher: layer-1 wallet check incomplete: %s — unpaid layer-1 invoices past their deadline are held open until the wallet has been checked again", problem)
+	default:
+		log.Printf("eventwatcher: layer-1 wallet check still incomplete, now because %s", problem)
+	}
+	v.announced = kind
+}
+
+// l1Credit moves the time layer 1 has been checked up to forward to upTo, as of
+// the pass that started at start. Called with v.mu held.
+func (w *Watcher) l1Credit(v *walletView, start, upTo time.Time) {
+	if !upTo.After(v.checkedAt) {
+		return
+	}
+	v.checkedAt, v.creditedAt = upTo, start
+	if v.announced != "" && w.gate.enabled {
 		log.Printf("eventwatcher: layer-1 wallet checks are complete again; expiry of layer-1 invoices resumes")
 	}
-	v.problem = ""
-	if start.After(v.checkedAt) {
-		v.checkedAt = start
+	v.announced = ""
+}
+
+// l1Waiting says what the layer-1 view is waiting for before its checks count
+// again, for the log and GET /health. Called with v.mu held.
+func (w *Watcher) l1Waiting(v *walletView) string {
+	switch {
+	case v.problem != "":
+		return v.problem
+	case v.lastPass.IsZero():
+		return "no wallet check has run yet"
+	case !v.healthySince.IsZero() && v.lastPass.Before(v.healthySince.Add(w.gate.recoveryDelay)):
+		return fmt.Sprintf("the wallet has looked healthy since %s; its checks count once it has for %s", v.healthySince.UTC().Format(time.RFC3339), w.gate.recoveryDelay)
+	case v.readAt.IsZero() || w.gate.staleAfter <= 0:
+		return "waiting for a complete wallet check"
+	case !v.riseSeen.IsZero():
+		return fmt.Sprintf("the wallet took in a new block (it is at block %d); waiting for one more check", v.height)
+	default:
+		return fmt.Sprintf("waiting for the wallet to take in a new block (it has been at block %d since %s)", v.height, v.heightSince.UTC().Format(time.RFC3339))
 	}
+}
+
+// L1CheckOverdue reports, for GET /health, whether no layer-1 wallet check has
+// counted for expiry for longer than walletCheckOverdueFactor times the
+// stuck-height limit, counting from the gateway's first check if none has. While
+// that is so, layer-1 invoices past their deadline are held open and new layer-1
+// payments may be going unseen, and the error says since when and why. It is nil
+// before the first check, and always when the expiry gate or its height checks
+// are off.
+func (w *Watcher) L1CheckOverdue(now time.Time) error {
+	if !w.gate.enabled || w.gate.staleAfter <= 0 {
+		return nil
+	}
+	v := &w.l1View
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	since := v.creditedAt
+	if since.IsZero() {
+		since = v.firstPass
+	}
+	if since.IsZero() || now.Sub(since) <= walletCheckOverdueFactor*w.gate.staleAfter {
+		return nil
+	}
+	checked := "none since the gateway started"
+	if !v.checkedAt.IsZero() {
+		checked = "the last counted up to " + v.checkedAt.UTC().Format(time.RFC3339)
+	}
+	return fmt.Errorf("no layer-1 wallet check has counted for expiry since %s (%s ago; %s): %s", since.UTC().Format(time.RFC3339), now.Sub(since).Round(time.Second), checked, w.l1Waiting(v))
 }
 
 // noteOotlePoll records a complete Ootle poll that started at start.
@@ -239,6 +483,18 @@ func (w *Watcher) noteOotlePoll(start time.Time) {
 	if start.After(v.checkedAt) {
 		v.checkedAt = start
 	}
+}
+
+// waitingFor says what chain's wallet view is waiting for, for the expiry sweep's
+// "held" line.
+func (w *Watcher) waitingFor(chain string) string {
+	if chain != invoice.ChainL1 {
+		return "waiting for a complete poll"
+	}
+	v := &w.l1View
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return w.l1Waiting(v)
 }
 
 func uitoa(n uint64) string {
@@ -268,7 +524,8 @@ type heldLog struct {
 }
 
 // logHeld reports invoices the sweep held open for want of a wallet check: when
-// the numbers change, and every heldLogEvery while they do not.
+// the numbers change, and every heldLogEvery while they do not. Each line says
+// what the chain's wallet view is waiting for.
 func (w *Watcher) logHeld(held map[string]int) {
 	w.heldLog.mu.Lock()
 	defer w.heldLog.mu.Unlock()
@@ -294,6 +551,6 @@ func (w *Watcher) logHeld(held map[string]int) {
 		if !checked.IsZero() {
 			last = checked.UTC().Format(time.RFC3339)
 		}
-		log.Printf("eventwatcher: expiry: holding %d %s invoice(s) open past their deadline until the wallet has been checked again (last complete check: %s)", n, chain, last)
+		log.Printf("eventwatcher: expiry: holding %d %s invoice(s) open past their deadline until the wallet has been checked again (checked up to: %s; now: %s)", n, chain, last, w.waitingFor(chain))
 	}
 }
