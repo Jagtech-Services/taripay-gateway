@@ -15,12 +15,13 @@ import (
 
 const unknownLine = "eventwatcher: no invoice found for "
 
-// A pass that meets many unknown payment IDs logs one line: how many, and the
-// first five with the transaction and amount each was seen with. An ID already
-// logged is not logged again, and a chain's IDs wait for that chain's pass.
-func TestUnknownPayments_OneLinePerPassEachIDOnce(t *testing.T) {
+// A pass that meets many unknown payment IDs names every one of them, each with
+// the transaction and amount it was seen with, on lines of a bounded size. An ID
+// already logged is not logged again, and a chain's IDs wait for that chain's
+// pass.
+func TestUnknownPayments_EveryIDNamedOncePerRun(t *testing.T) {
 	logged := captureLog(t)
-	var u unknownPayments
+	u := unknownPayments{perLine: 5}
 	ids := make([]string, 12)
 	for i := range ids {
 		ids[i] = fmt.Sprintf("00000000-0000-4000-8000-%012d", i)
@@ -31,21 +32,38 @@ func TestUnknownPayments_OneLinePerPassEachIDOnce(t *testing.T) {
 	u.flush(invoice.ChainL1)
 
 	lines := logLinesOf(logged.String())
-	if len(lines) != 1 {
-		t.Fatalf("logged %d line(s), want 1:\n%s", len(lines), logged)
+	if len(lines) != 3 {
+		t.Fatalf("logged %d line(s) for 12 IDs at 5 a line, want 3:\n%s", len(lines), logged)
 	}
-	for _, want := range []string{
-		unknownLine + "12 payment ID(s) seen on l1 for the first time since the gateway started: ",
-		"payment_id=" + ids[0] + " (tx_id=100, amount_utari=1000), ",
-		"payment_id=" + ids[4] + " (tx_id=104, amount_utari=1004) and 7 more.",
-		"each payment ID is logged once per run of the gateway",
-	} {
-		if !strings.Contains(lines[0], want) {
-			t.Errorf("line does not contain %q:\n%s", want, lines[0])
+	for i, part := range []string{"(1-5 of 12)", "(6-10 of 12)", "(11-12 of 12)"} {
+		want := unknownLine + "12 payment ID(s) seen on l1 for the first time since the gateway started " + part + ": "
+		if !strings.Contains(lines[i], want) {
+			t.Errorf("line %d does not contain %q:\n%s", i+1, want, lines[i])
+		}
+		// Each line explains itself, so a search for one ID finds the reason.
+		for _, want := range []string{
+			"payment IDs of the form this gateway issues for invoices, but no invoice in this database has them",
+			"expected after a database restore",
+			"each payment ID is logged once per run of the gateway",
+		} {
+			if !strings.Contains(lines[i], want) {
+				t.Errorf("line %d does not contain %q:\n%s", i+1, want, lines[i])
+			}
+		}
+		if strings.Contains(lines[i], "Normal for") {
+			t.Errorf("line %d calls these payments normal:\n%s", i+1, lines[i])
 		}
 	}
-	if strings.Contains(lines[0], ids[5]) || strings.Contains(lines[0], "ffffffffffff") {
-		t.Errorf("line names more than five IDs, or another chain's:\n%s", lines[0])
+	for i, id := range ids {
+		named := "payment_id=" + id + fmt.Sprintf(" (tx_id=%d, amount_utari=%d)", 100+i, 1000+i)
+		if n := strings.Count(logged.String(), "payment_id="+id); n != 1 {
+			t.Errorf("%s named %d time(s), want 1", id, n)
+		} else if !strings.Contains(lines[i/5], named) {
+			t.Errorf("line %d does not name %q:\n%s", i/5+1, named, lines[i/5])
+		}
+	}
+	if strings.Contains(logged.String(), "ffffffffffff") {
+		t.Errorf("an l1 pass named another chain's ID:\n%s", logged)
 	}
 
 	// Seen again: nothing new to log.
@@ -53,19 +71,35 @@ func TestUnknownPayments_OneLinePerPassEachIDOnce(t *testing.T) {
 		u.note(invoice.ChainL1, id, "1", 1)
 	}
 	u.flush(invoice.ChainL1)
-	if n := len(logLinesOf(logged.String())); n != 1 {
+	if n := len(logLinesOf(logged.String())); n != 3 {
 		t.Fatalf("IDs already logged were logged again:\n%s", logged)
 	}
 
-	// The Ootle ID waited for an Ootle pass, and names the output.
+	// The Ootle ID waited for an Ootle pass, and names the output. One line is
+	// enough for it, so it gives no part.
 	u.flush(invoice.ChainOotle)
 	lines = logLinesOf(logged.String())
-	if len(lines) != 2 || !strings.Contains(lines[1], "1 payment ID(s) seen on ootle") || !strings.Contains(lines[1], "(output=utxo-1, value=7).") {
+	if len(lines) != 4 || !strings.Contains(lines[3], "1 payment ID(s) seen on ootle for the first time since the gateway started: ") || !strings.Contains(lines[3], "(output=utxo-1, value=7).") {
 		t.Fatalf("Ootle line: %q", lines)
 	}
 	u.flush(invoice.ChainOotle)
-	if n := len(logLinesOf(logged.String())); n != 2 {
+	if n := len(logLinesOf(logged.String())); n != 4 {
 		t.Fatalf("an empty pass logged a line:\n%s", logged)
+	}
+}
+
+// At the default bound, a pass that meets no more than unknownPaymentsPerLine IDs
+// names them all on one line.
+func TestUnknownPayments_DefaultBoundFitsOnOneLine(t *testing.T) {
+	logged := captureLog(t)
+	var u unknownPayments
+	for i := 0; i < unknownPaymentsPerLine; i++ {
+		u.note(invoice.ChainL1, fmt.Sprintf("00000000-0000-4000-8000-%012d", i), fmt.Sprint(i), 1)
+	}
+	u.flush(invoice.ChainL1)
+	lines := logLinesOf(logged.String())
+	if len(lines) != 1 || strings.Count(lines[0], "payment_id=") != unknownPaymentsPerLine || strings.Contains(lines[0], fmt.Sprintf(" of %d)", unknownPaymentsPerLine)) {
+		t.Fatalf("%d IDs logged %q; want one line naming them all", unknownPaymentsPerLine, lines)
 	}
 }
 
@@ -101,15 +135,17 @@ func TestUnknownPayments_RemembersABoundedNumber(t *testing.T) {
 
 // Observed on the Esmeralda rig: a gateway started on a restored database in
 // front of an Ootle wallet with history logged a line for every output whose
-// payment ID was not in the database, at every start. A poll now logs one line
-// for them, and a later pass in the same run (here a new poller, which feeds
-// every output through again) logs none.
+// payment ID was not in the database, at every start. A poll now logs them
+// together, every one named, and a later pass in the same run (here a new poller,
+// which feeds every output through again) logs none.
 func TestOotlePoll_UnknownPaymentIDsAreSummarised(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
 	inv := ootleInvoice(t, store, "order-ootle-known", 1000)
 	wallet := &walletOutputs{}
+	var lost []string
 	for i := 0; i < 11; i++ {
-		wallet.outputs = append(wallet.outputs, out(fmt.Sprintf("utxo-old-%d", i), 500, uuid.NewString(), ootle.OutputStatusUnspent, true))
+		lost = append(lost, uuid.NewString())
+		wallet.outputs = append(wallet.outputs, out(fmt.Sprintf("utxo-old-%d", i), 500, lost[i], ootle.OutputStatusUnspent, true))
 	}
 	wallet.outputs = append(wallet.outputs, out("utxo-paid", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true))
 	logged := captureLog(t)
@@ -119,13 +155,74 @@ func TestOotlePoll_UnknownPaymentIDsAreSummarised(t *testing.T) {
 	if n := strings.Count(logged.String(), unknownLine); n != 1 {
 		t.Fatalf("%d unknown-payment line(s) over two passes, want 1:\n%s", n, logged)
 	}
-	if !strings.Contains(logged.String(), unknownLine+"11 payment ID(s) seen on ootle") || !strings.Contains(logged.String(), "(output=utxo-old-0, value=500)") {
-		t.Errorf("the line does not give the count and the first output:\n%s", logged)
+	if !strings.Contains(logged.String(), unknownLine+"11 payment ID(s) seen on ootle") {
+		t.Errorf("the line does not give the count:\n%s", logged)
+	}
+	for i, id := range lost {
+		if named := fmt.Sprintf("payment_id=%s (output=utxo-old-%d, value=500)", id, i); strings.Count(logged.String(), named) != 1 {
+			t.Errorf("%q is not named once:\n%s", named, logged)
+		}
 	}
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {
 		t.Errorf("the known invoice is %q, want confirmed", got.Status)
 	}
 	wantWebhooks(EventPaymentConfirmed)
+}
+
+// After a database restore, the payments to invoices the restore lost are exactly
+// what the operator needs to find: every one is named in the log, once, however
+// many there are, over several polls of one run and when their outputs change
+// state; a lost payment that arrives later is named when it does.
+func TestOotlePoll_RestoreNamesEveryLostPaymentOnce(t *testing.T) {
+	store, w, _ := ootleStores(t)
+	inv := ootleInvoice(t, store, "order-ootle-kept", 1000)
+	wallet := &walletOutputs{}
+	const lostCount = 30
+	lost := make([]string, lostCount)
+	for i := range lost {
+		lost[i] = uuid.NewString()
+		wallet.outputs = append(wallet.outputs, out(fmt.Sprintf("lost-%02d", i), uint64(500+i), lost[i], ootle.OutputStatusLockedUnconfirmed, false))
+	}
+	wallet.outputs = append(wallet.outputs, out("kept", 1000, inv.PaymentID, ootle.OutputStatusLockedUnconfirmed, false))
+	logged := captureLog(t)
+
+	poller := w.NewOotlePoller(wallet.list)
+	mustPoll(t, poller, lostCount+1)
+	mustPoll(t, poller, 0)
+	mustPoll(t, poller, 0)
+	// The outputs reach the chain, and one more lost payment arrives.
+	for i := range wallet.outputs {
+		wallet.outputs[i].Status, wallet.outputs[i].OnChain = ootle.OutputStatusUnspent, true
+	}
+	late := uuid.NewString()
+	wallet.outputs = append(wallet.outputs, out("lost-late", 700, late, ootle.OutputStatusUnspent, true))
+	mustPoll(t, poller, lostCount+2)
+	mustPoll(t, poller, 0)
+	mustPoll(t, poller, 0)
+
+	for i, id := range lost {
+		if n := strings.Count(logged.String(), "payment_id="+id); n != 1 {
+			t.Errorf("lost payment %d (%s) named %d time(s), want 1", i, id, n)
+		}
+	}
+	if n := strings.Count(logged.String(), "payment_id="+late+" (output=lost-late, value=700)"); n != 1 {
+		t.Errorf("the lost payment that arrived later is named %d time(s), want 1:\n%s", n, logged)
+	}
+	if strings.Contains(logged.String(), "payment_id="+inv.PaymentID) {
+		t.Errorf("the payment to an invoice in the database was logged as unknown:\n%s", logged)
+	}
+	if strings.Contains(logged.String(), "Normal for") {
+		t.Errorf("the log calls these payments normal:\n%s", logged)
+	}
+	// 30 on the first poll at 20 a line: two lines, then one for the late one.
+	if n := strings.Count(logged.String(), unknownLine); n != 3 {
+		t.Errorf("%d unknown-payment line(s), want 3:\n%s", n, logged)
+	}
+	for _, part := range []string{"(1-20 of 30)", "(21-30 of 30)"} {
+		if !strings.Contains(logged.String(), unknownLine+"30 payment ID(s) seen on ootle for the first time since the gateway started "+part+": ") {
+			t.Errorf("no line names part %s:\n%s", part, logged)
+		}
+	}
 }
 
 // Layer 1: a live event for a payment ID that matches no invoice reads the
