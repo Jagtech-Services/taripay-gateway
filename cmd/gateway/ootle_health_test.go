@@ -22,7 +22,7 @@ func TestOotlePollHealth(t *testing.T) {
 	watcher := eventwatcher.NewWatcher(nil, nil, nil, "", nil)
 	var listErr error
 	const pollTakes = 100 * time.Millisecond
-	poller := watcher.NewOotlePoller(func(context.Context) ([]ootle.Output, error) {
+	poller := watcher.NewOotlePoller(func(context.Context, func(ootle.Output) bool) ([]ootle.Output, error) {
 		time.Sleep(pollTakes)
 		return []ootle.Output{}, listErr
 	})

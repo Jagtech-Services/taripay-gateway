@@ -418,7 +418,7 @@ func TestExpiryGate_OotlePollThatStartedBeforeTheDeadlineDoesNotCount(t *testing
 	w.WithExpiryGate(nil, margin, 0, 0)
 	inv := ootleInvoice(t, store, "order-ootle-midpoll", 1000)
 	first := true
-	p := w.NewOotlePoller(func(context.Context) ([]ootle.Output, error) {
+	p := w.NewOotlePoller(func(context.Context, func(ootle.Output) bool) ([]ootle.Output, error) {
 		if first {
 			first = false
 			time.Sleep(5 * time.Millisecond)

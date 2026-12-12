@@ -58,7 +58,20 @@ type walletOutputs struct {
 	err     error
 }
 
-func (w *walletOutputs) list(context.Context) ([]ootle.Output, error) { return w.outputs, w.err }
+// list applies keep as the real list function does, so the tests also check what
+// the poller asks to keep.
+func (w *walletOutputs) list(_ context.Context, keep func(ootle.Output) bool) ([]ootle.Output, error) {
+	if w.err != nil {
+		return nil, w.err
+	}
+	var kept []ootle.Output
+	for _, o := range w.outputs {
+		if keep == nil || keep(o) {
+			kept = append(kept, o)
+		}
+	}
+	return kept, nil
+}
 
 // lockedBuffer is a bytes.Buffer the logger and a test can share.
 type lockedBuffer struct {
@@ -508,4 +521,53 @@ func TestOotlePoll_OutputTheMerchantCannotSpendDoesNotPay(t *testing.T) {
 		t.Errorf("unfrozen: Status = %q, received = %d; want confirmed, 1000", got.Status, got.AmountReceivedUTari)
 	}
 	wantWebhooks(EventPaymentConfirmed, EventPaymentConfirmed)
+}
+
+// The poller asks the list function to keep only the outputs a pass has something to
+// do with: ones that carry an invoice payment ID and a value and are new or changed
+// since it last fed them through the ledger. Anyone can add outputs to the wallet's
+// list, so a poll must not hold all of them (ootle.Client.ListOutputs drops the
+// rest as it reads them).
+func TestOotlePoll_ListKeepsOnlyWhatThePollNeeds(t *testing.T) {
+	store, w, _ := ootleStores(t)
+	inv := ootleInvoice(t, store, "order-ootle-keep", 1000)
+	listed := []ootle.Output{
+		out("utxo-untagged", 5, "", ootle.OutputStatusUnspent, true),
+		out("utxo-not-a-uuid", 5, "dust", ootle.OutputStatusUnspent, true),
+		out("utxo-zero", 0, inv.PaymentID, ootle.OutputStatusUnspent, true),
+		out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, false),
+	}
+	var kept []string
+	list := func(_ context.Context, keep func(ootle.Output) bool) ([]ootle.Output, error) {
+		if keep == nil {
+			t.Fatal("the poller passed no keep function")
+		}
+		kept = nil
+		var out []ootle.Output
+		for _, o := range listed {
+			if keep(o) {
+				kept = append(kept, o.ID)
+				out = append(out, o)
+			}
+		}
+		return out, nil
+	}
+	p := w.NewOotlePoller(list)
+
+	mustPoll(t, p, 1)
+	if strings.Join(kept, ",") != "utxo-1" {
+		t.Errorf("first poll kept %v, want only the invoice's output", kept)
+	}
+	mustPoll(t, p, 0)
+	if len(kept) != 0 {
+		t.Errorf("second poll kept %v, want nothing: the output has not changed", kept)
+	}
+	listed[3] = out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)
+	mustPoll(t, p, 1)
+	if strings.Join(kept, ",") != "utxo-1" {
+		t.Errorf("after the output changed, the poll kept %v, want it", kept)
+	}
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {
+		t.Errorf("Status = %q, want confirmed", got.Status)
+	}
 }

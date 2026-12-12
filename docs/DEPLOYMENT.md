@@ -1837,9 +1837,19 @@ Payments and accounting:
 Ootle:
 
 - The wallet daemon's API returns the whole list of received payments with no paging,
-  and the gateway reads all of it on every poll. That call grows with the wallet's
-  payment history. The gateway stops reading an answer at 64 MiB, at which point polls
-  would fail.
+  spent ones included, and the daemon builds all of it on every poll. That list only
+  ever grows, and **anyone can grow it on purpose**: the account's address is in every
+  Ootle invoice, and each dust payment to it (any tag or none) adds an entry for good.
+  An attacker was estimated to need about 130 transactions to pass 64 MiB. The gateway
+  reads the list as a stream and keeps only the outputs that carry an invoice payment
+  ID and are new or changed since its last poll, so its memory does not grow with the
+  list and no size refuses it. What remains is time: a poll fails if the daemon takes
+  longer than 60 seconds to send the list, and then Ootle invoices are held as in
+  [Held invoices](#held-invoices). If that happens, upgrade to a gateway or daemon
+  with an incremental query; moving to a fresh receiving account is the last resort,
+  only once no Ootle invoice is open (see the README), and the next invoice shows the
+  new address too. A gateway restart also feeds every tagged output through the
+  ledger once.
 - Only payments that carry the invoice's tag are matched, and the wallet daemon does
   not report when a payment arrived. The README lists these limits under
   [Ootle (layer 2) invoices](../README.md#ootle-layer-2-invoices).
