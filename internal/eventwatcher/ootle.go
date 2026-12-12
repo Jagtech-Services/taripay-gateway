@@ -426,6 +426,12 @@ func (p *OotlePoller) datedByText() string {
 // state of the output per run of the gateway (the caller's applied cache). An output
 // whose payment ID matches no Ootle invoice is left to the unknown-payment log
 // (unknown.go), so a flood of such outputs is not a line each.
+//
+// The ledger never takes back a confirmed transaction (invoice.RecordTransactionTx),
+// so an output a release before these checks (8ad504e) had already counted as
+// confirmed stays counted and keeps paying its invoice although it is now recorded
+// as rejected. That is reported as what it is, PAYMENT COUNTED BEFORE THIS CHECK,
+// rather than as not paying the invoice: the order may have shipped against it.
 func (p *OotlePoller) reportNotCounted(ctx context.Context, o ootle.Output, paymentID, problem string) {
 	store := p.watcher.invoiceStore
 	if store == nil {
@@ -441,7 +447,15 @@ func (p *OotlePoller) reportNotCounted(ctx context.Context, o ootle.Output, paym
 	case inv.Chain != invoice.ChainOotle:
 		return
 	}
-	log.Printf("eventwatcher: poll ootle: PAYMENT NOT COUNTED: invoice %s (order_ref=%q, status %q) has an output %s (value %d, status %s) carrying its payment ID that is not counted as a payment, because %s. It is recorded as rejected and does not pay the invoice. Do not ship against it — NEEDS MANUAL REVIEW: settle with the customer outside the gateway", inv.ID, inv.OrderRef, inv.Status, o.ID, o.Value, o.Status, problem)
+	ledger, err := store.TransactionStatus(ctx, inv.ID, o.ID)
+	switch {
+	case err == nil && ledger == invoice.StatusConfirmed:
+		log.Printf("eventwatcher: poll ootle: PAYMENT COUNTED BEFORE THIS CHECK: invoice %s (order_ref=%q, status %q) has an output %s (value %d, status %s) carrying its payment ID that this release would not count as a payment, because %s. An earlier release of the gateway already counted it as confirmed, and it stays counted: it is part of the invoice's amount received, and paid it if that covered the amount. If the order was shipped against it, the merchant may not be able to keep these funds — NEEDS MANUAL REVIEW: check the order, and settle with the customer outside the gateway", inv.ID, inv.OrderRef, inv.Status, o.ID, o.Value, o.Status, problem)
+	case err != nil && !errors.Is(err, invoice.ErrNotFound):
+		log.Printf("eventwatcher: poll ootle: PAYMENT NOT COUNTED: invoice %s (order_ref=%q, status %q) has an output %s (value %d, status %s) carrying its payment ID that is not counted as a payment, because %s. It is recorded as rejected, unless an earlier release already counted it as confirmed, which then stays counted (the ledger could not be read to tell: %v). Do not ship against it — NEEDS MANUAL REVIEW: check the invoice's ledger in the admin UI, and settle with the customer outside the gateway", inv.ID, inv.OrderRef, inv.Status, o.ID, o.Value, o.Status, problem, err)
+	default:
+		log.Printf("eventwatcher: poll ootle: PAYMENT NOT COUNTED: invoice %s (order_ref=%q, status %q) has an output %s (value %d, status %s) carrying its payment ID that is not counted as a payment, because %s. It is recorded as rejected and does not pay the invoice. Do not ship against it — NEEDS MANUAL REVIEW: settle with the customer outside the gateway", inv.ID, inv.OrderRef, inv.Status, o.ID, o.Value, o.Status, problem)
+	}
 }
 
 // loadLastCounted reads the start of the last pass that counted in an earlier run
