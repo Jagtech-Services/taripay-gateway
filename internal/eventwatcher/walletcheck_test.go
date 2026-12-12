@@ -1,8 +1,10 @@
 package eventwatcher
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"strings"
 	"testing"
 	"time"
@@ -883,4 +885,130 @@ func TestOotlePoll_LateOutputLeavesAHeldInvoiceOpen(t *testing.T) {
 		t.Fatalf("status %q received %d, want expired / 1000", got.Status, got.AmountReceivedUTari)
 	}
 	wantWebhooks(EventInvoiceExpired, EventPaymentLate)
+}
+
+// captureLog sends the standard logger's output to a buffer for the rest of the
+// test.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return &buf
+}
+
+// linesMentioning counts the log lines that mention any of the invoices.
+func linesMentioning(logged string, invoices []*invoice.Invoice) int {
+	n := 0
+	for _, line := range strings.Split(logged, "\n") {
+		for _, inv := range invoices {
+			if strings.Contains(line, inv.PaymentID) {
+				n++
+				break
+			}
+		}
+	}
+	return n
+}
+
+func createInvoices(t *testing.T, store *invoice.Store, n int, prefix string) []*invoice.Invoice {
+	t.Helper()
+	invoices := make([]*invoice.Invoice, n)
+	for i := range invoices {
+		inv, err := store.Create(context.Background(), prefix+"-"+uitoa(uint64(i)), 1000, time.Hour)
+		if err != nil {
+			t.Fatalf("create invoice: %v", err)
+		}
+		invoices[i] = inv
+	}
+	return invoices
+}
+
+// While the wallet's state cannot be read the pass cannot count, so it stops
+// there: one failing call and one summary error, not one lookup and one log line
+// per open invoice on every reconnect attempt and every timer tick.
+func TestReconcile_StopsWhenTheWalletStateCannotBeRead(t *testing.T) {
+	wallet := newFakeWallet(100)
+	store, w, _ := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	invoices := createInvoices(t, store, 3, "order-state-down")
+	wallet.statusErr = errors.New("connection refused")
+	wallet.lookupErr = errors.New("connection refused")
+	logged := captureLog(t)
+
+	n, err := w.Reconcile(ctx, wallet.lookup)
+	if err == nil || !strings.Contains(err.Error(), "could not read the wallet's state: connection refused") || !strings.Contains(err.Error(), "3 open layer-1 invoice(s)") {
+		t.Fatalf("Reconcile() = %d, %v; want an incomplete pass naming the state failure and the 3 invoices not looked up", n, err)
+	}
+	if wallet.lookups != 0 {
+		t.Errorf("looked up %d payment(s) with the wallet's state unreadable, want 0", wallet.lookups)
+	}
+	if !w.WalletCheckedAt(invoice.ChainL1).IsZero() {
+		t.Errorf("an incomplete pass counted as a wallet check")
+	}
+	if got := linesMentioning(logged.String(), invoices); got != 0 {
+		t.Errorf("%d log line(s) name an invoice, want none:\n%s", got, logged)
+	}
+}
+
+// When lookups fail one by one, the pass's error carries the count and the first
+// failure, and no line is logged per invoice.
+func TestReconcile_SummarisesFailedLookups(t *testing.T) {
+	wallet := newFakeWallet(100)
+	store, w, _ := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	invoices := createInvoices(t, store, 3, "order-lookups-down")
+	wallet.lookupErr = errors.New("deadline exceeded")
+	logged := captureLog(t)
+
+	_, err := w.Reconcile(ctx, wallet.lookup)
+	if err == nil || !strings.Contains(err.Error(), "3 of 3 invoice(s) could not be checked (first: payment_id ") || !strings.Contains(err.Error(), "deadline exceeded") {
+		t.Fatalf("Reconcile() error = %v; want the count and the first failure", err)
+	}
+	if !w.WalletCheckedAt(invoice.ChainL1).IsZero() {
+		t.Errorf("an incomplete pass counted as a wallet check")
+	}
+	// The gate's own "check incomplete" line quotes the first failure once.
+	if got := linesMentioning(logged.String(), invoices); got > 1 {
+		t.Errorf("%d log lines name an invoice, want at most 1:\n%s", got, logged)
+	}
+}
+
+func TestReconcileClosed_StopsWhenTheChainHeightCannotBeRead(t *testing.T) {
+	wallet := newFakeWallet(100)
+	store, w, _ := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	invoices := createInvoices(t, store, 3, "order-closed-down")
+	for _, inv := range invoices {
+		makeOverdue(t, store, inv)
+	}
+	if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	mustExpire(t, w, 3)
+	wallet.tipErr = errors.New("connection refused")
+	wallet.lookupErr = errors.New("connection refused")
+	before := wallet.lookups
+	logged := captureLog(t)
+
+	n, err := w.ReconcileClosed(ctx, wallet.lookup, time.Now().Add(-24*time.Hour))
+	if err == nil || !strings.Contains(err.Error(), "connection refused") || !strings.Contains(err.Error(), "3 recently closed invoice(s)") {
+		t.Fatalf("ReconcileClosed() = %d, %v; want the height failure and the 3 invoices not looked up", n, err)
+	}
+	if wallet.lookups != before {
+		t.Errorf("looked up %d payment(s) with the chain height unreadable, want 0", wallet.lookups-before)
+	}
+	if logged.Len() != 0 {
+		t.Errorf("ReconcileClosed logged %q; its error is the one report", logged)
+	}
+
+	// The height readable, the lookups failing: one summary with the first.
+	wallet.tipErr = nil
+	if _, err := w.ReconcileClosed(ctx, wallet.lookup, time.Now().Add(-24*time.Hour)); err == nil || !strings.Contains(err.Error(), "3 of 3 invoice(s) could not be checked (first: payment_id ") {
+		t.Fatalf("ReconcileClosed() error = %v; want the count and the first failure", err)
+	}
+	if got := linesMentioning(logged.String(), invoices); got != 0 {
+		t.Errorf("%d log line(s) name an invoice, want none:\n%s", got, logged)
+	}
 }

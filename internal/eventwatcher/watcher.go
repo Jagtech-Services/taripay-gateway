@@ -669,8 +669,12 @@ type GetCompletedByPaymentIDFunc func(paymentID string) ([]*tari_generated.Trans
 // Each pass also tells the expiry sweep whether the gateway has had a complete
 // look at the wallet (see walletcheck.go). A pass is incomplete when the wallet's
 // state cannot be read or any invoice cannot be checked; it then returns an error
-// naming the problem, after checking every invoice it could. It returns the number
-// of layer-1 invoices examined.
+// naming the problem. When the wallet's state cannot be read the pass stops
+// there, looking nothing up: it cannot count however the lookups go, and while
+// the wallet is down every reconnect attempt and every timer tick would otherwise
+// make one failing call per open invoice. Otherwise it checks every invoice it
+// can, and its error gives the number that failed and the first failure (they are
+// not logged one by one). It returns the number of layer-1 invoices examined.
 func (w *Watcher) Reconcile(ctx context.Context, getCompletedByPaymentID GetCompletedByPaymentIDFunc) (int, error) {
 	start := time.Now()
 	invoices, err := w.invoiceStore.ListNonTerminal(ctx)
@@ -679,25 +683,32 @@ func (w *Watcher) Reconcile(ctx context.Context, getCompletedByPaymentID GetComp
 		return 0, fmt.Errorf("eventwatcher: reconcile: list non-terminal invoices: %w", err)
 	}
 
-	// With depth gating on, a failure to read the chain height is not fatal: mined
-	// payments are then held as seen and ConfirmDue settles them later. The pass
-	// does not count as a complete wallet check, though (see walletcheck.go).
 	status, known, statusErr := w.readWalletStatus(ctx)
-	problem := ""
 	if statusErr != nil {
-		problem = "could not read the wallet's state: " + statusErr.Error()
+		open := 0
+		for _, inv := range invoices {
+			if inv.Chain == invoice.ChainL1 {
+				open++
+			}
+		}
+		problem := "could not read the wallet's state: " + statusErr.Error()
+		w.noteL1Pass(start, status, known, problem)
+		return 0, fmt.Errorf("eventwatcher: reconcile incomplete: %s (%d open layer-1 invoice(s) not looked up)", problem, open)
 	}
+	// With depth gating on, a wallet that has scanned nothing yet (height 0) is
+	// not fatal: mined payments are then held as seen and ConfirmDue settles them
+	// later. The pass does not count as a complete wallet check, though (see
+	// walletcheck.go).
 	var tip uint64
 	if w.depthGated() {
-		if statusErr == nil {
-			tip = status.ScannedHeight
-		}
+		tip = status.ScannedHeight
 		if tip == 0 {
-			log.Printf("eventwatcher: reconcile: layer-1 chain height unknown (%v); holding mined payments as seen", statusErr)
+			log.Printf("eventwatcher: reconcile: the layer-1 wallet reports no chain height yet; holding mined payments as seen")
 		}
 	}
 
 	examined, failed := 0, 0
+	problem := ""
 	for _, inv := range invoices {
 		if ctx.Err() != nil {
 			return examined, ctx.Err()
@@ -713,7 +724,6 @@ func (w *Watcher) Reconcile(ctx context.Context, getCompletedByPaymentID GetComp
 			if problem == "" {
 				problem = fmt.Sprintf("payment_id %s: %v", inv.PaymentID, err)
 			}
-			log.Printf("eventwatcher: reconcile: payment_id %q (invoice %s): %v (will retry on the next pass)", inv.PaymentID, inv.ID, err)
 		}
 	}
 	if failed > 0 {
@@ -732,6 +742,10 @@ func (w *Watcher) Reconcile(ctx context.Context, getCompletedByPaymentID GetComp
 // late payments and overpayments — that the live event stream missed, which
 // Reconcile (open invoices only) and ConfirmDue (payments already recorded) do
 // not. It returns the number of invoices examined.
+//
+// Like Reconcile, it stops at once, looking nothing up, when the wallet's chain
+// height cannot be read, and otherwise reports failed lookups in its error (the
+// number and the first one) rather than one log line each.
 func (w *Watcher) ReconcileClosed(ctx context.Context, getCompletedByPaymentID GetCompletedByPaymentIDFunc, since time.Time) (int, error) {
 	paymentIDs, err := w.invoiceStore.ListClosedPaymentIDsSince(ctx, invoice.ChainL1, since)
 	if err != nil {
@@ -741,10 +755,14 @@ func (w *Watcher) ReconcileClosed(ctx context.Context, getCompletedByPaymentID G
 		return 0, nil
 	}
 	tip, err := w.chainTip(ctx)
-	if err != nil {
+	switch {
+	case errors.Is(err, errTipUnknown):
 		log.Printf("eventwatcher: reconcile closed: %v (holding mined payments as seen)", err)
+	case err != nil:
+		return 0, fmt.Errorf("eventwatcher: reconcile closed: %w (%d recently closed invoice(s) not looked up)", err, len(paymentIDs))
 	}
 	examined, failed := 0, 0
+	var first error
 	for _, paymentID := range paymentIDs {
 		if ctx.Err() != nil {
 			return examined, ctx.Err()
@@ -752,11 +770,13 @@ func (w *Watcher) ReconcileClosed(ctx context.Context, getCompletedByPaymentID G
 		examined++
 		if _, err := w.applyPaymentHistory(ctx, paymentID, getCompletedByPaymentID, tip); err != nil {
 			failed++
-			log.Printf("eventwatcher: reconcile closed: payment_id %q: %v (will retry on the next pass)", paymentID, err)
+			if first == nil {
+				first = fmt.Errorf("payment_id %s: %w", paymentID, err)
+			}
 		}
 	}
 	if failed > 0 {
-		return examined, fmt.Errorf("eventwatcher: reconcile closed: %d of %d invoice(s) could not be checked", failed, examined)
+		return examined, fmt.Errorf("eventwatcher: reconcile closed: %d of %d invoice(s) could not be checked (first: %w)", failed, examined, first)
 	}
 	return examined, nil
 }
