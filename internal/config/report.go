@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"sort"
 	"strconv"
@@ -124,21 +125,27 @@ func (c *Config) Warnings() []string {
 		}
 	}
 
-	if need := settleGraceNeeded(c.ConfirmationDepth); c.PaymentSettleGraceMinutes < need {
+	if need := blockMinutes(c.ConfirmationDepth, slowBlockMarginPercent); c.PaymentSettleGraceMinutes < need {
 		warnings = append(warnings, fmt.Sprintf(
 			"confirmation_depth is %d, which takes about %d minutes at Tari's %d-minute target block time, or %d minutes allowing for slow blocks, but payment_settle_grace_minutes is only %d: a payment first seen just before its invoice expires may not reach the depth before the invoice is closed, and is then reported as payment.late. Raise %s (payment_settle_grace_minutes) to at least %d or lower the confirmation depth",
-			c.ConfirmationDepth, c.ConfirmationDepth*targetBlockMinutes, targetBlockMinutes, need,
+			c.ConfirmationDepth, blockMinutes(c.ConfirmationDepth, 0), targetBlockMinutes, need,
 			c.PaymentSettleGraceMinutes, envSettleGraceMinutes, need))
 	}
 
 	return warnings
 }
 
-// settleGraceNeeded is how many minutes of settle grace confirmationDepth needs:
-// the depth at the target block time plus slowBlockMarginPercent, rounded up.
-func settleGraceNeeded(confirmationDepth int) int {
-	minutes := confirmationDepth * targetBlockMinutes * (100 + slowBlockMarginPercent)
-	return (minutes + 99) / 100
+// blockMinutes is how many minutes depth blocks take at the target block time,
+// plus extraPercent, rounded up. With extraPercent set to slowBlockMarginPercent
+// it is the settle grace period a confirmation depth of depth needs. A depth too
+// large to compute saturates at math.MaxInt rather than wrapping to a negative
+// number that every grace period would appear to cover.
+func blockMinutes(depth, extraPercent int) int {
+	perBlock := targetBlockMinutes * (100 + extraPercent)
+	if depth > (math.MaxInt-99)/perBlock {
+		return math.MaxInt
+	}
+	return (depth*perBlock + 99) / 100
 }
 
 // secretState is how Summary shows a secret: whether it is set, never its value.

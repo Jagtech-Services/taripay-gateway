@@ -87,6 +87,11 @@ test suite at a throwaway database.
   than the grace period. The defaults, 10 confirmations and 60 minutes, pass: 10
   blocks need about 20 minutes, or 30 with the allowance. Raise the grace period
   when you raise the depth.
+- **Out-of-range values.** A value below the minimum shown in the table, or a
+  negative settle grace period, stops the gateway at startup. So does an invoice
+  lifetime, settle grace period or Ootle poll interval longer than about 292 years,
+  the longest time span the gateway can represent: a larger value would wrap around
+  to a negative one, and every invoice would be created already expired.
 
 ## Invoice API
 
