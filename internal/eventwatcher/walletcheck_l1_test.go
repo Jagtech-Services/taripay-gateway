@@ -741,3 +741,85 @@ func TestHealthErrors_KindSaysWhatIsWrongNotForHowLong(t *testing.T) {
 		}
 	})
 }
+
+// Step 3 confirms a rise only with a pass that started at least the margin after
+// the pass that saw it, so a wallet still taking in a run of blocks has time to
+// finish. A reconnect's catch-up pass runs at any moment relative to the periodic
+// check: one seconds after the rise must not confirm it.
+func TestL1Gate_APassSoonAfterTheRiseDoesNotConfirmIt(t *testing.T) {
+	s := productionGate(t)
+	s.pass(0, 100)
+	s.pass(2*time.Minute, 101)
+	s.pass(4*time.Minute, 102) // the rise from the pass at 2m, seen at 4m
+	s.pass(4*time.Minute+10*time.Second, 102)
+	if !s.checkedAt().IsZero() {
+		t.Fatalf("a catch-up pass 10s after the rise confirmed it: checked up to %s", s.rel(s.checkedAt()))
+	}
+	s.pass(5*time.Minute-time.Second, 102)
+	if !s.checkedAt().IsZero() {
+		t.Fatalf("a pass just short of the margin after the rise confirmed it: checked up to %s", s.rel(s.checkedAt()))
+	}
+	s.pass(5*time.Minute, 102)
+	s.mustBeCheckedUpTo("a pass the margin after the rise", 2*time.Minute)
+}
+
+// How far the wallet's height may rise between two passes before it counts as
+// catching up grows with the time between them: one block per block target, plus
+// the slack (README: "more than 10 blocks faster than one every two minutes").
+func TestL1Gate_CatchUpAllowanceGrowsWithTheGap(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		gap    time.Duration
+		blocks uint64
+		want   bool // catching up
+	}{
+		{"11 blocks in one 2-minute gap", 2 * time.Minute, 11, false},
+		{"12 blocks in one 2-minute gap", 2 * time.Minute, 12, true},
+		{"20 blocks in a 20-minute gap", 20 * time.Minute, 20, false},
+		{"21 blocks in a 20-minute gap", 20 * time.Minute, 21, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := productionGate(t)
+			captureLog(t)
+			s.pass(0, 100)
+			s.pass(2*time.Minute, 101)
+			s.pass(2*time.Minute+tc.gap, 101+tc.blocks)
+			s.w.l1View.mu.Lock()
+			kind := s.w.l1View.problemKind
+			s.w.l1View.mu.Unlock()
+			if got := kind == problemCatchingUp; got != tc.want {
+				t.Errorf("catching up = %v (problem kind %q), want %v", got, kind, tc.want)
+			}
+		})
+	}
+}
+
+// With the gateway's own Ootle values (15-second polls, so a stale limit of 105s,
+// less than the 2-minute list lag), an ordinary restart of the daemon must not fail
+// health while polls wait out the list lag before they count; polls that keep not
+// counting for longer than the stale limit plus the list lag must.
+func TestOotlePollHealth_AnOrdinaryDaemonRestartIsHealthy(t *testing.T) {
+	const staleAfter = 105 * time.Second // cmd/gateway's ootleStaleAfter(15s)
+	w := (&Watcher{}).WithOotleListLag(DefaultOotleListLag)
+	t0 := time.Unix(1_800_000_000, 0)
+	w.noteOotlePoll(t0, t0.Add(time.Second), true)
+	restart := t0.Add(time.Minute) // a failed poll at t0+15s..t0+45s, then answers again
+	poll := func(until time.Duration) {
+		for d := time.Duration(0); d <= until; d += 15 * time.Second {
+			at := restart.Add(d)
+			w.noteOotlePoll(at, at.Add(time.Second), false)
+		}
+	}
+	poll(DefaultOotleListLag - 15*time.Second)
+	if err := w.OotlePollHealth(restart.Add(110*time.Second), staleAfter); err != nil {
+		t.Fatalf("health 110s into an ordinary recovery = %v, want nil", err)
+	}
+	// The daemon keeps failing just before the list lag is up, so no poll counts.
+	poll(staleAfter + DefaultOotleListLag + 15*time.Second)
+	if err := w.OotlePollHealth(restart.Add(staleAfter+DefaultOotleListLag-time.Second), staleAfter); err != nil {
+		t.Errorf("health just short of the stale limit plus the list lag = %v, want nil", err)
+	}
+	if err := w.OotlePollHealth(restart.Add(staleAfter+DefaultOotleListLag+time.Second), staleAfter); err == nil {
+		t.Errorf("health just past the stale limit plus the list lag = nil, want an error")
+	}
+}
