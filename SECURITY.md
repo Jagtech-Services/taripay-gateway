@@ -14,6 +14,8 @@ and no published releases, so there is no supported release line.
 | The current `main` branch | Yes. Fixes are made here. |
 | Released versions | None exist yet. |
 
+Until then, an installation gets a security fix by upgrading to a newer commit of `main`,
+as described under [Upgrading](docs/DEPLOYMENT.md#upgrading) in the deployment guide.
 This section will be updated when the first release is published.
 
 ## Reporting a vulnerability
@@ -89,11 +91,13 @@ A report is easiest to act on when it says:
 - **A suggested fix**, if you have one.
 - **Whether you want to be credited**, and under what name.
 
-Remove real secrets before you send anything: tokens, the webhook signing secret,
-database passwords, and above all wallet seed words and keys.
+Remove real secrets before you send anything: tokens, the webhook signing secret, the
+wallet gRPC password, API keys, database passwords, and above all wallet seed words and
+keys.
 
 Test against your own installation only, and use a Tari test network instead of real
-funds. Do not test against a gateway that someone else runs.
+funds. The gateway expects mainnet unless `TARIPAY_NETWORK` names the test network you
+use. Do not test against a gateway that someone else runs.
 
 ## Scope
 
@@ -113,9 +117,17 @@ The code in this repository:
 - **The admin UI.** For example: reaching it or using its actions without the admin
   token, or making an administrator's browser perform an admin action from another
   website.
-- **Secrets and internal details.** For example: a token, the signing secret or the
-  database connection string appearing in a log line or an HTTP response.
-- **The build.** The Dockerfile and the GitHub Actions workflows in this repository.
+- **The wallet connections.** For example: the gateway accepting a layer-1 wallet
+  certificate that does not chain to the configured CA file, sending the wallet gRPC
+  password somewhere other than the configured wallet, or counting an Ootle payment
+  that the merchant cannot spend.
+- **Secrets and internal details.** For example: a token, the signing secret, the wallet
+  gRPC password, the Ootle API key, the database connection string, or a credential in
+  the webhook or Ootle wallet daemon URL appearing in a log line, an HTTP response or the
+  database.
+- **The build and the deployment examples.** The Dockerfile, the GitHub Actions
+  workflows, the example files in `docker/`, and advice in `docs/DEPLOYMENT.md` that
+  would leave an installation open.
 
 ### Out of scope
 
@@ -140,8 +152,13 @@ way to abuse one of them is.
 
 - `GET /invoice/{id}` needs no authentication. The invoice ID is a random UUID, and a
   checkout page has to be able to poll it. Anyone who has the ID can read that invoice.
-- `GET /health` needs no authentication. It reports whether the wallet and the database
-  can be reached, and the gateway's version.
+- `GET /health` needs no authentication. It reports whether the wallets and the database
+  can be reached, whether the gateway's wallet checks are keeping up, and the gateway's
+  version.
+- The gateway believes what its wallets tell it. Over a connection without TLS, which is
+  the layer-1 wallet's default and the only way the Ootle wallet daemon itself serves,
+  anything that can take a wallet's place on the network can report payments that were
+  never made. This is why the wallet connections have to stay private (see below).
 - The API and the admin UI are each protected by one shared token. There are no user
   accounts, and there is no lock-out after failed attempts.
 - The gateway serves plain HTTP. TLS is left to a reverse proxy in front of it.
@@ -153,36 +170,48 @@ way to abuse one of them is.
 The gateway is self-hosted, so an installation is only as safe as the way it is run. In
 short:
 
-- **Keep the wallet ports private.** The gateway connects to the layer-1 wallet's gRPC
-  port (by default `127.0.0.1:18143`) without encryption and without a password, so the
-  wallet has to accept such connections, and the same interface can be used to send the
-  wallet's funds. The Ootle wallet daemon's JSON-RPC port needs the same care, above all
-  when the daemon runs with authentication `none`. Bind both to localhost or to a private
-  network that only the gateway can reach, and never expose them to the internet.
+- **Lock the wallet connections down.** The gateway reaches the layer-1 wallet over gRPC,
+  by default at `127.0.0.1:18143`. With the wallet's own default settings that port asks
+  for no credentials, does not use TLS and serves every method, including the ones that
+  spend, so anyone who can reach it can spend the wallet's funds. Keep it on loopback
+  when the wallet runs on the gateway's host. Whenever the gateway reaches it across a
+  network, another container included, give the wallet a username and password and TLS,
+  set the matching `TARIPAY_WALLET_GRPC_*` settings on the gateway, and allow only the
+  eight read-only methods the gateway needs in the wallet's `grpc_server_allow_methods`.
+  For the Ootle wallet daemon, keep its authentication at `webauthn`, never `none`, give
+  the gateway an API key that can only read, and share the daemon's network with the
+  gateway alone. Never expose either port to the internet.
+  [Securing the wallet connection](README.md#securing-the-wallet-connection) in the
+  README and [Step 3](docs/DEPLOYMENT.md#step-3-the-layer-1-wallet) and
+  [Step 4](docs/DEPLOYMENT.md#step-4-the-ootle-wallet-daemon-optional) of the deployment
+  guide explain how.
 - **Keep the admin UI private, and use TLS.** The admin UI shows the wallet's address and
-  balances and every invoice, and it can send webhooks again. It is served on the same
-  port as the invoice API. A browser sends the admin token with every admin request,
-  and the store sends the API token with every request that creates or cancels an
-  invoice. Put a reverse proxy that provides TLS in front of the gateway and block the
-  `/admin` paths there for everyone who should not reach them, or keep all traffic on a
-  network you trust. Leaving `TARIPAY_ADMIN_AUTH_TOKEN` unset switches the admin UI off
-  altogether.
+  balances, every invoice and every webhook delivery, and it can send webhooks again. It
+  is served on the same port as the invoice API. A browser sends the admin token with
+  every admin request, and the store sends the API token with every request that creates
+  or cancels an invoice. Put a reverse proxy that provides TLS in front of the gateway
+  and block the `/admin` paths there for everyone who should not reach them, or keep all
+  traffic on a network you trust. Leaving `TARIPAY_ADMIN_AUTH_TOKEN` unset switches the
+  admin UI off altogether.
 - **Keep the gateway's own port closed to everyone else.** A proxy protects nothing if
-  the gateway can be reached without going through it. By default the gateway listens
-  on every network interface (`:8090`) and serves plain HTTP. Make sure that only the
-  proxy, or only machines on a network you trust, can reach that port: set
-  `TARIPAY_HTTP_LISTEN_ADDR` to a loopback or private address, such as `127.0.0.1:8090`,
-  or block the port with a firewall. If the gateway runs in a container, leave the
-  address inside the container as it is. Instead, publish the port on the host's
-  loopback address only, for example `-p 127.0.0.1:8090:8090`, or do not publish it at
-  all if the proxy runs in a container on the same Docker network. Ports that Docker
-  publishes on every interface can bypass host firewalls such as `ufw`.
+  the gateway can be reached without going through it. The gateway serves plain HTTP.
+  Run directly on a host, it listens on `127.0.0.1:8090` by default, so only programs on
+  that host can reach it. If you set `TARIPAY_HTTP_LISTEN_ADDR` to another address, make
+  sure that only the proxy, or only machines on a network you trust, can reach it, for
+  example with a firewall. The container image listens on every interface of its
+  container (`:8090`), because a published port cannot reach the container's loopback
+  address. Leave that as it is. Instead, publish the port on the host's loopback address
+  only, for example `-p 127.0.0.1:8090:8090`, or do not publish it at all if the proxy
+  runs in a container on the same Docker network. Ports that Docker publishes on every
+  interface can bypass host firewalls such as `ufw`. See
+  [Keep the gateway's port private](docs/DEPLOYMENT.md#keep-the-gateways-port-private).
 - **Protect the tokens and secrets.** Give each one its own long random value. Keep them
   in environment variables or in a config file that only the gateway's user can read,
   and never commit them. Avoid the `-admin-auth-token` command-line flag on a shared
   machine, because a flag's value is visible to other users in the process list. If a
   secret may have leaked, replace it and restart the gateway. The API token and the
-  webhook signing secret are shared with the store, so change them there as well.
+  webhook signing secret are shared with the store, and the wallet gRPC password and the
+  Ootle API key with the wallets, so change them there as well.
 
   | Secret | Setting | Someone who has it can |
   |---|---|---|
@@ -190,7 +219,8 @@ short:
   | Admin token | `TARIPAY_ADMIN_AUTH_TOKEN` | Use the admin UI. |
   | Webhook signing secret | `TARIPAY_WEBHOOK_HMAC_SECRET` | Forge webhooks that the store accepts as genuine, including `payment.confirmed`. |
   | Database connection string | `TARIPAY_POSTGRES_DSN` | Read and change the payment records. |
-  | Ootle wallet daemon API key | `TARIPAY_OOTLE_WALLETD_API_KEY` | Call the Ootle wallet daemon as an authorised client. |
+  | Wallet gRPC password | `TARIPAY_WALLET_GRPC_PASSWORD` | Call every method the layer-1 wallet's `grpc_server_allow_methods` allows. With the eight methods the gateway needs, that means reading the wallet's balance and payments, not spending. |
+  | Ootle wallet daemon API key | `TARIPAY_OOTLE_WALLETD_API_KEY` | Call the Ootle wallet daemon with the key's permissions. With the read-only key the deployment guide describes, that means reading the receiving account and its payments, not spending. |
 
 - **Verify webhooks in the store.** The store must check the `X-TariPay-Signature`
   header before it trusts a webhook, and should ignore a `delivery_id` it has already
@@ -200,4 +230,6 @@ short:
   what: keep it private and back it up. The gateway never holds the wallet's keys, so the
   wallet's seed words and backups are the operator's to protect.
 
-See `README.md` for more about the tokens, the admin UI and webhooks.
+See `README.md` for more about the tokens, the admin UI and webhooks, and
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for a production setup step by step, with a
+go-live checklist.

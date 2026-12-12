@@ -9,8 +9,10 @@ This file explains how to set up a development environment, which checks a chang
 pass, how commits and pull requests should look, how to change the database schema, and
 which project rules every change has to respect.
 
-- `README.md` describes the HTTP API, the main settings, the invoice lifecycle and the
+- `README.md` describes the HTTP API, every setting, the invoice lifecycle and the
   webhooks.
+- [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) is the guide operators follow to run the
+  gateway in production, with the example files in `docker/`.
 - `AGENTS.md` holds the project's conventions in the form given to AI coding agents.
 - `SECURITY.md` explains how to report a security problem. Please do not open a public
   issue for one.
@@ -23,8 +25,8 @@ project's scope (see [Project rules](#project-rules)).
 | Tool | Version | Used for |
 |---|---|---|
 | Go | 1.25.14 or newer | Building and testing. `go.mod` declares `go 1.25.14`, and CI installs the version named in that file. |
-| PostgreSQL | CI uses 17 | Most of the tests run against a real database. Other versions are not tested. |
-| golangci-lint | v2.13 | Linting. CI pins this version. |
+| PostgreSQL | CI uses 17 | About half of the tests run against a real database. Other versions are not tested. |
+| golangci-lint | v2.13.2 | Linting. CI pins this version. |
 | Docker | optional | The easiest way to get a throwaway PostgreSQL. It also lets you try the container image build. |
 
 You do not need a Tari wallet to build the gateway or to run its tests. The tests replace
@@ -51,13 +53,16 @@ The code is laid out as `cmd/<binary>/main.go` plus `internal/<package>/`:
 | `internal/webhook` | The webhook queue, signing and delivery. |
 | `internal/admin` | The admin UI (Go templates and HTMX). |
 | `internal/httpauth` | The bearer-token check used by the invoice API. |
+| `internal/walletconn` | How the gateway connects to the layer-1 wallet: TLS, credentials, and the list of gRPC methods it needs. `walletconntest` is a stand-in wallet for tests. |
 | `internal/ootle` | Ootle (layer 2) addresses and the read-only client for the Ootle wallet daemon. |
+| `internal/safeurl` | Checks the webhook and Ootle wallet daemon URLs, and describes them for logs without any part that could hold a credential. |
+| `internal/logline` | Keeps every log entry on one line. |
 
 ## Running the tests
 
-Most of the test suite, about three quarters of the tests at the time of writing, talks to
-a real PostgreSQL database. The tests find it through the environment variable
-`TARIPAY_TEST_POSTGRES_DSN`, which holds a PostgreSQL connection string.
+About half of the tests, at the time of writing, talk to a real PostgreSQL database. They
+find it through the environment variable `TARIPAY_TEST_POSTGRES_DSN`, which holds a
+PostgreSQL connection string.
 
 > **The tests wipe the database they are given.** Each database-backed test starts by
 > dropping the gateway's tables and creating them again. Give the tests a database of
@@ -100,8 +105,9 @@ This is the test command CI runs. Each flag is there for a reason:
 - `-race` turns on Go's race detector.
 - `-v` lists every test, including any that were skipped.
 
-`AGENTS.md` lists the short form `go test ./...`. Whenever the database variable is set,
-use the full command above instead.
+`AGENTS.md` lists a shorter form, `go test -p 1 ./...` with the database variable set.
+It runs the same tests. The full command above also turns on the race detector and
+skips the test cache, as CI does, so use it before you open a pull request.
 
 For the same reason as `-p 1`, do not call `t.Parallel()` in a test that uses the
 database.
@@ -115,11 +121,12 @@ SKIP: TARIPAY_TEST_POSTGRES_DSN not set, no live Postgres to test against
 ```
 
 `go test` still reports success, but only the tests that need no database have run: all
-of `internal/config`, `internal/httpauth` and `internal/ootle`, and a minority of the
-tests in the other packages. The database-backed tests in `cmd/gateway`,
-`internal/admin`, `internal/db`, `internal/eventwatcher`, `internal/invoice` and
-`internal/webhook` have not. A passing run without the variable therefore says very
-little. Without `-v` the skipped tests are not shown at all.
+of `cmd/healthcheck`, `internal/config`, `internal/httpauth`, `internal/logline`,
+`internal/ootle`, `internal/safeurl` and `internal/walletconn`, and some of the tests in
+the other packages. The database-backed tests in `cmd/gateway`, `internal/admin`,
+`internal/db`, `internal/eventwatcher`, `internal/invoice` and `internal/webhook` have
+not. A passing run without the variable therefore says very little. Without `-v` the
+skipped tests are not shown at all.
 
 ### Tests are part of every change
 
@@ -140,16 +147,22 @@ go run ./cmd/gateway
   gateway exits with an error.
 - Use a different database from the one the tests use, because the tests wipe theirs.
 - On startup the gateway applies any database migrations that have not been applied yet.
-- It listens on `:8090` and expects a `minotari_console_wallet` gRPC service at
-  `127.0.0.1:18143` unless told otherwise.
-- Without a reachable wallet the gateway still starts. `GET /health` then answers `503`,
-  and creating a layer-1 invoice fails with `502`.
+- It listens on `127.0.0.1:8090`, so only your own machine can reach it, and expects a
+  `minotari_console_wallet` gRPC service at `127.0.0.1:18143` unless told otherwise.
+- It expects the wallet to be on mainnet unless `TARIPAY_NETWORK` names another network.
+  For a wallet on a test network, set it, for example `TARIPAY_NETWORK=esmeralda`.
+  Otherwise the gateway refuses to start once it reaches the wallet.
+- Without a reachable wallet the gateway still starts, with a warning. `GET /health` then
+  answers `503`, and creating a layer-1 invoice fails with `502`.
+- A wallet that refuses the gateway's credentials, or does not allow one of the gRPC
+  methods the gateway uses, stops it at startup. A wallet left at its default settings
+  asks for no credentials and allows every method, so there is nothing to set for it.
+  README.md's "Securing the wallet connection" explains how to lock a wallet down.
 - `POST /invoice` answers `503` until `TARIPAY_API_AUTH_TOKEN` is set, and the admin UI is
   not served until `TARIPAY_ADMIN_AUTH_TOKEN` is set.
 
-`README.md` describes the main settings. `internal/config/config.go` holds the complete
-list of the gateway's settings, with their environment variables and defaults, and
-`go run ./cmd/gateway -h` lists the command-line flags.
+`README.md` lists every setting, with its flag, environment variable, config file key and
+default, and `go run ./cmd/gateway -h` lists the command-line flags.
 
 If you test with real payments, use a wallet on a Tari test network, never one that holds
 real funds.
@@ -164,22 +177,27 @@ pull request (`.github/workflows/ci.yml`).
 | Build | `go build ./...` | It exits without an error. |
 | Vet | `go vet ./...` | It reports nothing. |
 | Format | `gofmt -l .` | It prints nothing. `gofmt -w .` fixes the files it lists. |
-| Lint | `golangci-lint run` | It reports nothing. |
+| Lint | `golangci-lint run ./...` | It reports nothing. |
 | Tests | `go test -p 1 -count=1 -race -v ./...` | Every test passes, with `TARIPAY_TEST_POSTGRES_DSN` set so that none of the database tests are skipped. |
 
 Notes:
 
-- CI runs golangci-lint **v2.13** with the configuration in `.golangci.yml`. Install it
+- CI runs golangci-lint **v2.13.2** with the configuration in `.golangci.yml`. Install it
   as described on <https://golangci-lint.run>. A different version may report different
   findings; CI's result is the one that counts.
+- CI also checks the workflow files in `.github/workflows/` with
+  [actionlint](https://github.com/rhysd/actionlint), in a job of its own. If you change
+  one, run the same check with
+  `go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12`.
 - If you add, remove or upgrade a dependency, run `go mod tidy` and commit `go.mod` and
   `go.sum` together.
 - A second workflow, `.github/workflows/docker-build.yml`, repeats the same checks and
   then builds the container image on every pull request. If you change the Dockerfile, or
   add files the build needs, you can try the build yourself with
   `docker build -f docker/gateway/Dockerfile .`
-- Update `README.md` when you change the API, a setting, a default or a webhook. It is
-  what operators read.
+- Update `README.md` when you change the API, a setting, a default or a webhook. Update
+  `docs/DEPLOYMENT.md` and the examples in `docker/` too when the change affects how the
+  gateway is set up, run or upgraded. Operators read both.
 
 ## Commits and pull requests
 
@@ -302,7 +320,7 @@ simply by starting a newer gateway.
 4. Do not register the files anywhere. They are picked up by name.
 5. If the migration creates a new table, add that table to the reset statement in the
    test helpers. Each helper starts with
-   `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`
+   `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices, ootle_poll_state CASCADE`
    and then applies every migration again. A table that is missing from that list
    survives the reset, and the migration that creates it then fails because the table
    already exists. Search the `_test.go` files for `DROP TABLE IF EXISTS schema_migrations`
@@ -316,7 +334,9 @@ simply by starting a newer gateway.
   Add a new migration instead.
 - **Remember the data that is already there.** Migrations run against databases that
   hold a merchant's real invoices. A new `NOT NULL` column needs a `DEFAULT`, as in
-  `0003_amount_received.up.sql`.
+  `0003_amount_received.up.sql`. A migration that changes rows that already exist needs
+  a test that fills a database with such rows first, as the tests for `0009` and `0011`
+  in `internal/db/migrations_test.go` do.
 - **Each file runs inside one transaction.** Statements that PostgreSQL refuses to run
   inside a transaction, such as `CREATE INDEX CONCURRENTLY`, cannot be used.
 
@@ -346,6 +366,21 @@ either library's code into it. If the call you need is not wrapped by `walletGRP
 stop and raise it in an issue here, so that it can be added to the library first. Changes
 to the libraries are made in their own repositories.
 
+Use the one `walletGRPC.Client` the gateway builds with `walletGRPC.New` and the dial
+options from `internal/walletconn` (see `newWalletClient` in
+`cmd/gateway/wallet_access.go`), which carry the wallet's credentials and TLS settings.
+Give every one-shot call a deadline, as the existing calls do with `walletRPCTimeout` in
+`cmd/gateway/main.go`. Never use the library's deprecated package-level functions, such
+as `InitWalletGRPC`: they connect without TLS or credentials and cannot be given a
+deadline. golangci-lint reports a call to them (staticcheck's SA1019); `go build` and
+`go vet` do not.
+
+Operators allow the gateway only the wallet methods listed in
+`walletconn.RequiredMethods`, none of which can spend. A call to another method needs
+that list, the startup check in `cmd/gateway/wallet_access.go` and the lists in
+`README.md` and `docs/DEPLOYMENT.md` changed with it, and it must never be a method that
+spends.
+
 The Ootle wallet daemon is a separate case. It speaks JSON-RPC, not gRPC, and its small
 read-only client lives in this repository in `internal/ootle`.
 
@@ -359,16 +394,25 @@ file, default. When you add a setting:
 - give it a `TARIPAY_...` environment variable and a key in the TOML file;
 - add a command-line flag only if the value is not a secret. A flag's value is visible to
   other users of the machine in the process list, which is why the database connection
-  string, the webhook signing secret, the API token and the Ootle API key have no flag;
+  string, the wallet gRPC password, the webhook signing secret, the API token and the
+  Ootle API key have no flag;
 - if it has a default, declare the default as a named constant;
 - make the gateway refuse to start, with a clear message, when the value is invalid,
-  instead of silently falling back to the default;
-- add tests for it in `internal/config/config_test.go`, and document it in `README.md`.
+  instead of silently falling back to the default. The message must not repeat a secret,
+  or a URL that could hold one (see `internal/safeurl`);
+- add it to `Summary` and `knownEnvVars` in `internal/config/report.go`, so that the
+  startup log shows it (a secret only as `set` or `unset`) and its environment variable
+  is not reported as unknown;
+- add tests for it in `internal/config`, and document it in the settings table in
+  `README.md`, in "Every setting" in `docs/DEPLOYMENT.md` and in
+  `docker/gateway.env.example`.
 
 **Every default you add must carry a comment that says where the value comes from**: an
 upstream default (name the file it was taken from), a decision by the project owner, or,
-when nobody has decided yet, the words `PLACEHOLDER, UNCONFIRMED`.
-`internal/config/config.go` has examples of the first two kinds, and
+when nobody has decided yet, a plain statement that the value is not confirmed. The code
+marks those with `PLACEHOLDER, UNCONFIRMED` or `PROVISIONAL`, so that they are easy to
+find. `internal/config/config.go` has examples of the first two kinds, and
+`DefaultNetwork` in `internal/config/network.go` and the tunables at the top of
 `cmd/gateway/main.go` of the third.
 
 The confirmation depth, the invoice lifetime and the handling of underpayments and
