@@ -7,7 +7,7 @@ plugins (WooCommerce first) on confirmed payment. No third-party custody.
 
 See `AGENTS.md` for architecture/contribution conventions.
 
-The admin UI (`/admin`, `/admin/invoices`, `/admin/webhooks/*/retry`) requires the
+The admin UI (`/admin`, `/admin/invoices`, `/admin/webhooks`, `/admin/webhooks/*/retry`) requires the
 `TARIPAY_ADMIN_AUTH_TOKEN` env var to be set; if unset, those routes are not registered
 at all. To sign in from a browser, open `/admin` and enter the token as the **password**
 (any username) in the browser's sign-in prompt. Scripts can send it as
@@ -177,27 +177,108 @@ and can be paid again).
 - Money that arrives on a closed invoice never changes its status. It is still added
   to `amount_received_utari` and reported, so the merchant can decide what to do.
 
-Every webhook carries the invoice's `status` after the event, `amount_utari`,
-`amount_received_utari` (confirmed funds only), where a transaction caused it `tx_id`,
-plus `delivery_id` and `created_at` (when the event happened).
+### Webhook payload
+
+Every webhook is a JSON object with the same fields, whatever the event. A field that
+does not apply to an event is still present, as an empty string or `0`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `event` | string | What happened (see the table of events below). |
+| `invoice_id` | string (UUID) | The invoice the event is about: the `id` that `POST /invoice` returned. |
+| `order_ref` | string | The store's order reference the invoice was created with. |
+| `payment_id` | string | The invoice's payment ID, the one carried in its `address`. |
+| `status` | string | The invoice's status after the event: `pending`, `seen`, `underpaid`, `confirmed`, `expired` or `cancelled`. |
+| `chain` | string | The network the invoice is paid on: `l1` or `ootle`. |
+| `amount_utari` | integer | The invoiced amount, in microtari (for an Ootle invoice, the smallest unit of the accepted resource). |
+| `amount_received_utari` | integer | Confirmed funds received for the invoice so far, in the same unit. `0` until a payment confirms. |
+| `tx_id` | string | The transaction that caused the event. Empty for `invoice.expired` and `invoice.cancelled`. |
+| `confirmed_at` | string | When the invoice was confirmed (RFC 3339), on `payment.confirmed`. Empty on every other event. |
+| `delivery_id` | string (UUID) | Identifies this webhook. It is the same on every retry of it. |
+| `created_at` | string | When the event happened (RFC 3339, UTC), not when this attempt was sent. |
+
+### Matching webhooks to orders
+
+One order can have several invoices over time. Once an order's invoice is closed
+(confirmed, expired or cancelled), `POST /invoice` with the same `order_ref` creates a
+new one, and an unpaid invoice that is already past its `expires_at` is replaced by a
+new one even before the gateway has marked it `expired`. Webhooks about the earlier
+invoice can still arrive after the new one exists: any webhook for it that was still
+being retried (including its `payment.confirmed`, if the store's endpoint was down
+when that was first sent), its `invoice.expired`, or a `payment.late` for money sent
+to its address.
+
+The store should keep the `id` that `POST /invoice` returned as the order's current
+invoice and match every webhook by `invoice_id`, not by `order_ref` alone. What to do
+with a webhook for one of the order's earlier invoices depends on whether it reports
+money:
+
+- **Money received: never drop it.** A `payment.confirmed` for an earlier invoice
+  means the customer paid that invoice in full, even though a newer invoice exists:
+  mark the order paid, or at least flag it to the merchant. A `payment.underpaid`,
+  `payment.overpaid` or `payment.late` for an earlier invoice, or any other webhook
+  for it whose `amount_received_utari` is above `0` (such as the `invoice.expired` of
+  a part-paid invoice), means money arrived at that invoice's address: bring it to the
+  merchant's attention. `amount_received_utari` is the running total for its invoice,
+  so several webhooks can report the same money.
+- **No money: leave the order alone.** A `payment.seen` or `payment.rejected` for an
+  earlier invoice, or its `invoice.expired` or `invoice.cancelled` with
+  `amount_received_utari` of `0`, must not change the order. An earlier invoice
+  expiring says nothing about the current one, which may already be paid.
+
+Before calling `POST /invoice` again for an order that already has an invoice (for
+example when the customer reloads the checkout page), the store can read that invoice
+with `GET /invoice/{id}`. If it is `confirmed`, the order is paid and needs no new
+invoice.
 
 ### Delivery
 
-Webhooks are `POST`ed as JSON to the configured callback URL, signed with
+Webhooks are `POST`ed as JSON to the callback URL (`TARIPAY_WEBHOOK_CALLBACK_URL`, flag
+`-webhook-callback-url`, or `webhook_callback_url` in the config file), signed with
 `X-TariPay-Signature: sha256=<hex HMAC-SHA256 of the raw body>`. Verify the signature
 before trusting anything in the body.
 
-- **At least once.** Any non-2xx response or connection failure is retried with
-  exponential backoff (30 seconds, doubling, capped at one hour) for up to 24 hours.
-  After that the delivery stays failed and can be retried from the admin UI. These
-  retry values are provisional.
+- **The callback URL must answer directly.** It must be an absolute `https://` (or
+  `http://`) URL; the gateway refuses to start with anything else. Redirects are not
+  followed: a `301`, `302`, `303`, `307` or `308` answer counts as a failed attempt, is
+  retried, and shows in the admin UI with its status code. Following one would turn
+  the signed `POST` into an empty `GET`, or send the signed body on to another
+  address. Use the exact address the store's endpoint answers on, with the right
+  scheme, host name (with or without `www.`, as the site uses) and trailing slash. A
+  URL that only works today through a redirect fails until it is corrected.
+- **Answer with a `2xx` status within 10 seconds**, including for events the store does
+  not act on. Anything else is retried.
+- **At least once.** Any other answer, a redirect, a timeout or a connection failure is
+  retried with exponential backoff (30 seconds, doubling, capped at one hour) for up to
+  24 hours from when the webhook was queued, and for at most 40 attempts: the gateway
+  stops when a failed attempt would put the next retry 24 hours or more after the
+  webhook was queued. A retry that fell due within those 24 hours is still made if the
+  gateway only gets to it later (because it was busy with other webhooks, or not
+  running). A webhook that has not had its first attempt by the end of those 24 hours
+  (because it was held back behind an earlier one, see below, or the gateway was not
+  running) still gets one attempt. These retry values are provisional.
+- **Abandoned webhooks.** When the gateway gives up on a webhook it logs a warning that
+  names the delivery, invoice and event, and lists it as *abandoned* on the admin UI's
+  webhook page (`/admin/webhooks?status=abandoned`), where it can be retried by hand.
+  The dashboard shows how many webhooks are abandoned, and the gateway logs that number
+  again at every start. Every attempt is logged with its outcome.
 - **De-duplicate on `delivery_id`.** It is the same for every retry of one webhook and
   is covered by the signature. A receiver should ignore a `delivery_id` it has already
   processed.
-- **In order per invoice.** A later webhook for an invoice is not sent while an earlier
-  one for the same invoice is still being retried.
+- **In order per invoice only.** A later webhook for an invoice is not sent while an
+  earlier one for the same invoice is still being retried (until the gateway sends it
+  or gives up on it, as above). Webhooks for different invoices, including different
+  invoices for the same order, can arrive in any order.
+- **Always to the URL configured now.** Every attempt, including retries of webhooks
+  queued before the callback URL was changed, goes to the callback URL configured when
+  the attempt is made; the URL a webhook was queued with is kept for reference only.
+  With no callback URL configured, nothing is queued or sent. Webhooks queued earlier
+  are kept, unsent, and their 24 hours keep running; once a callback URL is configured
+  again, each still gets the first attempt or the retry it was due, as above.
 - Webhooks are queued in the same database transaction as the invoice change they
   report, so one is never lost between the two; sending happens in the background.
+
+### Events
 
 | `event` | Meaning |
 |---|---|
