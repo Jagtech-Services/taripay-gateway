@@ -361,24 +361,7 @@ func main() {
 		WithConfirmationDepth(cfg.ConfirmationDepth, tipHeight, getCompletedByPaymentID).
 		WithExpiryGate(walletStatus, eventwatcher.DefaultWalletCheckMargin, eventwatcher.DefaultWalletStaleAfter, eventwatcher.DefaultWalletRecoveryDelay).
 		WithAsyncDelivery(webhookWorker)
-	walletCheck := loggedCheck{
-		run: func(ctx context.Context) (int, error) {
-			return watcher.Reconcile(ctx, getCompletedByPaymentID)
-		},
-		log: newFailureLog("gateway: wallet check"),
-	}
-	lookBack := loggedCheck{
-		run: func(ctx context.Context) (int, error) {
-			return watcher.ReconcileClosed(ctx, getCompletedByPaymentID, time.Now().Add(-closedLookbackWindow))
-		},
-		log: newFailureLog("gateway: closed-invoice look-back"),
-	}
-	go runEventWatcherWithBackoff(ctx, watcher, walletCheck, lookBack)
-	go runConfirmationLoop(ctx, func(ctx context.Context) (int, error) {
-		return watcher.ConfirmDue(ctx, getCompletedByPaymentID)
-	}, confirmationCheckInterval)
-	go runPeriodicCheck(ctx, walletCheck, reconcileInterval)
-	go runPeriodicCheck(ctx, lookBack, closedLookbackInterval)
+	startLayer1Checks(ctx, watcher, getCompletedByPaymentID, defaultLayer1Schedule)
 	log.Printf("gateway: layer-1 payments are confirmed at %d confirmation(s)", cfg.ConfirmationDepth)
 
 	// Ootle (layer 2) invoices are optional: without a wallet daemon URL they are
@@ -581,11 +564,113 @@ func registerAdminRoutes(mux *http.ServeMux, adminServer *admin.Server, authToke
 	adminServer.RegisterRoutes(mux, authToken)
 }
 
-// runEventWatcherWithBackoff supervises watcher.Run with restart-with-backoff on
-// error: Run's own doc comment delegates this to its caller. The backoff doubles
-// from eventWatcherInitialBackoff up to eventWatcherMaxBackoff while the stream
-// keeps failing, and starts again from the beginning once a stream has stayed
-// open for eventWatcherHealthyRun.
+// layer1Watcher is what startLayer1Checks drives: eventwatcher.Watcher in
+// production, a fake in tests.
+type layer1Watcher interface {
+	Run(ctx context.Context) error
+	Reconcile(ctx context.Context, lookup eventwatcher.GetCompletedByPaymentIDFunc) (int, error)
+	ReconcileClosed(ctx context.Context, lookup eventwatcher.GetCompletedByPaymentIDFunc, since time.Time) (int, error)
+	ConfirmDue(ctx context.Context, lookup eventwatcher.GetCompletedByPaymentIDFunc) (int, error)
+}
+
+// layer1Schedule says how often startLayer1Checks runs each layer-1 check:
+// defaultLayer1Schedule in production, shorter in tests.
+type layer1Schedule struct {
+	reconcileEvery time.Duration // the wallet check of open invoices
+	lookBackEvery  time.Duration // the look-back over recently closed invoices
+	lookBackWindow time.Duration // how far back the look-back reaches
+	confirmEvery   time.Duration // the confirmation loop
+	backoff        eventWatcherBackoff
+}
+
+// defaultLayer1Schedule is the production schedule, made of this file's constants.
+var defaultLayer1Schedule = layer1Schedule{
+	reconcileEvery: reconcileInterval,
+	lookBackEvery:  closedLookbackInterval,
+	lookBackWindow: closedLookbackWindow,
+	confirmEvery:   confirmationCheckInterval,
+	backoff:        defaultEventWatcherBackoff,
+}
+
+// startLayer1Checks starts, until ctx is cancelled, everything that keeps the
+// gateway's view of the layer-1 wallet current: the live event stream, with its
+// catch-up before every (re)connect (runEventWatcherWithBackoff); the wallet check
+// of every open invoice every s.reconcileEvery, which is also what lets the expiry
+// sweep expire a layer-1 invoice at all (eventwatcher.WithExpiryGate), so without
+// it no unpaid layer-1 invoice would ever expire while the stream stays up; the
+// look-back over invoices that closed, or whose deadline passed, within
+// s.lookBackWindow, every s.lookBackEvery;
+// and the confirmation loop. The stream's catch-up and the timers share each
+// check's failureLog. It returns a function that waits for all of them to stop.
+func startLayer1Checks(ctx context.Context, w layer1Watcher, lookup eventwatcher.GetCompletedByPaymentIDFunc, s layer1Schedule) (wait func()) {
+	walletCheck := loggedCheck{
+		run: func(ctx context.Context) (int, error) {
+			return w.Reconcile(ctx, lookup)
+		},
+		log: newFailureLog("gateway: wallet check"),
+	}
+	lookBack := loggedCheck{
+		run: func(ctx context.Context) (int, error) {
+			return w.ReconcileClosed(ctx, lookup, time.Now().Add(-s.lookBackWindow))
+		},
+		log: newFailureLog("gateway: closed-invoice look-back"),
+	}
+	var wg sync.WaitGroup
+	start := func(loop func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			loop()
+		}()
+	}
+	start(func() { runEventWatcherWithBackoff(ctx, w.Run, walletCheck, lookBack, s.backoff) })
+	start(func() {
+		runConfirmationLoop(ctx, func(ctx context.Context) (int, error) {
+			return w.ConfirmDue(ctx, lookup)
+		}, s.confirmEvery)
+	})
+	start(func() { runPeriodicCheck(ctx, walletCheck, s.reconcileEvery) })
+	start(func() { runPeriodicCheck(ctx, lookBack, s.lookBackEvery) })
+	return wg.Wait
+}
+
+// eventWatcherBackoff is runEventWatcherWithBackoff's reconnect policy:
+// defaultEventWatcherBackoff in production, shorter in tests.
+type eventWatcherBackoff struct {
+	initial    time.Duration // the first wait, and the wait after a healthy run
+	max        time.Duration // the longest wait
+	healthyRun time.Duration // how long a stream must stay open to count as working
+}
+
+// defaultEventWatcherBackoff is the production policy, made of this file's
+// constants.
+var defaultEventWatcherBackoff = eventWatcherBackoff{
+	initial:    eventWatcherInitialBackoff,
+	max:        eventWatcherMaxBackoff,
+	healthyRun: eventWatcherHealthyRun,
+}
+
+// restartWait returns how long to wait before reopening the event stream after a
+// run that lasted ran, given the current backoff, and the backoff for the attempt
+// after that. A run of at least b.healthyRun counted as working, so the wait starts
+// again from b.initial: one long outage must not slow every later reconnect.
+// Otherwise the backoff doubles, up to b.max.
+func (b eventWatcherBackoff) restartWait(backoff, ran time.Duration) (wait, next time.Duration) {
+	if ran >= b.healthyRun {
+		backoff = b.initial
+	}
+	next = backoff * 2
+	if next > b.max {
+		next = b.max
+	}
+	return backoff, next
+}
+
+// runEventWatcherWithBackoff supervises run (eventwatcher.Watcher.Run) with
+// restart-with-backoff on error: Run's own doc comment delegates this to its
+// caller. The backoff doubles from b.initial up to b.max while the stream keeps
+// failing, and starts again from the beginning once a stream has stayed open for
+// b.healthyRun (eventWatcherBackoff.restartWait).
 //
 // Before every attempt to (re)open the stream — at startup and after every
 // failure — it catches up on what the stream may have missed: walletCheck
@@ -596,8 +681,8 @@ func registerAdminRoutes(mux *http.ServeMux, adminServer *admin.Server, authToke
 // (runPeriodicCheck with the same walletCheck), and the ledger makes any repeat
 // harmless. Failures go to each check's failureLog, which the periodic checks
 // share, so a wallet that stays down does not add a line per reconnect attempt.
-func runEventWatcherWithBackoff(ctx context.Context, watcher *eventwatcher.Watcher, walletCheck, lookBack loggedCheck) {
-	backoff := eventWatcherInitialBackoff
+func runEventWatcherWithBackoff(ctx context.Context, run func(ctx context.Context) error, walletCheck, lookBack loggedCheck, b eventWatcherBackoff) {
+	backoff := b.initial
 	for {
 		if ctx.Err() != nil {
 			return
@@ -621,31 +706,23 @@ func runEventWatcherWithBackoff(ctx context.Context, watcher *eventwatcher.Watch
 
 		log.Printf("gateway: eventwatcher: opening the wallet's transaction event stream")
 		opened := time.Now()
-		err := watcher.Run(ctx)
+		err := run(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		if time.Since(opened) >= eventWatcherHealthyRun {
-			// The stream was up long enough to count as working: the next
-			// failure starts the backoff from the beginning again.
-			backoff = eventWatcherInitialBackoff
-		}
+		wait, next := b.restartWait(backoff, time.Since(opened))
 		if err != nil {
-			log.Printf("gateway: eventwatcher: %v (restarting in %s)", err, backoff)
+			log.Printf("gateway: eventwatcher: %v (restarting in %s)", err, wait)
 		} else {
-			log.Printf("gateway: eventwatcher: stream ended cleanly (restarting in %s)", backoff)
+			log.Printf("gateway: eventwatcher: stream ended cleanly (restarting in %s)", wait)
 		}
 
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		}
-
-		backoff *= 2
-		if backoff > eventWatcherMaxBackoff {
-			backoff = eventWatcherMaxBackoff
-		}
+		backoff = next
 	}
 }
 
