@@ -297,7 +297,12 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
     it: for about two minutes no Ootle invoice is expired. The start of the last poll
     that counted is kept in the database, so across a restart of the gateway new
     outputs are dated from the last poll that counted before it went down, exactly
-    as across an outage of the daemon.
+    as across an outage of the daemon. That start comes from the gateway's clock. One
+    later than the start of the current poll means the clock has been set back since
+    (a fast clock corrected while the gateway ran or across a restart): the gateway
+    logs a `WARNING`, dates new outputs by the current poll instead, and stores the
+    corrected start once a poll counts, so no output is dated after the poll that
+    found it. A payment made while the clock was wrong may still be judged by it.
 
   This gives the payer the benefit of the doubt for the length of an outage, of the
   daemon or of the gateway, plus up to about two minutes. The two minutes and the

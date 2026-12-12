@@ -1131,8 +1131,10 @@ func TestLastCountedOotlePoll(t *testing.T) {
 			t.Fatalf("SetLastCountedOotlePoll(%v) error = %v", at, err)
 		}
 	}
-	if got, err := s.LastCountedOotlePoll(ctx); err != nil || !got.Equal(t0.Add(time.Minute)) {
-		t.Errorf("LastCountedOotlePoll() = %v, %v; want %v (the latest stored)", got, err, t0.Add(time.Minute))
+	// The last value stored wins, even an earlier one: a counted poll after the
+	// clock was set back replaces a start the wrong clock put in the future.
+	if got, err := s.LastCountedOotlePoll(ctx); err != nil || !got.Equal(t0.Add(30*time.Second)) {
+		t.Errorf("LastCountedOotlePoll() = %v, %v; want %v (the last stored)", got, err, t0.Add(30*time.Second))
 	}
 }
 

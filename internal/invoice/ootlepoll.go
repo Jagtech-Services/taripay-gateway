@@ -26,12 +26,16 @@ func (s *Store) LastCountedOotlePoll(ctx context.Context) (time.Time, error) {
 }
 
 // SetLastCountedOotlePoll stores startedAt as the start of the last Ootle poll that
-// counted. The stored time never moves backwards.
+// counted, replacing what was stored even if it is later: polls run one at a time,
+// so a later stored value can only come from a clock that was fast and has since
+// been set back, and keeping it would date every output after the poll that found
+// it until real time passed it. An earlier date only gives a payer more benefit of
+// the doubt.
 func (s *Store) SetLastCountedOotlePoll(ctx context.Context, startedAt time.Time) error {
 	if _, err := s.db.Exec(ctx, `
 		INSERT INTO ootle_poll_state (singleton, last_counted_started_at) VALUES (true, $1)
 		ON CONFLICT (singleton) DO UPDATE
-		SET last_counted_started_at = GREATEST(ootle_poll_state.last_counted_started_at, EXCLUDED.last_counted_started_at)
+		SET last_counted_started_at = EXCLUDED.last_counted_started_at
 	`, startedAt); err != nil {
 		return fmt.Errorf("invoice: store when the last counted Ootle poll started: %w", err)
 	}
