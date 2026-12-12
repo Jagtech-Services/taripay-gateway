@@ -1153,7 +1153,9 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 					Invoice: toInvoiceResponse(snap),
 				})
 			case errors.Is(err, invoice.ErrChainUnavailable):
-				writeError(w, http.StatusBadRequest, fmt.Sprintf("chain %q is not enabled on this gateway", req.Chain))
+				// Only when the order has no open invoice: one it has is
+				// answered (200 or 409) even on a chain switched off since.
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("chain %q is not enabled on this gateway, so no new invoice can be created on it", req.Chain))
 			case errors.Is(err, invoice.ErrAddressUnavailable):
 				// 502: the request was well-formed, but the wallet could not
 				// supply an address. The real error (which may contain the

@@ -786,6 +786,54 @@ func TestCreateOrGetOn_Chains(t *testing.T) {
 	}
 }
 
+// With Ootle switched off (no resolver for it) while an Ootle invoice is open, a
+// request for that invoice's order is answered from the database like any other:
+// the same request gets the invoice back, a different one a conflict carrying it,
+// and an overdue one ErrOrderRefOverdue. ErrChainUnavailable is only for a request
+// that would need a new invoice on the chain, so a store that lost the first
+// response can still find its invoice by sending the request it sent.
+func TestCreateOrGetOn_ChainOffStillAnswersFromTheOpenInvoice(t *testing.T) {
+	on := setupStore(t, nil)
+	ctx := context.Background()
+	on.WithChainResolver(ChainOotle, func(paymentID string) (string, error) { return "otl-" + paymentID, nil })
+	open, _, err := on.CreateOrGetOn(ctx, ChainOotle, "order-ootle-off", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("CreateOrGetOn(ootle) error = %v", err)
+	}
+	l1, _, err := on.CreateOrGetOn(ctx, ChainL1, "order-l1-open", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("CreateOrGetOn(l1) error = %v", err)
+	}
+	off := NewStore(on.Pool(), func(paymentID string) (string, error) { return "fake-address-for-" + paymentID, nil })
+
+	got, created, err := off.CreateOrGetOn(ctx, ChainOotle, "order-ootle-off", 1000, time.Hour)
+	if err != nil || created || got == nil || got.ID != open.ID {
+		t.Errorf("same request with Ootle off = %v, created %t, error %v; want the open invoice", got, created, err)
+	}
+	got, created, err = off.CreateOrGetOn(ctx, ChainOotle, "order-ootle-off", 2000, time.Hour)
+	if !errors.Is(err, ErrOrderRefConflict) || errors.Is(err, ErrOrderRefOverdue) || created || got == nil || got.ID != open.ID {
+		t.Errorf("different amount with Ootle off = %v, created %t, error %v; want ErrOrderRefConflict with the open invoice", got, created, err)
+	}
+	got, created, err = off.CreateOrGetOn(ctx, ChainOotle, "order-l1-open", 1000, time.Hour)
+	if !errors.Is(err, ErrOrderRefConflict) || created || got == nil || got.ID != l1.ID {
+		t.Errorf("ootle request for an order with an open l1 invoice = %v, created %t, error %v; want ErrOrderRefConflict with that invoice", got, created, err)
+	}
+	if _, err := on.Pool().Exec(ctx, `UPDATE invoices SET expires_at = now() - interval '1 minute' WHERE id = $1`, open.ID); err != nil {
+		t.Fatalf("backdate expires_at: %v", err)
+	}
+	got, created, err = off.CreateOrGetOn(ctx, ChainOotle, "order-ootle-off", 1000, time.Hour)
+	if !errors.Is(err, ErrOrderRefOverdue) || created || got == nil || got.ID != open.ID {
+		t.Errorf("overdue invoice with Ootle off = %v, created %t, error %v; want ErrOrderRefOverdue with the open invoice", got, created, err)
+	}
+	if _, _, err := off.CreateOrGetOn(ctx, ChainOotle, "order-ootle-new", 1000, time.Hour); !errors.Is(err, ErrChainUnavailable) {
+		t.Errorf("new order with Ootle off: error = %v, want ErrChainUnavailable", err)
+	}
+	var rows int
+	if err := on.Pool().QueryRow(ctx, `SELECT count(*) FROM invoices`).Scan(&rows); err != nil || rows != 2 {
+		t.Errorf("invoice rows = %d (%v), want 2: nothing created", rows, err)
+	}
+}
+
 // countingResolver is a resolveAddress that counts its calls and runs before (if
 // set) first, so a test can act while the wallet call is in progress.
 type countingResolver struct {
