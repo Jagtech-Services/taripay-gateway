@@ -37,8 +37,10 @@ type OotlePoller struct {
 	// cache: after a restart every output is fed through again, which the ledger
 	// makes harmless.
 	applied map[string]string
-	// lastComplete is when the last pass that listed and recorded every output,
-	// and counted (see Poll), started; zero until the first one.
+	// lastComplete is when the pass new outputs are dated by started: the last
+	// pass that listed and recorded every output and counted (see Poll), or until
+	// one has counted, the first such pass since the gateway started; zero before
+	// that.
 	lastComplete time.Time
 	// answeringSince is when the first pass of the current run of passes in which
 	// the daemon answered started; zero after a pass in which it did not.
@@ -101,8 +103,11 @@ func ootleOutputStatus(o ootle.Output) string {
 // answers before it has finished scanning for outputs it missed. So after a pass
 // in which the list failed, complete passes count (move the date new outputs get,
 // and count as a look at the wallet for the expiry sweep) only once the daemon has
-// answered for the list lag. The first complete pass after the gateway starts
-// counts at once.
+// answered for the list lag. The same holds when the gateway starts, since the
+// daemon may have started with it (a host restart). Until a pass has counted
+// since then, new outputs are dated by the first complete pass: not necessarily
+// the earliest they can have committed if the daemon had only just started, but
+// never later than when they are first seen.
 func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 	start := time.Now()
 	lag := p.watcher.OotleListLag()
@@ -165,16 +170,21 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 	if failed > 0 {
 		return applied, fmt.Errorf("eventwatcher: poll ootle: %d output(s) could not be recorded", failed)
 	}
-	counts := p.lastComplete.IsZero() || start.Sub(p.answeringSince) >= lag
+	counts := start.Sub(p.answeringSince) >= lag
 	p.watcher.noteOotlePoll(start, time.Now(), counts)
 	switch {
 	case counts:
 		if p.recovering {
 			p.recovering = false
-			log.Printf("eventwatcher: poll ootle: the wallet daemon has answered for %s; Ootle polls count again", lag)
+			log.Printf("eventwatcher: poll ootle: the wallet daemon has answered for %s; Ootle polls count", lag)
 		}
 		p.lastComplete = start
-	case !p.recovering:
+	case p.recovering:
+	case p.lastComplete.IsZero():
+		p.recovering = true
+		p.lastComplete = start
+		log.Printf("eventwatcher: poll ootle: the wallet daemon answers, but may have started with the gateway and still be scanning for outputs: until it has answered for %s, Ootle invoices past their deadline stay open, and new outputs are dated by this poll", lag)
+	default:
 		p.recovering = true
 		log.Printf("eventwatcher: poll ootle: the wallet daemon answers again, but may still be scanning for outputs it missed: until it has answered for %s, Ootle invoices past their deadline stay open, and new outputs are dated by the last poll that counted (started %s)", lag, p.lastComplete.UTC().Format(time.RFC3339))
 	}

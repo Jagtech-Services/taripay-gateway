@@ -285,12 +285,16 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
     polls count again only once it has answered for two minutes. Until then invoices
     past their deadline stay open, and new outputs are dated as above from the last
     poll before it stopped answering. The log says when this starts and ends.
+  - The same applies when the gateway starts, since the daemon may have started with
+    it: for about two minutes no Ootle invoice is expired.
 
   This gives the payer the benefit of the doubt for the length of an outage plus up to
   about two minutes. The two minutes and the benefit of the doubt are provisional
   policy choices. Across a restart of the gateway there is no earlier poll to go by:
-  a payment that lands while the gateway is down is dated from when the gateway next
-  sees it, and can be reported as late if the invoice expired in between.
+  the gateway's very first poll dates what it finds then, and later polls date new
+  outputs from that first poll, so a payment that landed well before the gateway
+  came back up can be reported as late if the invoice's deadline passed while the
+  gateway was down.
 - While polls are not completing (the daemon is down, its API key no longer works, or
   it now serves a different account), an Ootle invoice past its deadline stays open
   until a poll that started at least two minutes after the deadline completes and

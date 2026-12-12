@@ -391,7 +391,7 @@ func main() {
 		log.Printf("gateway: ootle invoices disabled (%s is not set)", "TARIPAY_OOTLE_WALLETD_URL")
 	} else {
 		client := ootle.NewClient(cfg.OotleWalletdURL, cfg.OotleWalletdAPIKey)
-		ootleHealth, err = startOotle(ctx, client, cfg, time.Duration(cfg.OotlePollSeconds)*time.Second, invoiceStore, watcher)
+		ootleHealth, err = startOotle(ctx, client, cfg, time.Duration(cfg.OotlePollSeconds)*time.Second, eventwatcher.DefaultOotleListLag, invoiceStore, watcher)
 		if err != nil {
 			log.Fatalf("gateway: %v", err)
 		}
