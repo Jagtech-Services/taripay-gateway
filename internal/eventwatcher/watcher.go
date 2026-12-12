@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
@@ -73,6 +74,9 @@ type Watcher struct {
 	confirmationDepth uint64
 	tipHeight         TipHeightFunc
 	lookup            GetCompletedByPaymentIDFunc
+	// noTipLogged is set once a wallet check has logged that the wallet reports
+	// no chain height, until one finds a height (noteTipKnown).
+	noTipLogged atomic.Bool
 
 	// Expiry waits for the wallet (WithExpiryGate; see walletcheck.go).
 	gate         expiryGate
@@ -818,9 +822,7 @@ func (w *Watcher) Reconcile(ctx context.Context, getCompletedByPaymentID GetComp
 	var tip uint64
 	if w.depthGated() {
 		tip = status.ScannedHeight
-		if tip == 0 {
-			log.Printf("eventwatcher: reconcile: the layer-1 wallet reports no chain height yet; holding mined payments as seen")
-		}
+		w.noteTipKnown(tip != 0)
 	}
 
 	examined, failed := 0, 0
@@ -874,9 +876,11 @@ func (w *Watcher) ReconcileClosed(ctx context.Context, getCompletedByPaymentID G
 	tip, err := w.chainTip(ctx)
 	switch {
 	case errors.Is(err, errTipUnknown):
-		log.Printf("eventwatcher: reconcile closed: %v (holding mined payments as seen)", err)
+		w.noteTipKnown(false)
 	case err != nil:
 		return 0, fmt.Errorf("eventwatcher: reconcile closed: %w (%d recently closed invoice(s) not looked up)", err, len(paymentIDs))
+	default:
+		w.noteTipKnown(true)
 	}
 	examined, failed := 0, 0
 	var first error
