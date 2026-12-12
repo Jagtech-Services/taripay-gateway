@@ -89,3 +89,14 @@ func TestDescribe(t *testing.T) {
 		t.Errorf("Fingerprint() = %q, want 5cca5043", got)
 	}
 }
+
+func TestIsLoopbackHost(t *testing.T) {
+	for host, want := range map[string]bool{
+		"localhost": true, "LOCALHOST": true, "127.0.0.1": true, "127.1.2.3": true, "::1": true,
+		"localhost.example": false, "shop.example": false, "walletd": false, "10.0.0.1": false, "0.0.0.0": false, "": false, "[::1]": false,
+	} {
+		if got := IsLoopbackHost(host); got != want {
+			t.Errorf("IsLoopbackHost(%q) = %v, want %v", host, got, want)
+		}
+	}
+}

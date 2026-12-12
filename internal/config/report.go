@@ -138,6 +138,7 @@ func (c *Config) Warnings() []string {
 	}
 
 	warnings = append(warnings, c.walletGRPCWarnings()...)
+	warnings = append(warnings, c.webhookCallbackWarnings()...)
 
 	if need := blockMinutes(c.ConfirmationDepth, slowBlockMarginPercent); c.PaymentSettleGraceMinutes < need {
 		warnings = append(warnings, fmt.Sprintf(
@@ -183,6 +184,30 @@ func (c *Config) walletGRPCWarnings() []string {
 			"INSECURE: no wallet gRPC credentials are set (%s / %s) for the wallet at %q, which is not a loopback address. The gateway can only use a wallet that asks for none, and such a wallet answers anyone who can reach its gRPC port: transfer and the other methods that spend included, unless its grpc_server_allow_methods leaves them out. TLS does not change that, because it proves the wallet to the gateway, not the gateway to the wallet. Set grpc_authentication in the wallet's config and the same username and password here (see the README, \"Securing the wallet connection\")",
 			envWalletGRPCUsername, envWalletGRPCPassword, c.WalletGRPCAddress))
 	}
+	return warnings
+}
+
+// webhookCallbackWarnings warns about a webhook callback URL that is plain http://
+// to a host other than this machine. Every webhook then crosses the network in
+// clear: the HMAC signature stops anyone forging one, but not reading the order and
+// payment data in it, or holding webhooks back. A user name or password in such a
+// URL goes out in clear with every webhook, which is INSECURE. Only the host is
+// named: the rest of the URL may hold credentials. A URL ParseHTTP refuses is left
+// to checkWebhookConfig, which stops the gateway.
+func (c *Config) webhookCallbackWarnings() []string {
+	u, err := safeurl.ParseHTTP(c.WebhookCallbackURL)
+	if err != nil || u.Scheme != "http" || safeurl.IsLoopbackHost(u.Hostname()) {
+		return nil
+	}
+	var warnings []string
+	if u.User != nil {
+		warnings = append(warnings, fmt.Sprintf(
+			"INSECURE: the webhook callback URL (%s / webhook_callback_url) has a user name or password and is http://, so they are sent in clear to %q with every webhook: anyone who can watch the network between the gateway and the store can read them. Use https://, and rotate the password",
+			envWebhookCallbackURL, u.Hostname()))
+	}
+	warnings = append(warnings, fmt.Sprintf(
+		"the webhook callback URL (%s / webhook_callback_url) is http://, not https://, to %q, which is not this machine: every webhook, with its order reference and payment amounts and any credential in the URL, crosses the network unencrypted, and anyone who can intercept it can read webhooks or hold them back (the signature stops forgery, not that). Use https:// unless the store is on a private network you trust",
+		envWebhookCallbackURL, u.Hostname()))
 	return warnings
 }
 

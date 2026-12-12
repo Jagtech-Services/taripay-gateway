@@ -790,7 +790,13 @@ before trusting anything in the body.
 - **The callback URL must answer directly.** It must be an absolute `https://` (or
   `http://`) URL with a host and no `#` fragment or `@` after the host; the gateway
   refuses to start with anything else, with an error that never repeats the URL. A
-  user name or password in it must have any `/`, `?`, `#`, `@` or `%` percent-encoded. Redirects are not
+  user name or password in it must have any `/`, `?`, `#`, `@` or `%` percent-encoded.
+- **Use `https://`.** An `http://` callback URL to a host other than this machine
+  (`localhost` or a loopback address) is accepted, for a store on a private network
+  you trust, but logged with a `WARNING` at every start: each webhook, with its order
+  reference and amounts and anything in the URL, crosses the network in clear. The
+  signature stops forgery, not reading. If such a URL has a user name or password,
+  the warning is `INSECURE`. Redirects are not
   followed: a `301`, `302`, `303`, `307` or `308` answer counts as a failed attempt, is
   retried, and shows in the admin UI with its status code. Following one would turn
   the signed `POST` into an empty `GET`, or send the signed body on to another

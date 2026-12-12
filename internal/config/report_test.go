@@ -155,3 +155,57 @@ func TestWarnings_SettleGraceTooShortForDepth(t *testing.T) {
 		}
 	}
 }
+
+// A plain-http callback URL to another machine sends every webhook in clear. That is
+// allowed (a store on a trusted private network) but warned about, loudly when the
+// URL carries a user name or password. Neither warning repeats the URL's
+// credentials, path or query.
+func TestWarnings_PlainHTTPWebhookToAnotherMachine(t *testing.T) {
+	base := Config{ConfirmationDepth: 1, PaymentSettleGraceMinutes: 60}
+	for _, tc := range []struct {
+		url      string
+		warnings int
+		insecure bool
+		host     string
+	}{
+		{"http://shop.example/webhook?key=query-secret", 1, false, "shop.example"},
+		{"http://203.0.113.7:8080/path-secret", 1, false, "203.0.113.7"},
+		{"http://wordpress/?wc-api=taripay", 1, false, "wordpress"},
+		{"http://hook-user:hook-pass@shop.example/path-secret", 2, true, "shop.example"},
+		{"http://hook-user@shop.example/", 2, true, "shop.example"},
+		// This machine, https, unset or invalid (refused elsewhere): no warning.
+		{"http://127.0.0.1:8080/?wc-api=taripay", 0, false, ""},
+		{"http://127.0.0.53/webhook", 0, false, ""},
+		{"http://[::1]:8080/webhook", 0, false, ""},
+		{"http://LocalHost/webhook", 0, false, ""},
+		{"http://hook-user:hook-pass@localhost/webhook", 0, false, ""},
+		{"https://shop.example/webhook", 0, false, ""},
+		{"https://hook-user:hook-pass@shop.example/webhook", 0, false, ""},
+		{"", 0, false, ""},
+		{"shop.example/webhook", 0, false, ""},
+	} {
+		cfg := base
+		cfg.WebhookCallbackURL = tc.url
+		got := cfg.Warnings()
+		if len(got) != tc.warnings {
+			t.Errorf("%q: Warnings() = %q, want %d warning(s)", tc.url, got, tc.warnings)
+			continue
+		}
+		if tc.warnings == 0 {
+			continue
+		}
+		if strings.HasPrefix(got[0], "INSECURE: ") != tc.insecure {
+			t.Errorf("%q: first warning %q, want INSECURE: %v", tc.url, got[0], tc.insecure)
+		}
+		for _, w := range got {
+			if !strings.Contains(w, envWebhookCallbackURL) || !strings.Contains(w, `"`+tc.host+`"`) || !strings.Contains(w, "https://") {
+				t.Errorf("%q: warning %q, want it to name %s, the host %q and https://", tc.url, w, envWebhookCallbackURL, tc.host)
+			}
+			for _, secret := range []string{"hook-user", "hook-pass", "path-secret", "query-secret", "wc-api", "8080"} {
+				if strings.Contains(w, secret) {
+					t.Errorf("%q: warning %q repeats %q", tc.url, w, secret)
+				}
+			}
+		}
+	}
+}
