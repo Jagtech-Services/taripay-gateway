@@ -1293,8 +1293,8 @@ Log lines worth an alert:
 
 | Text in the line | What it means |
 |---|---|
-| `WARNING` | At startup: a setting is missing, misspelled or suspicious, a wallet does not answer yet, or Ootle invoices are open while Ootle is off. While running: an abandoned webhook, or a clock set back (Ootle). The rest of the line says what. |
-| `INSECURE` | A secret is shorter than 32 characters, or the wallet is reached across a network without TLS or credentials. Only at startup. |
+| `WARNING` | At startup: a setting is missing, misspelled or suspicious (such as wallet gRPC traffic without TLS, or an `http://` webhook callback URL to another machine), a wallet does not answer yet, or Ootle invoices are open while Ootle is off. While running: an abandoned webhook, or a clock set back (Ootle). The rest of the line says what. |
+| `INSECURE` | A secret is shorter than 32 characters; the wallet's gRPC password would be sent across a network without TLS, or a wallet across a network asks for no credentials; or an `http://` webhook callback URL to another machine carries a user name or password. Only at startup. |
 | `layer-1 wallet check incomplete` or `expiry: holding` | Invoices past their deadline are held. See [Held invoices](#held-invoices). |
 | `gateway: wallet check`, `closed-invoice look-back`, `confirmation loop`, `ttl sweep loop` or `ootle poll loop` followed by an error | A background check failed, usually because a wallet or the database did not answer. It tries again by itself. For the expiry sweep and the confirmation loop the line gives how many invoices or payments it could not handle and the first reason. |
 | `webhook: worker` followed by an error | The webhook worker could not read its queue, usually because the database did not answer. It tries again by itself; webhooks wait in the queue meanwhile. |

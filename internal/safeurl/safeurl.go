@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net"
 	"net/url"
 	"strings"
 )
@@ -75,4 +76,14 @@ func Describe(raw string) string {
 		return "(not a valid URL; sha256:" + Fingerprint(raw) + ")"
 	}
 	return u.Scheme + "://" + u.Host + " (sha256:" + Fingerprint(raw) + ")"
+}
+
+// IsLoopbackHost reports whether host (a host name or IP address, without a port or
+// brackets) names this machine: "localhost" in any case, or a loopback IP address.
+func IsLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
