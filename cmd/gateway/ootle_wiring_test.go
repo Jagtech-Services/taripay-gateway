@@ -155,6 +155,9 @@ func TestStartOotle(t *testing.T) {
 	if health == nil {
 		t.Fatal("startOotle() returned no health check")
 	}
+	if got := watcher.OotleListLag(); got != eventwatcher.DefaultOotleListLag {
+		t.Errorf("Ootle list lag = %s, want eventwatcher.DefaultOotleListLag (%s)", got, eventwatcher.DefaultOotleListLag)
+	}
 	srv := httptest.NewServer(newHandler(store, 30*time.Minute, pool, fakeWalletConnectivityOnline, health, nil, "test", testAPIToken, watcher.Cancel))
 	t.Cleanup(srv.Close)
 

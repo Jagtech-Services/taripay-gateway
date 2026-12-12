@@ -2,6 +2,7 @@ package eventwatcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -526,10 +527,37 @@ func (w *Watcher) WithOotleListLag(lag time.Duration) *Watcher {
 	return w
 }
 
-func (w *Watcher) ootleListLag() time.Duration {
+// OotleListLag returns the list lag set with WithOotleListLag.
+func (w *Watcher) OotleListLag() time.Duration {
 	w.ootleView.mu.Lock()
 	defer w.ootleView.mu.Unlock()
 	return w.ootleView.listLag
+}
+
+// OotlePollHealth reports whether the Ootle poller can be trusted at now, for GET
+// /health and for issuing Ootle invoices. A complete poll must have finished within
+// staleAfter: it is measured from when the poll finished, not when it started, so
+// polls slower than the poll interval do not make a working poller look stale.
+// And if complete polls have stopped counting because the daemon keeps failing
+// before it has answered for the list lag (WithOotleListLag), they must not have
+// been doing so for longer than staleAfter plus the list lag: overdue Ootle
+// invoices are held open all that time, which must not look healthy.
+func (w *Watcher) OotlePollHealth(now time.Time, staleAfter time.Duration) error {
+	v := &w.ootleView
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.completedAt.IsZero() {
+		return errors.New("ootle: no complete poll of the Ootle wallet daemon yet")
+	}
+	if age := now.Sub(v.completedAt); age > staleAfter {
+		return fmt.Errorf("ootle: no complete poll of the Ootle wallet daemon since %s (%s ago)", v.completedAt.UTC().Format(time.RFC3339), age.Round(time.Second))
+	}
+	if !v.uncountedSince.IsZero() {
+		if age := now.Sub(v.uncountedSince); age > staleAfter+v.listLag {
+			return fmt.Errorf("ootle: Ootle polls have not counted since %s (%s ago): the wallet daemon keeps failing before it has answered for %s in a row, so Ootle invoices past their deadline are held open", v.uncountedSince.UTC().Format(time.RFC3339), age.Round(time.Second), v.listLag)
+		}
+	}
+	return nil
 }
 
 // noteOotlePoll records a complete Ootle poll that ran from start to end. counts
