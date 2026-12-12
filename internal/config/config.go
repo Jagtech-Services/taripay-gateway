@@ -29,6 +29,8 @@ import (
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
+
+	"github.com/Jagtech-Services/taripay-gateway/internal/safeurl"
 )
 
 // DefaultWalletGRPCAddress matches minotari_console_wallet's own documented default
@@ -364,6 +366,10 @@ func Load(flags Flags) (*Config, error) {
 	if err := checkFitsDuration(envOotlePollSeconds, ootlePollSeconds, time.Second, "seconds"); err != nil {
 		return nil, err
 	}
+	ootleWalletdURL := firstNonEmpty(flags.OotleWalletdURL, os.Getenv(envOotleWalletdURL), file.OotleWalletdURL)
+	if err := checkOotleWalletdURL(ootleWalletdURL); err != nil {
+		return nil, err
+	}
 
 	return &Config{
 		ConfigFile:                configPath,
@@ -382,12 +388,32 @@ func Load(flags Flags) (*Config, error) {
 		WebhookHMACSecret:         webhookHMACSecret,
 		AdminAuthToken:            adminAuthToken,
 		APIAuthToken:              firstNonEmpty(os.Getenv(envAPIAuthToken), file.APIAuthToken),
-		OotleWalletdURL:           firstNonEmpty(flags.OotleWalletdURL, os.Getenv(envOotleWalletdURL), file.OotleWalletdURL),
+		OotleWalletdURL:           ootleWalletdURL,
 		OotleWalletdAPIKey:        firstNonEmpty(os.Getenv(envOotleWalletdAPIKey), file.OotleWalletdAPIKey),
 		OotleAccount:              firstNonEmpty(os.Getenv(envOotleAccount), file.OotleAccount),
 		OotleResourceAddress:      firstNonEmpty(os.Getenv(envOotleResourceAddress), file.OotleResourceAddress, DefaultOotleResourceAddress),
 		OotlePollSeconds:          ootlePollSeconds,
 	}, nil
+}
+
+// checkOotleWalletdURL checks a set Ootle wallet daemon URL at startup: an absolute
+// http:// or https:// URL with a host and no query, since the client appends
+// "/json_rpc" to it (safeurl.ParseHTTP also refuses a fragment and an "@" after the
+// host). Otherwise the first request failed, and net/url's error, which quotes part
+// of the URL and with it any password, went to the log every poll and to GET
+// /health. The error never repeats the URL.
+func checkOotleWalletdURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := safeurl.ParseHTTP(raw)
+	if err == nil && (u.RawQuery != "" || u.ForceQuery) {
+		err = errors.New("must not have a query (?...): the gateway appends /json_rpc to it")
+	}
+	if err != nil {
+		return fmt.Errorf("config: %s %v; set it to the wallet daemon's JSON-RPC address, for example http://127.0.0.1:5100", envOotleWalletdURL, err)
+	}
+	return nil
 }
 
 // decodeConfigFile decodes a TOML config file into file, refusing any key that is

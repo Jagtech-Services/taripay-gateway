@@ -469,7 +469,7 @@ Go (no cgo, no Tari SDK).
 
 | Setting (env / config file) | Default | Meaning |
 |---|---|---|
-| `TARIPAY_OOTLE_WALLETD_URL` / `ootle_walletd_url` (flag `-ootle-walletd-url`) | none: Ootle off | The wallet daemon's JSON-RPC address, e.g. `http://127.0.0.1:5100`. |
+| `TARIPAY_OOTLE_WALLETD_URL` / `ootle_walletd_url` (flag `-ootle-walletd-url`) | none: Ootle off | The wallet daemon's JSON-RPC address, e.g. `http://127.0.0.1:5100`: an absolute `http://` or `https://` URL with a host and no `?` query, `#` or `@` after the host, or the gateway does not start. |
 | `TARIPAY_OOTLE_WALLETD_API_KEY` / `ootle_walletd_api_key` | none | A wallet daemon API key, sent as a bearer token. Without one the gateway requests short-lived read-only tokens, which only works when the daemon runs with authentication `none`. |
 | `TARIPAY_OOTLE_ACCOUNT` / `ootle_account` | the wallet's default account | Name of the account that receives payments. |
 | `TARIPAY_OOTLE_RESOURCE_ADDRESS` / `ootle_resource_address` | native Tari | The one resource Ootle invoices are paid in. `amount_utari` is in that resource's smallest unit (microtari for native Tari). |
@@ -785,7 +785,9 @@ Webhooks are `POST`ed as JSON to the callback URL (`TARIPAY_WEBHOOK_CALLBACK_URL
 before trusting anything in the body.
 
 - **The callback URL must answer directly.** It must be an absolute `https://` (or
-  `http://`) URL; the gateway refuses to start with anything else. Redirects are not
+  `http://`) URL with a host and no `#` fragment or `@` after the host; the gateway
+  refuses to start with anything else, with an error that never repeats the URL. A
+  user name or password in it must have any `/`, `?`, `#`, `@` or `%` percent-encoded. Redirects are not
   followed: a `301`, `302`, `303`, `307` or `308` answer counts as a failed attempt, is
   retried, and shows in the admin UI with its status code. Following one would turn
   the signed `POST` into an empty `GET`, or send the signed body on to another

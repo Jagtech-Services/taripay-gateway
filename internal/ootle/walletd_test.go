@@ -424,3 +424,33 @@ func TestClient_ListOutputs_ResponseErrors(t *testing.T) {
 		t.Errorf("ListOutputs() = %+v, %v; want the one output", outputs, err)
 	}
 }
+
+// The wallet daemon URL may carry credentials (a password, or a token in a reverse
+// proxy's path), and the client's errors reach the log on every failed poll and GET
+// /health, so they never repeat it: net/http puts the request URL in front of its
+// errors (`Post "http://.../s3cret-path/json_rpc": dial tcp ...`), and net/url's
+// parse errors quote the text after a password's unencoded special character.
+func TestClient_ErrorsDoNotRevealTheURL(t *testing.T) {
+	ctx := context.Background()
+	for _, baseURL := range []string{
+		"http://gw:s3cret-pw@127.0.0.1:1/s3cret-path", // nothing listening
+		"http://gw:s3cret-pw/x@127.0.0.1:1",           // does not parse: invalid port ":s3cret-pw"
+		"http://127.0.0.1:1/%zzs3cret-path",           // does not parse: invalid URL escape
+	} {
+		c := NewClient(baseURL, "")
+		_, err := c.ListOutputs(ctx, NativeTariResourceAddress, "", nil)
+		if err == nil {
+			t.Fatalf("ListOutputs() against %q error = nil, want an error", baseURL)
+		}
+		_, err2 := c.GetAccount(ctx, "")
+		for _, e := range []error{err, err2} {
+			if e == nil {
+				t.Errorf("a call against %q succeeded", baseURL)
+				continue
+			}
+			if strings.Contains(e.Error(), "s3cret") || strings.Contains(e.Error(), "gw:") {
+				t.Errorf("error = %q, must not repeat the wallet daemon URL", e)
+			}
+		}
+	}
+}

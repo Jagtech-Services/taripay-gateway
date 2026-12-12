@@ -503,3 +503,48 @@ func TestLoad_Ootle(t *testing.T) {
 		}
 	}
 }
+
+// A malformed Ootle wallet daemon URL stops the gateway at startup with an error
+// that does not repeat the URL. It used to be accepted, and every poll then logged
+// net/url's error, which quotes the part of the URL after a password's unencoded
+// special character: the password.
+func TestLoad_OotleWalletdURLMustBeUsable(t *testing.T) {
+	const password = "s3cretPW"
+	for raw, want := range map[string]string{
+		"http://gw:" + password + "/x@127.0.0.1:5100":   "is not a valid URL",
+		"http://gw:" + password + "%@127.0.0.1:5100":    "is not a valid URL",
+		"http://127.0.0.1:5100/#" + password:            "contains #",
+		"http://gw:1/" + password + "@127.0.0.1:5100":   "contains an @ after the host",
+		"http://127.0.0.1:5100/?key=" + password:        "must not have a query",
+		"http://127.0.0.1:5100/?":                       "must not have a query",
+		"127.0.0.1:5100":                                "is not a valid URL",
+		"ws://gw:" + password + "@127.0.0.1:5100":       "must be an absolute URL",
+		"http://gw:" + password + "@/json_rpc":          "must include a host name",
+		"walletd:5100/json_rpc?" + password + "=secret": "must be an absolute URL",
+	} {
+		t.Run(want, func(t *testing.T) {
+			t.Setenv(envOotleWalletdURL, raw)
+			_, err := Load(Flags{PostgresDSN: "postgres://example/db"})
+			if err == nil {
+				t.Fatalf("Load() with %s=%q error = nil, want a startup error", envOotleWalletdURL, raw)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, envOotleWalletdURL) || !strings.Contains(msg, want) {
+				t.Errorf("Load() error = %q, want it to name %s and contain %q", msg, envOotleWalletdURL, want)
+			}
+			for _, part := range []string{password, "s3cret", "gw:", "5100/"} {
+				if strings.Contains(msg, part) {
+					t.Errorf("Load() error = %q repeats %q of the URL", msg, part)
+				}
+			}
+		})
+	}
+
+	for _, raw := range []string{"http://127.0.0.1:5100", "http://walletd:5100/", "https://ootle.example/rpc", "http://gw:" + password + "@127.0.0.1:5100"} {
+		t.Setenv(envOotleWalletdURL, raw)
+		cfg, err := Load(Flags{PostgresDSN: "postgres://example/db"})
+		if err != nil || cfg.OotleWalletdURL != raw {
+			t.Errorf("Load() with %s=%q = %v; want it accepted as is", envOotleWalletdURL, raw, err)
+		}
+	}
+}
