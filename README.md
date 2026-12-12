@@ -162,8 +162,9 @@ order that already has one, the store must read the invoice it stored with
   still confirm it. Do not bill the order again, and do not show the old invoice's
   address again, until it is `expired` (`invoice.expired`); `POST /invoice` for the
   order answers `409` until then. A payment first seen after `expires_at` does not pay
-  the order: the gateway closes the invoice as `expired`, records the payment, and
-  reports it with `payment.late` once it confirms.
+  the order: the gateway closes the invoice as `expired` and records the payment in the
+  same step, so the expired invoice already shows it in `amount_seen_utari` (or
+  `amount_received_utari`), and reports it with `payment.late` once it confirms.
 
 ### The invoice object
 
@@ -432,8 +433,10 @@ and can be paid again).
   dating the payment from the event, whether the invoice is held or kept open by the
   settle grace period. A payment first seen after the deadline
   does not close a held invoice either: it is recorded, and reported as late or as an
-  overpayment, only once the invoice has been decided (for layer 1, at the latest by
-  the next look at recently closed invoices). The one-minute margin, the two-minute
+  overpayment, only once the invoice has been decided. If the invoice is then expired
+  (or cancelled), the payment is recorded in the same step, so `invoice.expired`
+  carries any confirmed amount and the closed invoice shows the payment in
+  `amount_seen_utari` or `amount_received_utari` from the moment it closes. The one-minute margin, the two-minute
   settle time, the 20-minute stuck limit, the 10-block catch-up allowance and the
   40-minute health limit are provisional. An invoice that is held is still `pending`
   with an `expires_at` in the past, and a payment made on time may still confirm it: the
