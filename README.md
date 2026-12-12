@@ -267,6 +267,14 @@ certificate it rejects, stops it. While it runs, every log line about a wallet c
 the wallet refused says why and what to change: the credentials settings above for
 `Unauthenticated`, or the method to add to `grpc_server_allow_methods` for
 `PermissionDenied`. A failed TLS handshake is logged with the TLS settings to check.
+A wallet that starts refusing the gateway while it runs (restarted with other
+credentials or a shorter allowlist) does not stop it. The refusal is logged as soon as
+a check meets it, even when that check was already failing because the wallet was
+down, and from then on like any other failing check (see
+[Invoice lifecycle and webhook events](#invoice-lifecycle-and-webhook-events));
+`GET /health` answers `503` with `wallet_connected: false` while `check_connectivity`
+is refused; and layer-1 invoices past their deadline are held open while the calls
+expiry waits for (`get_state`, `get_completed_transactions`) are refused.
 
 ## Invoice API
 
