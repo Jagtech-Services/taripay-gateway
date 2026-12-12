@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -191,5 +192,14 @@ func TestClient_Errors(t *testing.T) {
 	defer es.Close()
 	if _, err := NewClient(es.URL, "").GetAccount(ctx, ""); err == nil {
 		t.Error("empty token was accepted")
+	}
+}
+
+func TestReadLimited(t *testing.T) {
+	if got, err := readLimited(strings.NewReader("12345"), 5); err != nil || string(got) != "12345" {
+		t.Errorf("readLimited at the limit = %q, %v; want the whole body", got, err)
+	}
+	if _, err := readLimited(strings.NewReader("123456"), 5); !errors.Is(err, errResponseTooLarge) {
+		t.Errorf("readLimited over the limit error = %v, want errResponseTooLarge", err)
 	}
 }

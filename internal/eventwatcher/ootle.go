@@ -5,7 +5,8 @@ import (
 	"fmt"
 	"log"
 	"time"
-	"unicode/utf8"
+
+	"github.com/google/uuid"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
 	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
@@ -33,11 +34,17 @@ type OotlePoller struct {
 	// cache: after a restart every output is fed through again, which the ledger
 	// makes harmless.
 	applied map[string]string
+	// lastComplete is when the last pass that listed and recorded every output
+	// started; zero until the first one.
+	lastComplete time.Time
 }
 
 // NewOotlePoller builds a poller that records what list returns against w's
 // invoices.
 func (w *Watcher) NewOotlePoller(list ListOotleOutputsFunc) *OotlePoller {
+	w.ootleView.mu.Lock()
+	w.ootleView.watched = true
+	w.ootleView.mu.Unlock()
 	return &OotlePoller{watcher: w, list: list, applied: map[string]string{}}
 }
 
@@ -62,31 +69,45 @@ func ootleOutputStatus(o ootle.Output) string {
 
 // Poll runs one pass. It returns how many outputs it fed through the ledger (new
 // outputs and ones whose state changed since the last pass). A failure on one
-// output is logged and retried on the next pass; only a failure to list the
-// wallet's outputs is returned as an error.
+// output is logged and retried on the next pass; the pass then returns an error
+// after trying every output, and does not count as a complete look at the wallet
+// for the expiry sweep (see walletcheck.go). A failure to list the wallet's
+// outputs is returned at once.
+//
+// An output this pass sees for the first time was not in the wallet when the last
+// complete pass listed its outputs, so it arrived after that pass started. It is
+// dated at that time, the earliest it can have arrived: while polls are failing,
+// a payment made before an invoice's deadline is not turned into a late one just
+// because the gateway could not see it. On the first pass after the gateway starts
+// there is no such time, and new outputs are dated now.
 func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
+	start := time.Now()
 	outputs, err := p.list(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("eventwatcher: poll ootle: list outputs: %w", err)
 	}
 
-	applied := 0
+	observedAt := p.lastComplete
+	applied, failed := 0, 0
 	for _, o := range outputs {
 		if ctx.Err() != nil {
 			return applied, ctx.Err()
 		}
-		if len(o.DestinationTag) == 0 || !utf8.Valid(o.DestinationTag) || o.Value == 0 {
-			// Not addressed to an invoice (or nothing to record).
+		paymentID := string(o.DestinationTag)
+		if !isInvoicePaymentID(paymentID) || o.Value == 0 {
+			// Not addressed to an invoice (or nothing to record). Every payment
+			// ID the gateway issues is a canonical UUID string, so anything else
+			// is skipped before it costs a database call.
 			continue
 		}
 		state := fmt.Sprintf("%s/%t", o.Status, o.OnChain)
 		if p.applied[o.ID] == state {
 			continue
 		}
-		paymentID := string(o.DestinationTag)
 		walletStatus := fmt.Sprintf("ootle output %s, on chain: %t", o.Status, o.OnChain)
-		deliveries, err := p.watcher.applyChainTransaction(ctx, invoice.ChainOotle, paymentID, o.ID, ootleOutputStatus(o), walletStatus, o.Value, time.Time{})
+		deliveries, err := p.watcher.applyChainTransaction(ctx, invoice.ChainOotle, paymentID, o.ID, ootleOutputStatus(o), walletStatus, o.Value, observedAt)
 		if err != nil {
+			failed++
 			log.Printf("eventwatcher: poll ootle: apply output %s (payment_id=%q): %v (will retry next pass)", o.ID, paymentID, err)
 			continue
 		}
@@ -94,5 +115,20 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 		applied++
 		p.watcher.attemptAll(ctx, deliveries)
 	}
+	if failed > 0 {
+		return applied, fmt.Errorf("eventwatcher: poll ootle: %d output(s) could not be recorded", failed)
+	}
+	p.lastComplete = start
+	p.watcher.noteOotlePoll(start)
 	return applied, nil
+}
+
+// isInvoicePaymentID reports whether s can be an invoice's payment ID: the
+// canonical (lower-case, hyphenated) string form of a UUID, which is the only form
+// the gateway issues (invoice.Store). Anything else — including tags carrying a
+// NUL byte, which the database would reject on every pass — is not an invoice
+// payment.
+func isInvoicePaymentID(s string) bool {
+	id, err := uuid.Parse(s)
+	return err == nil && id.String() == s
 }

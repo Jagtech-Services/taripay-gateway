@@ -3,6 +3,7 @@ package eventwatcher
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -218,12 +219,22 @@ func TestOotlePoll_IgnoresWhatIsNotAnInvoicePayment(t *testing.T) {
 	inv := ootleInvoice(t, store, "order-ootle-ignore", 1000)
 	wallet := &walletOutputs{outputs: []ootle.Output{
 		out("utxo-untagged", 1000, "", ootle.OutputStatusUnspent, true),
-		out("utxo-unknown", 1000, "no-such-payment-id", ootle.OutputStatusUnspent, true),
+		out("utxo-unknown", 1000, "6f1c2a4e-9b7d-4c3a-8e2f-1a2b3c4d5e6f", ootle.OutputStatusUnspent, true),
+		out("utxo-not-a-uuid", 1000, "no-such-payment-id", ootle.OutputStatusUnspent, true),
 		out("utxo-zero", 0, inv.PaymentID, ootle.OutputStatusUnspent, true),
 		{ID: "utxo-binary", Value: 1000, Status: ootle.OutputStatusUnspent, OnChain: true, DestinationTag: []byte{0xff, 0xfe, 0x00}},
+		// A NUL byte is valid UTF-8 but Postgres rejects it in text: before
+		// the tag check, such an output failed (and was logged) on every pass.
+		{ID: "utxo-nul", Value: 1000, Status: ootle.OutputStatusUnspent, OnChain: true, DestinationTag: []byte{0x00}},
+		{ID: "utxo-nul-suffix", Value: 1000, Status: ootle.OutputStatusUnspent, OnChain: true, DestinationTag: []byte(inv.PaymentID + "\x00")},
+		// Other spellings of the invoice's own UUID are not its payment ID.
+		out("utxo-upper", 1000, strings.ToUpper(inv.PaymentID), ootle.OutputStatusUnspent, true),
+		out("utxo-braces", 1000, "{"+inv.PaymentID+"}", ootle.OutputStatusUnspent, true),
+		out("utxo-urn", 1000, "urn:uuid:"+inv.PaymentID, ootle.OutputStatusUnspent, true),
 	}}
 	p := w.NewOotlePoller(wallet.list)
-	// Only the unknown payment ID reaches the ledger lookup (and finds nothing).
+	// Only the well-formed but unknown payment ID reaches the ledger lookup (and
+	// finds nothing). Every pass completes: nothing is retried.
 	mustPoll(t, p, 1)
 	mustPoll(t, p, 0)
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending || got.AmountReceivedUTari != 0 {

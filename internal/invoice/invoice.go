@@ -809,6 +809,42 @@ func (s *Store) ListUnsettledPaymentIDs(ctx context.Context, chain string) ([]st
 	return out, nil
 }
 
+// ListClosedPaymentIDsSince returns the payment IDs of closed (terminal) invoices
+// on chain whose expires_at is after since, oldest first. The expiry time stands
+// in for the time the invoice closed: an invoice is never closed long after it
+// expires, and one cancelled or confirmed early still has its expiry within the
+// window. It feeds the look-back that catches payments to recently closed
+// invoices that the live event stream missed.
+func (s *Store) ListClosedPaymentIDsSince(ctx context.Context, chain string, since time.Time) ([]string, error) {
+	terminal := make([]string, 0, len(TerminalStatuses))
+	for status := range TerminalStatuses {
+		terminal = append(terminal, status)
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT payment_id
+		FROM invoices
+		WHERE chain = $1 AND status = ANY($2) AND expires_at > $3
+		ORDER BY expires_at ASC
+	`, chain, terminal, since)
+	if err != nil {
+		return nil, fmt.Errorf("invoice: list closed payment ids: %w", err)
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var paymentID string
+		if err := rows.Scan(&paymentID); err != nil {
+			return nil, fmt.Errorf("invoice: list closed payment ids: scan: %w", err)
+		}
+		out = append(out, paymentID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("invoice: list closed payment ids: rows: %w", err)
+	}
+	return out, nil
+}
+
 // rowScanner is the subset of pgx.Row's interface scanInvoice needs — satisfied by
 // both pgxpool.Pool.QueryRow's return value, letting this helper serve both GetByID
 // and GetByPaymentID above without duplicating the scan logic.
