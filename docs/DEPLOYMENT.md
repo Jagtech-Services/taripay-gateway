@@ -73,7 +73,7 @@ one database, and that merchant's own wallets.
       +----------+    |    +---------------------+
       | Postgres |    |    | Ootle wallet daemon |---> Ootle network
       +----------+    |    +---------------------+
-                      | gRPC 18143
+                      | gRPC 18143 (TLS, password, read-only methods)
                       v
               +----------------+
               | layer-1 wallet |---> Tari network
@@ -89,8 +89,9 @@ A payment goes like this:
    returns the invoice.
 2. The customer pays that address from their own wallet.
 3. The gateway notices the payment, records it in Postgres and queues a webhook. On
-   layer 1 the wallet reports payments as they happen. On Ootle the gateway asks the
-   wallet daemon every 15 seconds by default.
+   layer 1 the wallet reports payments as they happen, and the gateway also looks
+   every open invoice up in the wallet every two minutes. On Ootle the gateway asks
+   the wallet daemon every 15 seconds by default.
 4. The store receives the webhooks. The checkout page can also read the invoice's
    status from `GET /invoice/{id}`.
 
@@ -129,8 +130,10 @@ before 28.0, on Linux with iptables, another machine on the same local network c
 reach a container's unpublished ports by routing to the container's address, if the
 server forwarded such traffic (IP forwarding on, and a firewall `FORWARD` policy of
 `ACCEPT`). Engine 28.0 drops that traffic, and Docker recommends 28.0.1 or later.
-On an older engine the layer-1 wallet's unauthenticated gRPC port could be reachable
-by your neighbours on the network, even with every step of this guide followed.
+On an older engine the layer-1 wallet's gRPC port and Postgres could be reachable by
+your neighbours on the network, even with every step of this guide followed. Only
+their passwords, and the wallet's TLS from [Step 3](#step-3-the-layer-1-wallet),
+would then stand in the way.
 
 Check the version on the server. It must print 28.0.1 or later:
 
@@ -158,17 +161,46 @@ A config file is only read if you name one with `-config` or `TARIPAY_CONFIG_FIL
 There is no default location. Strings are quoted and numbers are not:
 
 ```toml
+network = "esmeralda"
 wallet_grpc_address = "wallet:18143"
 confirmation_depth = 10
-invoice_ttl_minutes = 30
 ```
-
-A misspelled key in a config file is ignored without an error, so check the startup log
-after changing one.
 
 With Docker Compose the simplest route is environment variables in a file named `.env`,
 which is what the example uses. To use a config file instead you would also have to
 mount it into the container.
+
+### What the gateway checks when it starts
+
+The README lists every check under
+[Checks at startup](../README.md#checks-at-startup). What they mean for you:
+
+- **A misspelled key in a config file stops the gateway.** The error names each
+  unknown key and its line, for example
+  `unknown setting(s) "confirmation_dept" (line 3): check the spelling against the configuration table in the README`.
+- **A misspelled environment variable does not stop it.** A variable that starts with
+  `TARIPAY_` but is not a setting is ignored, and logged once at startup:
+  `gateway: WARNING: environment variable TARIPAY_CONFIRMATION_DEPT is not a setting this gateway recognises and is ignored; check its spelling`.
+  Read the log after every change to `.env`.
+- **The log shows every setting in use.** The first line starts with
+  `gateway: version <version>, configuration:` and lists each setting with the value
+  the gateway took. Secrets appear only as `set` or `unset`, and a password or a query
+  value inside a URL is masked. Compare it with what you meant to set.
+- **Short secrets are logged as `INSECURE`.** The admin token, the API token, the
+  webhook HMAC secret and the wallet gRPC password should each be at least 32
+  characters. A shorter one is accepted, with a line such as
+  `gateway: WARNING: INSECURE: TARIPAY_API_AUTH_TOKEN (api_auth_token) is shorter than 32 characters and can be guessed; ...`.
+  The 32-character minimum is provisional.
+- **Values out of range stop the gateway**: a value that is not a whole number, a
+  confirmation depth, invoice lifetime or Ootle poll interval below 1, a negative
+  grace period, a lifetime, grace period or poll interval longer than about 292
+  years, or a network that is not one of those listed below.
+- **Wallet connection settings that cannot work stop the gateway**, before it talks
+  to the wallet. Then it checks the layer-1 wallet itself. See
+  [Step 3](#step-3-the-layer-1-wallet).
+- **A grace period too short for the confirmation depth is warned about**: see
+  `TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES` below.
+- **The webhook address is checked**: see [Webhooks](#webhooks).
 
 ### Every setting
 
@@ -176,21 +208,33 @@ A dash in the "Flag" column means the setting has no command-line flag. **Secret
 marks a value you must protect. Secrets have no flags, with one exception noted below,
 so that they never appear in the server's process list.
 
-Database, wallet and listener:
+Network, database and listener:
 
 | Environment variable | Flag | Config-file key | Default | Required? |
 |---|---|---|---|---|
-| `TARIPAY_POSTGRES_DSN` **Secret** | - | `postgres_dsn` | none | **Yes.** The gateway exits at startup without it. It is a Postgres connection string and contains the database password. |
-| `TARIPAY_WALLET_GRPC_ADDR` | `-wallet-grpc-addr` | `wallet_grpc_address` | `127.0.0.1:18143` | Set it unless the wallet listens on the gateway's own loopback address. In Docker the default points at the gateway's own container, so it must be set. |
+| `TARIPAY_NETWORK` | `-network` | `network` | `mainnet` (provisional) | **Yes, on a test network.** One of `mainnet`, `esmeralda`, `nextnet`, `stagenet`, `igor` or `localnet`. Every wallet must be on it. See [The network](#the-network). |
+| `TARIPAY_POSTGRES_DSN` **Secret** | - | `postgres_dsn` | none | **Yes.** The gateway exits at startup without it. It is a Postgres connection string and contains the database password. The example's compose file builds it from `POSTGRES_PASSWORD`. |
 | `TARIPAY_HTTP_LISTEN_ADDR` | `-http-addr` | `http_listen_addr` | `:8090` (every network interface, port 8090) | No, in Docker. Outside Docker, set it to a private address. See [Keep the gateway's port private](#keep-the-gateways-port-private). |
 | `TARIPAY_CONFIG_FILE` | `-config` | not applicable | none | No. |
+
+The layer-1 wallet's gRPC connection. The README explains each of these under
+[Securing the wallet connection](../README.md#securing-the-wallet-connection), and
+[Step 3](#step-3-the-layer-1-wallet) sets them up for the example:
+
+| Environment variable | Flag | Config-file key | Default | Required? |
+|---|---|---|---|---|
+| `TARIPAY_WALLET_GRPC_ADDR` | `-wallet-grpc-addr` | `wallet_grpc_address` | `127.0.0.1:18143` | Set it unless the wallet listens on the gateway's own loopback address. In Docker the default points at the gateway's own container, so it must be set. |
+| `TARIPAY_WALLET_GRPC_USERNAME` | `-wallet-grpc-username` | `wallet_grpc_username` | none: no credentials are sent | Yes, whenever the wallet is reached across a network, as in Docker. The username of the wallet's `grpc_authentication` setting. |
+| `TARIPAY_WALLET_GRPC_PASSWORD` **Secret** | - | `wallet_grpc_password` | none | **Yes, when the username is set**, and the other way round: the gateway refuses to start with only one of the two. |
+| `TARIPAY_WALLET_GRPC_TLS_CA_FILE` | `-wallet-grpc-tls-ca-file` | `wallet_grpc_tls_ca_file` | none: no TLS | Yes, whenever the wallet is reached across a network. The path of the wallet's CA certificate, `wallet_ca.pem`. Setting it turns TLS on. The example's compose file sets it and mounts the file. |
+| `TARIPAY_WALLET_GRPC_TLS_SERVER_NAME` | `-wallet-grpc-tls-server-name` | `wallet_grpc_tls_server_name` | the host in `TARIPAY_WALLET_GRPC_ADDR` | `localhost` for a certificate made by the wallet's `create-tls-certs` command, which names only `localhost`, `127.0.0.1` and `0.0.0.0`. Only valid with a CA file. |
 
 Access tokens and webhooks:
 
 | Environment variable | Flag | Config-file key | Default | Required? |
 |---|---|---|---|---|
 | `TARIPAY_API_AUTH_TOKEN` **Secret** | - | `api_auth_token` | none | Needed to take payments. Without it `POST /invoice` and `POST /invoice/{id}/cancel` answer `503`. |
-| `TARIPAY_WEBHOOK_CALLBACK_URL` | `-webhook-callback-url` | `webhook_callback_url` | none | Needed for webhooks. Without it none are sent. |
+| `TARIPAY_WEBHOOK_CALLBACK_URL` | `-webhook-callback-url` | `webhook_callback_url` | none | Needed for webhooks. Without it none are sent. It must be an absolute `https://` (or `http://`) address with a host name, or the gateway refuses to start. |
 | `TARIPAY_WEBHOOK_HMAC_SECRET` **Secret** | - | `webhook_hmac_secret` | none | **Yes, when the callback URL is set.** The gateway refuses to start with a callback URL and no secret. |
 | `TARIPAY_ADMIN_AUTH_TOKEN` **Secret** | `-admin-auth-token` (do not use it) | `admin_auth_token` | none | No. Without it the admin UI does not exist and `/admin` answers `404`. |
 
@@ -198,18 +242,13 @@ The admin token is the one secret that also has a flag. Do not use the flag: a f
 value is visible to every user of the server in the process list. Use the environment
 variable or the config file.
 
-Payment rules. None of the three has a command-line flag:
+Payment rules:
 
 | Environment variable | Flag | Config-file key | Default | Required? |
 |---|---|---|---|---|
-| `TARIPAY_CONFIRMATION_DEPTH` | - | `confirmation_depth` | `10` | No. Confirmations a layer-1 payment needs. Minimum 1. |
-| `TARIPAY_INVOICE_TTL_MINUTES` | - | `invoice_ttl_minutes` | `30` | No. Minutes until a payment must have been seen by the merchant's wallet. That is later than when it was sent: see [When a payment is on time](#when-a-payment-is-on-time). |
-| `TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES` | - | `payment_settle_grace_minutes` | `60` | No. Extra minutes an invoice stays open while a payment seen in time waits for confirmations. `0` turns it off. |
-
-Some of the project's notes mention `-confirmation-depth` and `-invoice-ttl-minutes`
-flags. The gateway does not have them: given either, it prints
-`flag provided but not defined` and exits. Use the environment variable or the config
-file.
+| `TARIPAY_CONFIRMATION_DEPTH` | `-confirmation-depth` | `confirmation_depth` | `10` | No. Confirmations a layer-1 payment needs, the block holding it being the first. Minimum 1. |
+| `TARIPAY_INVOICE_TTL_MINUTES` | `-invoice-ttl-minutes` | `invoice_ttl_minutes` | `30` | No. Minutes until a payment must have been made. See [When a payment is on time](#when-a-payment-is-on-time). Minimum 1. |
+| `TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES` | - | `payment_settle_grace_minutes` | `60` | No. Extra minutes an invoice stays open while a payment made in time waits for confirmations. `0` turns it off. The gateway warns at startup when it is shorter than the confirmation depth times three minutes (Tari's two-minute target block time plus a provisional 50% allowance). |
 
 Ootle (layer 2), all optional:
 
@@ -220,6 +259,10 @@ Ootle (layer 2), all optional:
 | `TARIPAY_OOTLE_ACCOUNT` | - | `ootle_account` | the wallet's default account | No. |
 | `TARIPAY_OOTLE_RESOURCE_ADDRESS` | - | `ootle_resource_address` | native Tari, `resource_0101010101010101010101010101010101010101010101010101010101010101` | No. |
 | `TARIPAY_OOTLE_POLL_SECONDS` | - | `ootle_poll_seconds` | `15` | No. Minimum 1. |
+
+Do not unset `TARIPAY_OOTLE_WALLETD_URL`, or change `TARIPAY_OOTLE_ACCOUNT` or
+`TARIPAY_OOTLE_RESOURCE_ADDRESS`, while Ootle invoices are open. See
+[Held invoices](#held-invoices).
 
 Three more names you will meet:
 
@@ -232,10 +275,6 @@ Three more names you will meet:
 
 Things to know about the values:
 
-- Numbers must be whole numbers. Anything else stops the gateway at startup, as does a
-  confirmation depth below 1, a negative grace period or a poll interval below 1.
-- `TARIPAY_INVOICE_TTL_MINUTES` is not range-checked. Zero or a negative number creates
-  invoices that have already expired, so always use a number greater than 0.
 - The gateway reads its settings when it starts, so a change takes effect when it
   restarts. With Docker Compose, `docker compose up -d` does that after you edit
   `.env`.
@@ -244,30 +283,62 @@ Things to know about the values:
   waiting. A payment already counted as confirmed stays confirmed.
 - The defaults for confirmation depth (10), invoice lifetime (30 minutes), grace period
   (60 minutes) and Ootle poll interval (15 seconds) were set by the project owner on
-  2026-12-11. Review them against your own risk before go-live.
+  2026-12-11. The `mainnet` default network and the 32-character secret minimum are
+  provisional. Review all of them against your own risk before go-live.
+
+### The network
+
+`TARIPAY_NETWORK` names the Tari network every wallet must be on. The gateway checks
+it in three places:
+
+- **At startup, the layer-1 wallet.** The gateway asks the wallet for its address and
+  logs `gateway: layer-1 wallet is on esmeralda`. If that is not the configured
+  network, it refuses to start, with an error that contains
+  `the layer-1 wallet is on esmeralda but this gateway is configured for mainnet`.
+- **At every new layer-1 invoice.** If the wallet could not be reached at startup, the
+  gateway logs a `WARNING` and starts anyway. It still checks every address the
+  wallet hands out, and refuses to create an invoice with an address on another
+  network: `POST /invoice` answers `502`, and the log names both networks.
+- **The Ootle account.** At startup and before every poll, the gateway checks that the
+  receiving account's address is on the configured network. At startup a mismatch
+  stops the gateway.
+
+The default is `mainnet`, and it is provisional: it makes a gateway that was not told
+otherwise refuse a wallet left on a test network. A test deployment must set its
+network, for example `TARIPAY_NETWORK=esmeralda` for the Esmeralda wallet image the
+example names. The example `.env` sets `TARIPAY_NETWORK=mainnet` explicitly so that
+you see it.
 
 ### When a payment is on time
 
-The invoice lifetime is the time until a payment must have been **seen**, not the time
-a customer has to send it. A payment the gateway sees after the deadline does not
-count: the invoice is closed as `expired`, and the payment is reported to the store as
-`payment.late`. The README gives the rule under
+An invoice's lifetime is the time until a payment must have been **made**. The gateway
+dates each payment by when it was made, as far as it can tell, not by when it learnt of
+it. The README gives the rules under
 [Invoice lifecycle and webhook events](../README.md#invoice-lifecycle-and-webhook-events).
 
-- **Layer 1.** The merchant's wallet sees a payment only once it is mined and the
-  wallet has scanned that block, so usually a block or more after it was sent. Tested
-  on Esmeralda: payments were seen within about 40 seconds of being sent. Mainnet's
-  target block time is two minutes, so expect it to take longer there. In practice the
-  payment has to be mined, and reported by the wallet to the gateway, before the
-  deadline.
-- **Ootle.** A payment is seen at the gateway's first poll after the transfer is
-  committed, every 15 seconds by default. Tested: Ootle payments were confirmed 40 to
-  70 seconds after they were sent.
+- **Layer 1.** A payment is dated by the block that holds it. A payment mined at or
+  before the invoice's `expires_at` is on time, however late the wallet or the gateway
+  finds it: after a wallet outage, a gateway restart or a slow scan. A payment sent
+  shortly before the deadline but mined after it is late. Mainnet's target block time
+  is two minutes, so a customer has to pay some minutes before the deadline. Tested on
+  Esmeralda: payments were seen within about 40 seconds of being sent.
+- **Ootle.** The wallet daemon does not say when a payment arrived, and it only finds
+  new payments with a scan it runs once a minute. The gateway dates a new payment two
+  minutes before the start of the last poll that completed without it, the earliest
+  it can have been made. So a payment is never late because the daemon or the gateway
+  was down or slow. In exchange, a payment made a little after the deadline (up to
+  about two minutes plus one poll interval), or at any time during an outage that
+  began before the deadline, can also count as on time. The two minutes are
+  provisional.
 
-So a customer who pays in the last minutes can miss the deadline. Tell customers to pay
-well before it, and choose a lifetime that leaves room for that. The grace period does
-not help a payment seen too late. It only gives a payment that was seen in time longer
-to reach its confirmations.
+A late payment does not pay the invoice: the invoice is closed as `expired`, and the
+payment is reported to the store as `payment.late`. The grace period does not help a
+late payment. It only gives a payment made in time longer to reach its confirmations.
+
+The other side of this rule: the gateway does not expire an unpaid invoice until it can
+tell that no payment made in time is still to be found. An invoice can therefore stay
+`pending` for some minutes past its `expires_at`, and for as long as a wallet is down.
+See [Held invoices](#held-invoices).
 
 ### Secrets
 
@@ -275,17 +346,21 @@ to reach its confirmations.
 |---|---|---|
 | `TARIPAY_API_AUTH_TOKEN` | The store | Create and cancel invoices. |
 | `TARIPAY_WEBHOOK_HMAC_SECRET` | The store | Forge webhooks to the store, for example a false "payment confirmed". |
-| `TARIPAY_ADMIN_AUTH_TOKEN` | Only you | See the wallet address and balances, every invoice and the recent webhooks, and re-send failed webhooks. |
+| `TARIPAY_ADMIN_AUTH_TOKEN` | Only you | See the wallet address and balances, every invoice and every webhook, and re-send webhooks. |
+| `TARIPAY_WALLET_GRPC_PASSWORD` | The layer-1 wallet's config file | Use the wallet's gRPC port as the gateway does, if they can also reach it. With the eight-method allowlist from [Step 3](#step-3-the-layer-1-wallet), that is reading the wallet's address, balance and payments. Without the allowlist, it is spending the wallet's funds. |
 | `TARIPAY_POSTGRES_DSN` (and `POSTGRES_PASSWORD` in the example) | Only you | Read and change the ledger. |
 | `TARIPAY_OOTLE_WALLETD_API_KEY` | Only you | With the read-only key this guide describes: read the Ootle wallet's accounts and received payments. |
 
 The wallets have their own secrets, which are not gateway settings and matter far more:
-the wallet passwords and the seed words control the money.
+the wallet passwords and the seed words control the money. The layer-1 wallet's TLS
+key, `server.key`, lets whoever holds it pose as the wallet to the gateway; it stays in
+the wallet's volume.
 
 Rules for all of them:
 
-- Generate each one separately with `openssl rand -hex 32`. The result contains only
-  letters and digits, so it needs no quoting in a file or a URL.
+- Generate each one separately with `openssl rand -hex 32`. The result is 64 letters
+  and digits, long enough for the `INSECURE` check, and needs no quoting in a file or
+  a URL.
 - Use new values for production. Do not reuse the ones from your test deployment.
 - Keep them in files only you can read (`chmod 600`). Never commit them.
 - Never pass a secret as a command-line argument, to the gateway or to any other
@@ -296,7 +371,9 @@ Rules for all of them:
 
 A token that is not set never lets anyone in: the feature it protects is switched off
 instead. To change a secret, edit `.env`, give the new value to the store if it shares
-that secret, and apply it with `docker compose up -d`.
+that secret, and apply it with `docker compose up -d`. To change the wallet gRPC
+password, change it in the wallet's config file too (see
+[Step 3](#step-3-the-layer-1-wallet)), and restart the wallet before the gateway.
 
 ## Run it with Docker Compose
 
@@ -337,16 +414,24 @@ Docker's build cache, and Git never offers to commit them.
 ### Step 2: fill in `.env`
 
 Every secret in the example file is empty on purpose. A secret you forget makes the
-gateway refuse the work it protects, instead of running with a value everyone knows.
+gateway refuse the work it protects, or refuse to start, instead of running with a
+value everyone knows.
 
 | Setting | What to put there |
 |---|---|
+| `TARIPAY_NETWORK` | The network you take payments on. The example file says `mainnet`. For a test deployment with the example's Esmeralda wallet image, `esmeralda`. See [The network](#the-network). |
 | `POSTGRES_PASSWORD` | A new password of letters and digits only: `openssl rand -hex 24`. The Compose file builds `TARIPAY_POSTGRES_DSN` from it. |
 | `TARIPAY_WALLET_GRPC_ADDR` | Leave it as `wallet:18143` if you use the wallet service from the example. |
+| `TARIPAY_WALLET_GRPC_USERNAME` | Leave it as `taripay`, or choose another name without a `:`. The wallet gets the same one in [Step 3](#step-3-the-layer-1-wallet). |
+| `TARIPAY_WALLET_GRPC_PASSWORD` | A new secret. The wallet gets the same one in Step 3. |
+| `TARIPAY_WALLET_GRPC_TLS_SERVER_NAME` | Leave it as `localhost`. See Step 3. |
 | `TARIPAY_API_AUTH_TOKEN` | A new secret. Give the same value to the store. |
 | `TARIPAY_WEBHOOK_CALLBACK_URL` | The store's webhook address. See [Webhooks](#webhooks). |
 | `TARIPAY_WEBHOOK_HMAC_SECRET` | A new secret. Give the same value to the store. |
 | `TARIPAY_ADMIN_AUTH_TOKEN` | A new secret, if you want the admin UI. |
+
+`TARIPAY_WALLET_GRPC_TLS_CA_FILE` is not in `.env`: the example's compose file sets it,
+and mounts the file it names, `wallet_ca.pem`, from the deployment directory.
 
 Write each line as `NAME=value`, without quotes and without spaces around the `=`. Do
 not use the character `$` in a value: Docker Compose would read it as the start of a
@@ -382,26 +467,28 @@ This is the setup that was tested:
 | Image | `quay.io/tarilabs/minotari_console_wallet`, tag `v6.3.0-pre.8-esme` |
 | Arguments | `--non-interactive-mode --grpc-enabled --grpc-address /ip4/0.0.0.0/tcp/18143` |
 | Environment variables | `MINOTARI_WALLET_PASSWORD`, and `TARI_NETWORK` set to `esme` |
-| Wallet data | under `/var/tari` (a named volume in the example) |
+| Wallet data | under `/var/tari` (a named volume in the example). The image's start script reads the config file `/var/tari/config/config.toml` and keeps the wallet under `/var/tari/wallet`. |
 
 Get these right:
 
 - **The network.** The ending of the image tag names the network the wallet was built
-  for: `-esme` is the Esmeralda test network. `TARI_NETWORK` has to agree with it.
-  According to the wallet's source code (Tari `v6.3.0-pre.8`), a value the build was
-  not made for is ignored with a warning, so a test-network image cannot be pointed at
-  mainnet with this variable. For production, use the Tari project's mainnet build of
-  `minotari_console_wallet` and set `TARI_NETWORK: mainnet`. No mainnet image was
-  tested for this guide.
-- **Keep the gRPC port private.** In the tested setup the wallet's gRPC port had no
-  authentication and can move funds, so anything that can reach it controls the money.
-  The gateway connects to it without TLS and without credentials, and currently has no
-  way to authenticate. Never add a `ports:` entry to the wallet service, and attach
+  for: `-esme` is the Esmeralda test network. `TARI_NETWORK` has to agree with it, and
+  so does `TARIPAY_NETWORK` in `.env` (`esmeralda`). According to the wallet's source
+  code (Tari `v6.3.0-pre.8`), a value the build was not made for is ignored with a
+  warning, so a test-network image cannot be pointed at mainnet with this variable.
+  For production, use the Tari project's mainnet build of `minotari_console_wallet`,
+  version 6.3.0 or later, and set `TARI_NETWORK: mainnet`. No mainnet image was tested
+  for this guide.
+- **Lock the gRPC port down** before the gateway uses the wallet, as described below.
+  Out of the box the wallet's gRPC port asks for no credentials and serves every
+  method, `transfer` included, so anything that can reach it can move the funds.
+  Even locked down, never add a `ports:` entry to the wallet service, and attach
   nothing else to its Docker network. If the wallet runs on another machine, connect
   to it only over a private, encrypted link such as a VPN.
 - **Use a wallet dedicated to the gateway**, and move received funds out of it
   regularly to a wallet that is not on this server. The gateway ignores the wallet's
-  outgoing transactions.
+  outgoing transactions. Once locked down, the wallet's gRPC port cannot spend, so
+  whatever you use to move funds out must not rely on it.
 - **Back up the seed words and the password before go-live.** If the wallet was created
   by the container's first start, you have not seen its seed words yet. See
   [Backups](#backups).
@@ -409,13 +496,153 @@ Get these right:
   user ID 1000. A named volume works as it is. A host directory must be writable by
   that user.
 
-How confirmations work: the gateway decides for itself when a layer-1 payment is
-confirmed. It counts confirmations from the block the payment was mined in and the
-chain height the wallet has scanned to, the block holding the payment being the first.
-The wallet's own confirmation setting does not shorten this. Tested: payments were seen
-within about 40 seconds of being sent, and were confirmed at exactly 10 confirmations,
-roughly 8 to 9 minutes later on Esmeralda. Mainnet's target block time is two minutes,
-so on mainnet expect 10 confirmations to take about 20 minutes.
+#### Lock the wallet's gRPC port down
+
+The gateway reaches the wallet across a Docker network, so give the wallet all three
+protections the README describes under
+[Securing the wallet connection](../README.md#securing-the-wallet-connection): a
+username and password, TLS, and a list of the eight read-only methods the gateway
+uses. The README explains each setting; this section only gives the commands for the
+example's container. The method list needs `minotari_console_wallet` 6.3.0 or later
+(the tested `v6.3.0-pre.8` image has it); the README says what an older wallet does
+with it.
+
+The image has no text editor, so you copy the wallet's config file out, edit it on the
+server, and copy it back. Run these from `/opt/taripay`.
+
+1. Start the wallet once, so that it creates the wallet and its config file, then
+   copy the file out into a file only you can read:
+
+   ```sh
+   docker compose up -d wallet
+   docker compose logs wallet        # wait for "gRPC mode started"
+   install -m 600 /dev/null wallet-config.toml
+   docker compose exec -T wallet cat /var/tari/config/config.toml > wallet-config.toml
+   ```
+
+2. Make the TLS certificate. The wallet must be stopped. This runs the wallet's
+   `create-tls-certs` command once, in a container with the wallet's own volume,
+   network and password, and exits:
+
+   ```sh
+   docker compose stop wallet
+   docker compose run --rm --no-deps wallet --non-interactive-mode --auto-exit create-tls-certs
+   ```
+
+   It writes `wallet_ca.pem`, `server.pem` and `server.key` to the wallet's config
+   directory, `/var/tari/wallet/<network>/config/wallet/`, where `<network>` is the
+   name the wallet uses, such as `esmeralda`. The image's start script sets a umask
+   that leaves all three readable only by the wallet's user.
+
+3. Edit `wallet-config.toml` with a text editor. Make the changes in the `[wallet]`
+   section, which starts at the line `[wallet]`. The file also has a `[base_node]`
+   section with lines that look the same: leave those alone.
+
+   - Replace the line `#grpc_authentication = { username = "admin", password = "xxxx" }`
+     with the username and password from `.env`, and add `grpc_tls_enabled = true`
+     under it:
+
+     ```toml
+     grpc_authentication = { username = "taripay", password = "<TARIPAY_WALLET_GRPC_PASSWORD>" }
+     grpc_tls_enabled = true
+     ```
+
+   - Replace the whole `grpc_server_allow_methods = [ ... ]` list, from that line down
+     to its closing `]`, with exactly these eight methods:
+
+     ```toml
+     grpc_server_allow_methods = [
+         "get_complete_address",
+         "get_payment_id_address",
+         "get_completed_transactions",
+         "get_state",
+         "check_connectivity",
+         "identify",
+         "get_balance",
+         "stream_transaction_events",
+     ]
+     ```
+
+   A key may appear only once in a section, so change an existing line rather than
+   adding a second one.
+
+4. Copy the file back, restart the wallet so that it reads it, and copy the CA
+   certificate out for the gateway. Replace `esmeralda` with the name the `ls` command
+   prints:
+
+   ```sh
+   docker compose start wallet
+   docker compose exec -T wallet sh -c 'cat > /var/tari/config/config.toml' < wallet-config.toml
+   docker compose restart wallet
+   docker compose exec -T wallet ls /var/tari/wallet
+   docker compose exec -T wallet cat /var/tari/wallet/esmeralda/config/wallet/wallet_ca.pem > wallet_ca.pem
+   chmod 644 wallet_ca.pem
+   ```
+
+   `wallet_ca.pem` is a certificate, not a key. It must be readable by the gateway,
+   which runs as a non-root user. Never copy `server.key` out of the wallet.
+
+5. Read the method list in `wallet-config.toml` once more. The gateway's startup check
+   confirms that the eight methods it needs are allowed, but it cannot tell whether
+   other methods are refused. Then delete `wallet-config.toml`, or keep it with your
+   other secrets: it holds the wallet gRPC password.
+
+The example's compose file then gives the gateway the CA certificate: it mounts
+`wallet_ca.pem` from the deployment directory and sets
+`TARIPAY_WALLET_GRPC_TLS_CA_FILE` to it. Docker refuses to create the gateway's
+container while that file is missing. Because the certificate names only `localhost`,
+`127.0.0.1` and `0.0.0.0`, and the gateway dials `wallet`, the example `.env` sets
+`TARIPAY_WALLET_GRPC_TLS_SERVER_NAME=localhost`. That is safe: the CA file is what
+proves the wallet is the wallet.
+
+To change the wallet gRPC password later, repeat steps 1, 3 and 4 without
+`create-tls-certs`, then change it in `.env` and run `docker compose up -d`.
+
+These commands were rehearsed on 2026-12-12 with the example's compose file, the
+image above and a new wallet with no internet access. With the settings above, the
+gateway answered all eight methods and started. The same image and settings were
+used, with a wallet on Esmeralda, in the tests listed under
+[What was tested](#what-was-tested).
+
+#### What the gateway checks at startup
+
+Before it touches the database, the gateway checks its wallet settings, then calls the
+wallet once with each of the eight methods (it holds the event stream open for up to
+two seconds). The README lists the checks under
+[Checks at startup](../README.md#checks-at-startup).
+
+| What you see in `docker compose logs gateway` | What it means |
+|---|---|
+| `layer-1 wallet answered every gRPC method the gateway uses`, then `layer-1 wallet is on esmeralda` | All is well. |
+| Exits with `the wallet refused the gateway's gRPC credentials ... and the gateway sent none` | The wallet asks for credentials and `TARIPAY_WALLET_GRPC_USERNAME` is not set. |
+| Exits with `the wallet refused the gateway's gRPC credentials ... check that TARIPAY_WALLET_GRPC_USERNAME ...` | The username or password in `.env` does not match the wallet's `grpc_authentication`. |
+| Exits with `layer-1 wallet refused gRPC methods the gateway needs ... add ...` | The wallet's `grpc_server_allow_methods` leaves out the methods it names. |
+| Exits with `could not set up TLS with the wallet: check ...` | The gateway rejected the wallet's certificate: `wallet_ca.pem` is not the CA that issued it, or `TARIPAY_WALLET_GRPC_TLS_SERVER_NAME` is not a name it carries. |
+| Exits with `holds a private key` | `wallet_ca.pem` is not the CA certificate. The gateway never takes a private key. |
+| Exits with `cannot read it` | `wallet_ca.pem` cannot be read by the gateway's user: `chmod 644 wallet_ca.pem`. |
+| Exits with `is set but ... is not: set both` | Only one of the username and the password is set. |
+| Exits with `is on esmeralda but this gateway is configured for mainnet` | `TARIPAY_NETWORK` and the wallet disagree. See [The network](#the-network). |
+| `WARNING: layer-1 wallet not reachable yet` | The wallet is not running, or not at `TARIPAY_WALLET_GRPC_ADDR`. The gateway starts anyway and checks again as it runs. |
+| `WARNING` with `could not set up TLS with the wallet` | The TLS handshake failed for another reason, for example a wallet without `grpc_tls_enabled = true`. The gateway starts, but cannot use the wallet until this is fixed. |
+| `WARNING` with `the wallet closed the connection without answering in gRPC` | The wallet serves TLS and the gateway does not use it: `TARIPAY_WALLET_GRPC_TLS_CA_FILE` is not set. The gateway starts, but cannot use the wallet until this is fixed. |
+| `Error response from daemon: ... bind source path does not exist` from `docker compose up` | There is no `wallet_ca.pem` next to `compose.yml`. |
+
+A wallet that is reachable but refuses the gateway, or whose certificate the gateway
+rejects, stops it at startup because these are settings to fix, not outages to wait
+out. If the wallet starts refusing the gateway later, for example after a restart with
+other credentials, the gateway keeps running, logs the refusal with what to change,
+answers `GET /health` with `503`, and holds layer-1 invoices past their deadline open
+(see [Held invoices](#held-invoices)).
+
+#### How confirmations work
+
+The gateway decides for itself when a layer-1 payment is confirmed. It counts
+confirmations from the block the payment was mined in and the chain height the wallet
+has scanned to, the block holding the payment being the first. The wallet's own
+confirmation setting does not shorten this. Tested: payments were seen within about 40
+seconds of being sent, and were confirmed at exactly 10 confirmations, roughly 7 to 9
+minutes later on Esmeralda. Mainnet's target block time is two minutes, so on mainnet
+expect 10 confirmations to take about 20 minutes.
 
 ### Step 4: the Ootle wallet daemon (optional)
 
@@ -467,7 +694,9 @@ Get these right:
   The image's own documentation says never to combine `none` with a listening address
   other than loopback, which this layout needs. Keep `webauthn`.
 - **The network.** Set `TARI_NETWORK` explicitly (`esmeralda` was tested; use `mainnet`
-  for production). Do not rely on the daemon's default.
+  for production). Do not rely on the daemon's default. It must be the network in
+  `TARIPAY_NETWORK`: the gateway stops at startup if the receiving account's address
+  is on another one, and checks it again before every poll.
 - **The wallet and its password.** The image's own documentation says that the first
   start creates a new wallet with a new seed under `/data`, that losing this volume
   loses the wallet unless its seed words were backed up, and that the keyring password
@@ -562,21 +791,38 @@ docker compose logs gateway
 ```
 
 A healthy start logs lines like these, each with the date and time (UTC) in front, and
-no line that contains `WARNING`:
+no line that contains `WARNING` or `INSECURE`. The first line is one long line,
+wrapped here:
 
 ```
-gateway: ootle invoices disabled (TARIPAY_OOTLE_WALLETD_URL is not set)
+gateway: version <version>, configuration: config_file="" network=esmeralda
+  wallet_grpc_address="wallet:18143" wallet_grpc_username="taripay"
+  wallet_grpc_password=set wallet_grpc_tls_ca_file="/etc/taripay/wallet_ca.pem"
+  wallet_grpc_tls_server_name="localhost" http_listen_addr=":8090" postgres_dsn=set
+  confirmation_depth=10 invoice_ttl_minutes=30 payment_settle_grace_minutes=60
+  webhook_callback_url="https://shop.example.com/taripay/webhook"
+  webhook_hmac_secret=set admin_auth_token=set api_auth_token=set
+  ootle_walletd_url="" ootle_walletd_api_key=unset ootle_account=""
+  ootle_resource_address="resource_0101010101010101010101010101010101010101010101010101010101010101"
+  ootle_poll_seconds=15
+gateway: layer-1 wallet answered every gRPC method the gateway uses
+gateway: layer-1 wallet is on esmeralda
 gateway: layer-1 payments are confirmed at 10 confirmation(s)
+gateway: ootle invoices disabled (TARIPAY_OOTLE_WALLETD_URL is not set)
 gateway: version <version>, listening on :8090 (wallet grpc: wallet:18143)
-gateway: eventwatcher: reconcile: examined 0 non-terminal invoice(s)
+gateway: eventwatcher: reconcile: checked 0 open layer-1 invoice(s) in the wallet
+gateway: eventwatcher: opening the wallet's transaction event stream
 ```
 
-With Ootle switched on, the first line is instead
-`gateway: ootle invoices enabled: account ..., address ..., resource ...`.
+With Ootle switched on, the fifth line is instead
+`gateway: ootle invoices enabled: network ..., account ..., address ..., resource ...`.
+A new wallet that has not scanned any blocks yet adds lines with
+`the layer-1 wallet reports no chain height yet` until it has.
 
-Each `WARNING` names a setting that is missing and what is switched off because of it:
-the webhook settings, the admin token, the API token, or an Ootle wallet daemon that
-does not answer yet.
+Each `WARNING` says what is missing or wrong and what is switched off because of it:
+an unrecognised `TARIPAY_` variable, a short secret, the webhook settings, the admin
+token, the API token, a wallet that does not answer yet, or Ootle invoices that are
+open while Ootle is not configured.
 
 Then ask the gateway how it is:
 
@@ -585,12 +831,14 @@ curl -s http://127.0.0.1:8090/health
 ```
 
 ```json
-{"status":"ok","wallet_connected":true,"db_connected":true,"version":"<version>"}
+{"status":"ok","wallet_connected":true,"db_connected":true,"wallet_checked":true,"version":"<version>"}
 ```
 
-A new wallet needs time to connect to the network. Until it reports itself online,
+With Ootle switched on, the answer also has `"ootle_connected":true`. A new wallet
+needs time to connect to the network. Until it reports itself online,
 `wallet_connected` is `false`, the answer is `503`, and `docker compose ps` shows the
-gateway as `unhealthy`.
+gateway as `unhealthy`. [The health endpoint](#the-health-endpoint) explains each
+field.
 
 Finally create a test invoice, pay it from your second wallet, and watch it. Amounts
 are in microTari, so `1000000` is 1 XTM. This command reads the API token from `.env`
@@ -605,22 +853,33 @@ grep '^TARIPAY_API_AUTH_TOKEN=' .env | sed 's/^[^=]*=/Authorization: Bearer /' |
 ```
 
 Pay the `address` in the answer, then read `GET /invoice/<id>` until `status` is
-`confirmed`. Add `"chain": "ootle"` to the request to test an Ootle invoice.
+`confirmed`. Add `"chain": "ootle"` to the request to test an Ootle invoice. Also let
+one test invoice expire unpaid: it is closed as `expired` some minutes after its
+`expires_at`, not at once (see [Held invoices](#held-invoices)).
 
 If it does not work:
 
 | What you see | What it means |
 |---|---|
 | Compose stops with `required variable POSTGRES_PASSWORD is missing a value` | `POSTGRES_PASSWORD` is empty in `.env`, or there is no `.env` next to `compose.yml`. |
+| Compose stops with `bind source path does not exist` | There is no `wallet_ca.pem` next to `compose.yml`. See [Step 3](#step-3-the-layer-1-wallet). |
 | The gateway keeps restarting | It exits at startup. The last lines of `docker compose logs gateway` say why. |
-| The gateway exits with `postgres DSN is required` | `TARIPAY_POSTGRES_DSN` is not set. The message mentions a `-postgres-dsn` flag. There is no such flag: use the environment variable or the config file. |
+| The gateway exits with `postgres DSN is required` | `TARIPAY_POSTGRES_DSN` is not set. It has no command-line flag: use the environment variable or the config file. |
+| The gateway exits with `unknown setting(s)` | A key in the config file is misspelled. The error names it and its line. |
+| The gateway exits with `unknown network` | `TARIPAY_NETWORK` is not one of the names in [The network](#the-network). |
+| The gateway exits naming the wallet, its credentials, its methods, TLS or its network | See the table in [Step 3](#what-the-gateway-checks-at-startup). |
 | The gateway exits with `db: connect` or `db: ping` | It cannot reach Postgres, or the password is wrong. |
+| The gateway exits with `migrate:` | A database migration failed. See [How migrations run](#how-migrations-run). |
+| The gateway exits with `webhook callback URL (TARIPAY_WEBHOOK_CALLBACK_URL)` | The address is not an absolute `https://` or `http://` URL with a host name. |
 | The gateway exits with `is configured but no webhook HMAC secret` | Set `TARIPAY_WEBHOOK_HMAC_SECRET`. |
-| `GET /health` shows `"wallet_connected":false` | The wallet is not reachable at `TARIPAY_WALLET_GRPC_ADDR`, or it is not online yet. |
-| `POST /invoice` answers `401` | The store sent the wrong API token. |
+| `GET /health` shows `"wallet_connected":false` | The wallet is not reachable at `TARIPAY_WALLET_GRPC_ADDR`, refuses the gateway, or is not online yet. The log says which. |
+| `GET /health` shows `"wallet_checked":false` or `"ootle_connected":false` | See [The health endpoint](#the-health-endpoint). |
+| `POST /invoice` answers `401` | The store sent the wrong API token. The gateway logs `gateway: invoice API: authentication failed` with the path and the caller's address. |
 | `POST /invoice` answers `503` | `TARIPAY_API_AUTH_TOKEN` is not set. |
 | An answer contains a `correlation_id` | The gateway could not do what was asked, most often because a wallet did not supply an address. Search the gateway's log for `correlation_id=<the id>` to see the real error. |
+| `POST /invoice` with `"chain": "ootle"` answers `502` | The gateway is not issuing Ootle invoices at the moment; `GET /health` shows `"ootle_connected":false`. See [Held invoices](#held-invoices). |
 | `POST /invoice` answers `400` and `chain "ootle" is not enabled` | `TARIPAY_OOTLE_WALLETD_URL` is not set. |
+| `POST /invoice` answers `409` with `"reason": "overdue"` | The order's invoice is past its `expires_at` but not closed yet. Wait for it to close. See [Held invoices](#held-invoices). |
 | The log shows `ootle` lines with `HTTP 421` | The daemon's `OOTLE_WALLETD_ALLOWED_HOSTS` does not list the host name in `TARIPAY_OOTLE_WALLETD_URL`. |
 | The log shows `ootle` lines with `No webauthn finish login request present in request!` | `TARIPAY_OOTLE_WALLETD_API_KEY` is not set, and the daemon uses `webauthn`. |
 | `/admin` answers `404` | `TARIPAY_ADMIN_AUTH_TOKEN` is not set. |
@@ -1166,6 +1425,12 @@ you plan a major-version upgrade of the database.
 Keep a private copy of `compose.yml`, `.env`, `wallet.env` and `walletd.env`. Without
 the API token and the webhook secret, a rebuilt gateway no longer matches what the
 store has been given.
+
+The layer-1 wallet's config file, with its gRPC password, and its TLS certificate and
+key live in the `wallet-data` volume, so a copy of that volume keeps them. A wallet
+rebuilt from its seed words has neither: repeat
+[Lock the wallet's gRPC port down](#lock-the-wallets-grpc-port-down), which makes a new
+certificate, and replace `wallet_ca.pem` next to `compose.yml`.
 
 ## Go-live checklist
 
