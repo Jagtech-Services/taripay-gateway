@@ -1003,15 +1003,31 @@ func TestExpiryGate_OotleInvoiceWaitsForACompletePoll(t *testing.T) {
 	wantWebhooks(EventInvoiceExpired)
 }
 
-func TestExpiryGate_UnwatchedOotleExpiresAsBefore(t *testing.T) {
+// Ootle is switched off (TARIPAY_OOTLE_WALLETD_URL dropped on a redeploy) while an
+// Ootle invoice is open, and its customer paid on time. Nothing polls the Ootle
+// wallet, so nothing can show the invoice unpaid: it is held past its deadline, not
+// expired unchecked, and the held line says why. Once Ootle is back, the payment is
+// found and pays the invoice.
+func TestExpiryGate_OotleInvoiceWithNoPollerIsHeld(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
-	w.WithExpiryGate(nil, 0, 0, 0)
-	inv := ootleInvoice(t, store, "order-ootle-unwatched", 1000)
+	w.WithExpiryGate(nil, DefaultWalletCheckMargin, 0, 0)
+	inv := ootleInvoice(t, store, "order-ootle-off", 1000)
 	makeOverdue(t, store, inv)
-	// No poller: nothing will ever check this chain, so holding the invoice
-	// would only leave it open for ever.
-	mustExpire(t, w, 1)
-	wantWebhooks(EventInvoiceExpired)
+	logBuf := captureLog(t)
+	mustExpire(t, w, 0)
+	if !strings.Contains(logBuf.String(), "not configured") {
+		t.Errorf("held line does not say Ootle is not configured:\n%s", logBuf.String())
+	}
+
+	// The next run has Ootle on again.
+	again := NewWatcher(store, w.webhookStore, &spySender{}, testCallbackURL, nil).
+		WithExpiryGate(nil, DefaultWalletCheckMargin, 0, 0).WithOotleListLag(DefaultOotleListLag)
+	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	mustPoll(t, again.NewOotlePoller(wallet.list), 1)
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {
+		t.Errorf("status %q, want confirmed (paid on time while Ootle was off)", got.Status)
+	}
+	wantWebhooks(EventPaymentConfirmed)
 }
 
 // setExpiresAt moves an invoice's deadline to at, a time taken from this process's
@@ -1575,7 +1591,7 @@ func TestReconcileClosed_StopsWhenTheChainHeightCannotBeRead(t *testing.T) {
 // enough past the deadline.
 func TestWaitingFor_Ootle(t *testing.T) {
 	w := (&Watcher{}).WithExpiryGate(nil, time.Minute, 0, 0).WithOotleListLag(2 * time.Minute)
-	w.ootleView.watched = true
+	w.ootleView.polled = true
 	if got := w.waitingFor(invoice.ChainOotle); got != "no complete poll of the Ootle wallet daemon yet" {
 		t.Errorf("before any poll: %q", got)
 	}

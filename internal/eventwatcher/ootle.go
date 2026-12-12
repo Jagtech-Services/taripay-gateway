@@ -68,7 +68,7 @@ type OotlePoller struct {
 // invoices.
 func (w *Watcher) NewOotlePoller(list ListOotleOutputsFunc) *OotlePoller {
 	w.ootleView.mu.Lock()
-	w.ootleView.watched = true
+	w.ootleView.polled = true
 	w.ootleView.mu.Unlock()
 	return &OotlePoller{watcher: w, list: list, applied: map[string]string{}, heldBack: map[string]time.Time{}}
 }
