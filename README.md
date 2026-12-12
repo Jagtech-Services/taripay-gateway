@@ -734,7 +734,7 @@ does not apply to an event is still present, as an empty string or `0`.
 | `chain` | string | The network the invoice is paid on: `l1` or `ootle`. |
 | `amount_utari` | integer | The invoiced amount, in microtari (for an Ootle invoice, the smallest unit of the accepted resource). |
 | `amount_received_utari` | integer | Confirmed funds received for the invoice so far, in the same unit. `0` until a payment confirms. |
-| `tx_id` | string | The transaction that caused the event. Empty for `invoice.expired` and `invoice.cancelled`. |
+| `tx_id` | string | The transaction that caused the event. Empty for `invoice.expired` and `invoice.cancelled`. On a merged `payment.underpaid`, `payment.overpaid` or `payment.late` (see [Delivery](#delivery)), the most recent of the transactions it reports. |
 | `confirmed_at` | string | When the invoice was confirmed (RFC 3339), on `payment.confirmed`. Empty on every other event. |
 | `delivery_id` | string (UUID) | Identifies this webhook. It is the same on every retry of it. |
 | `created_at` | string | When the event happened (RFC 3339, UTC), not when this attempt was sent. |
@@ -821,6 +821,17 @@ before trusting anything in the body.
   With no callback URL configured, nothing is queued or sent. Webhooks queued earlier
   are kept, unsent, and their 24 hours keep running; once a callback URL is configured
   again, each still gets the first attempt or the retry it was due, as above.
+- **Further payments are merged while they wait.** `payment.underpaid` (a further
+  partial payment), `payment.overpaid` and `payment.late` only report more money, with
+  the invoice's running `amount_received_utari`. When one of them arrives while the
+  invoice's latest webhook is the same event and has not been sent yet, that webhook
+  is brought up to date (the latest `tx_id`, the new total and `created_at`, the same
+  `delivery_id`) instead of a new one being queued. So a run of payments to one
+  invoice can arrive as one webhook naming only the last transaction; the ledger and
+  the admin UI list every one. Without this, anyone holding an invoice address could
+  send it thousands of dust payments and queue a webhook for each ahead of every other
+  customer's. A webhook already being sent is never changed: the next payment queues
+  a new one.
 - Webhooks are queued in the same database transaction as the invoice change they
   report, so one is never lost between the two; sending happens in the background.
 
@@ -829,7 +840,7 @@ before trusting anything in the body.
 | `event` | Meaning |
 |---|---|
 | `payment.seen` | First payment seen, not yet confirmed. |
-| `payment.underpaid` | Confirmed funds received, less than invoiced. Sent again for each further partial payment. |
+| `payment.underpaid` | Confirmed funds received, less than invoiced. Sent again for further partial payments (merged while unsent, see [Delivery](#delivery)). |
 | `payment.confirmed` | Invoice paid in full. |
 | `payment.rejected` | The only payment seen was rejected; the invoice is `pending` again. |
 | `payment.overpaid` | A further confirmed payment on an already-confirmed invoice. |

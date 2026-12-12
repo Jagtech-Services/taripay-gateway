@@ -378,11 +378,27 @@ func (w *Watcher) queueWebhook(ctx context.Context, tx pgx.Tx, inv *invoice.Invo
 	if confirmedAt != nil {
 		payload.ConfirmedAt = confirmedAt.UTC().Format(time.RFC3339)
 	}
-	delivery, err := w.webhookStore.CreateEventTx(ctx, tx, inv.ID, w.callbackURL, payload)
+	create := w.webhookStore.CreateEventTx
+	if mergeableEvents[event] {
+		create = w.webhookStore.MergeOrCreateEventTx
+	}
+	delivery, err := create(ctx, tx, inv.ID, w.callbackURL, payload)
 	if err != nil {
 		return nil, fmt.Errorf("create delivery row: %w", err)
 	}
 	return delivery, nil
+}
+
+// mergeableEvents are the events that only report a further payment, with the
+// invoice's running received total: one not sent yet is brought up to date by the
+// next of the same kind on the same invoice rather than followed by another
+// (webhook.Store.MergeOrCreateEventTx). Anyone holding an invoice address can send it
+// any number of dust payments; one webhook each would queue ahead of every other
+// customer's webhooks.
+var mergeableEvents = map[string]bool{
+	EventPaymentUnderpaid: true,
+	EventPaymentOverpaid:  true,
+	EventPaymentLate:      true,
 }
 
 // applyTransaction records one wallet transaction against its invoice and applies

@@ -229,6 +229,70 @@ func (s *Store) CreateEventTx(ctx context.Context, tx pgx.Tx, invoiceID uuid.UUI
 	return d, nil
 }
 
+// MergeOrCreateEventTx is CreateEventTx for an event that reports a further payment
+// and nothing else (payment.underpaid without a change of status, payment.late,
+// payment.overpaid), whose payload carries the invoice's running received total. If
+// the invoice's most recent delivery is the same event and has not been attempted
+// yet, that delivery is brought up to date instead: it gets payload, keeping its own
+// delivery_id, and created_at becomes now. Otherwise a delivery is queued as
+// CreateEventTx does.
+//
+// Without it, every confirmed transaction on such an invoice queued a webhook of its
+// own, and the single worker sends deliveries in order across all invoices: anyone
+// holding an invoice address (any shopper) could queue thousands of dust payments'
+// webhooks ahead of every other customer's payment.confirmed. Merged, an invoice has
+// at most one such delivery waiting behind one in flight, however many payments
+// arrive. Only the most recent delivery is merged into, so an invoice's webhooks keep
+// their order; and a delivery already claimed for sending (attempts > 0) is never
+// changed, since the store may have received it.
+//
+// The caller must hold the invoice's row lock in tx (as every caller that queues a
+// webhook does), so deliveries for one invoice are never queued concurrently. The
+// delivery found is locked FOR UPDATE: ClaimNext skips it while tx is open, and if a
+// claim already holds it, this waits and then sees it attempted.
+func (s *Store) MergeOrCreateEventTx(ctx context.Context, tx pgx.Tx, invoiceID uuid.UUID, callbackURL string, payload Payload) (*Delivery, error) {
+	var (
+		id       uuid.UUID
+		status   string
+		attempts int
+		event    *string
+	)
+	err := tx.QueryRow(ctx, `
+		SELECT id, status, attempts, payload->>'event'
+		FROM webhook_deliveries
+		WHERE invoice_id = $1
+		ORDER BY seq DESC
+		LIMIT 1
+		FOR UPDATE
+	`, invoiceID).Scan(&id, &status, &attempts, &event)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+	case err != nil:
+		return nil, fmt.Errorf("webhook: find a delivery to merge into: %w", err)
+	case status == StatusPending && attempts == 0 && event != nil && *event == payload.Event:
+		now := time.Now().UTC()
+		payload.DeliveryID = id.String()
+		payload.CreatedAt = now.Format(time.RFC3339)
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("webhook: marshal payload: %w", err)
+		}
+		d, err := scanDelivery(tx.QueryRow(ctx, `
+			UPDATE webhook_deliveries
+			SET payload = $2::jsonb, created_at = $3
+			WHERE id = $1 AND status = $4 AND attempts = 0
+			RETURNING `+deliveryColumns+`
+		`, id, string(body), now, StatusPending))
+		if !errors.Is(err, ErrNotFound) {
+			if err != nil {
+				return nil, fmt.Errorf("webhook: merge into delivery %s: %w", id, err)
+			}
+			return d, nil
+		}
+	}
+	return s.CreateEventTx(ctx, tx, invoiceID, callbackURL, payload)
+}
+
 type execer interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 }

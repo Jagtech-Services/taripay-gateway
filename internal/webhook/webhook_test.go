@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -805,4 +806,100 @@ func (r *recordingSender) Send(ctx context.Context, callbackURL string, payload 
 		return 503, nil
 	}
 	return 200, nil
+}
+
+// MergeOrCreateEventTx brings the invoice's most recent delivery up to date when it
+// is the same event and has not been attempted, keeping its delivery_id, and
+// otherwise queues a new one: after a delivery of another event, after one already
+// claimed for sending, and never into an older delivery than the most recent.
+func TestStore_MergeOrCreateEventTx(t *testing.T) {
+	s, invoiceID := setupStore(t)
+	ctx := context.Background()
+	queue := func(event, txID string, received uint64) *Delivery {
+		t.Helper()
+		tx, err := s.db.Begin(ctx)
+		if err != nil {
+			t.Fatalf("Begin() error = %v", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		d, err := s.MergeOrCreateEventTx(ctx, tx, invoiceID, testCallbackURL, Payload{InvoiceID: invoiceID.String(), Event: event, TxID: txID, AmountReceivedUTari: received})
+		if err != nil {
+			t.Fatalf("MergeOrCreateEventTx(%s) error = %v", event, err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("Commit() error = %v", err)
+		}
+		return d
+	}
+	payloadOf := func(id uuid.UUID) Payload {
+		t.Helper()
+		var p Payload
+		if err := json.Unmarshal(mustGet(t, s, id).Payload, &p); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		return p
+	}
+	count := func() int {
+		t.Helper()
+		var n int
+		if err := s.db.QueryRow(ctx, `SELECT count(*) FROM webhook_deliveries WHERE invoice_id = $1`, invoiceID).Scan(&n); err != nil {
+			t.Fatalf("count: %v", err)
+		}
+		return n
+	}
+
+	first := queue("payment.late", "tx-1", 1)
+	for i := 2; i <= 50; i++ {
+		if d := queue("payment.late", fmt.Sprintf("tx-%d", i), uint64(i)); d.ID != first.ID {
+			t.Fatalf("payment %d queued delivery %s, want it merged into %s", i, d.ID, first.ID)
+		}
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("%d deliveries queued for 50 payments, want 1", n)
+	}
+	if p := payloadOf(first.ID); p.DeliveryID != first.ID.String() || p.TxID != "tx-50" || p.AmountReceivedUTari != 50 || p.Event != "payment.late" {
+		t.Errorf("merged payload = %+v, want delivery_id %s, the latest tx and total", p, first.ID)
+	}
+
+	// Another event is never merged into, and a later one of the first kind is not
+	// merged past it.
+	other := queue("payment.overpaid", "tx-51", 51)
+	if other.ID == first.ID {
+		t.Fatal("payment.overpaid was merged into payment.late")
+	}
+	if d := queue("payment.late", "tx-52", 52); d.ID == first.ID || d.ID == other.ID {
+		t.Errorf("payment.late after payment.overpaid was merged into %s, want a new delivery", d.ID)
+	}
+
+	// A delivery claimed for sending is never changed.
+	for {
+		d, err := s.ClaimNext(ctx, DefaultRetryMaxAge, DefaultRetryMaxAttempts, time.Minute)
+		if errors.Is(err, ErrNotFound) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("ClaimNext() error = %v", err)
+		}
+		if err := s.MarkDelivered(ctx, d.ID, 200); err != nil {
+			t.Fatalf("MarkDelivered() error = %v", err)
+		}
+	}
+	claimedBefore := count()
+	inFlight := queue("payment.late", "tx-53", 53)
+	if count() != claimedBefore+1 {
+		t.Fatalf("payment.late after every delivery was sent did not queue a new delivery")
+	}
+	if _, err := s.ClaimNext(ctx, DefaultRetryMaxAge, DefaultRetryMaxAttempts, time.Minute); err != nil {
+		t.Fatalf("ClaimNext() error = %v", err)
+	}
+	next := queue("payment.late", "tx-54", 54)
+	if next.ID == inFlight.ID {
+		t.Fatal("a payment was merged into a delivery already claimed for sending")
+	}
+	if p := payloadOf(inFlight.ID); p.TxID != "tx-53" {
+		t.Errorf("the claimed delivery's payload changed to tx %s", p.TxID)
+	}
+	if d := queue("payment.late", "tx-55", 55); d.ID != next.ID {
+		t.Errorf("payment after the claimed one queued %s, want it merged into %s", d.ID, next.ID)
+	}
 }
