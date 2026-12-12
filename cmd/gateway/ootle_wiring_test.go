@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/config"
@@ -223,9 +224,12 @@ func TestStartOotle(t *testing.T) {
 		t.Errorf("the first poll that counted started %s after the daemon answered, want at least the list lag (%s)", counted.Sub(answering), listLag)
 	}
 
-	// The daemon now serves another account under the configured name: every
-	// poll stops at the account check, lists nothing and does not count.
-	client.set(func(f *syncOotleClient) { f.account.ComponentAddress = "component_cd" })
+	// The daemon now serves another account under the configured name while an
+	// invoice issued for the old one is open: every poll stops at the account
+	// check, lists nothing and does not count.
+	client.set(func(f *syncOotleClient) {
+		f.account = ootle.Account{ComponentAddress: "component_cd", Address: testOtherOotleAddress}
+	})
 	daemonCalls := func() int { a, l := client.calls(); return a + l }
 	base := daemonCalls()
 	waitFor(t, "a poll after the switch", func() bool { return daemonCalls() >= base+2 })
@@ -238,6 +242,25 @@ func TestStartOotle(t *testing.T) {
 	}
 	if _, got := client.calls(); got != listed {
 		t.Errorf("ListOutputs called %d more time(s) after the account changed, want none", got-listed)
+	}
+	if status, _ := createOotle("order-while-switched"); status != http.StatusBadGateway {
+		t.Errorf("POST /invoice (ootle) while the account change is refused: status = %d, want 502", status)
+	}
+
+	// Once that invoice is closed, the gateway moves to the new account without a
+	// restart: polls count again and new invoices are addressed to it.
+	if _, err := watcher.Cancel(context.Background(), uuid.MustParse(inv.ID)); err != nil {
+		t.Fatalf("cancel the old account's invoice: %v", err)
+	}
+	waitFor(t, "a poll that counts on the new account", func() bool { return watcher.WalletCheckedAt(invoice.ChainOotle).After(checked) })
+	waitFor(t, "a healthy poller", func() bool { return health(context.Background()) == nil })
+	status, moved := createOotle("order-new-account")
+	if status != http.StatusCreated {
+		t.Fatalf("POST /invoice (ootle) on the new account: status = %d, want 201", status)
+	}
+	other, _ := ootle.ParseAddress(testOtherOotleAddress)
+	if addr, err := ootle.ParseAddress(moved.Address); err != nil || !addr.SameAccount(other) {
+		t.Errorf("invoice address %q (%v) is not the new account's", moved.Address, err)
 	}
 	stop()
 	if logs := logBuf.String(); !strings.Contains(logs, "ootle wallet daemon check") || !strings.Contains(logs, "component_cd") {
@@ -497,7 +520,9 @@ func TestGuardOotleResolver(t *testing.T) {
 // listed and the poll does not count as a look at the wallet.
 func TestOotleWallet_PollOutputsChecksFirst(t *testing.T) {
 	client := &fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}
-	w := newOotleWallet(client, testOotleNetwork, "merchant", ootle.NativeTariResourceAddress)
+	var open []*invoice.Invoice
+	w := newOotleWallet(client, testOotleNetwork, "merchant", ootle.NativeTariResourceAddress).
+		withOpenInvoices(func(context.Context) ([]*invoice.Invoice, error) { return open, nil })
 	watcher := eventwatcher.NewWatcher(nil, nil, nil, "", nil)
 	poller := watcher.NewOotlePoller(w.pollOutputs)
 
@@ -508,9 +533,15 @@ func TestOotleWallet_PollOutputsChecksFirst(t *testing.T) {
 	if checked.IsZero() || client.listAccount != "component_ab" {
 		t.Fatalf("first poll: checked at %v, listed account %q", checked, client.listAccount)
 	}
+	issued, err := w.invoiceAddress("payment-1")
+	if err != nil {
+		t.Fatalf("invoiceAddress() error = %v", err)
+	}
+	open = []*invoice.Invoice{{ID: uuid.New(), Chain: invoice.ChainOotle, Address: issued}}
 
+	// The daemon now serves another account, and an invoice for the old one is open.
 	client.listAccount = ""
-	client.account.ComponentAddress = "component_cd"
+	client.account = ootle.Account{ComponentAddress: "component_cd", Address: testOtherOotleAddress}
 	if _, err := poller.Poll(context.Background()); err == nil || !strings.Contains(err.Error(), "component_cd") {
 		t.Errorf("Poll() after the account changed: error = %v, want the account check's", err)
 	}
