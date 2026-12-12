@@ -73,8 +73,11 @@ A report is easiest to act on when it says:
   field of `GET /health`. A build without a version stamp reports `dev`. If you built
   the gateway yourself, also give the commit you built from. If you run a container
   image that you pulled rather than built, also give the image's tag and digest, because
-  the image may report `dev` and you have no commit to name.
-  `docker image inspect --format '{{index .RepoDigests 0}}' IMAGE` prints the digest.
+  the image may report `dev`.
+  `docker image inspect --format '{{index .RepoDigests 0}}' IMAGE` prints the digest,
+  and for an image built by this repository's workflow,
+  `docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' IMAGE`
+  prints the commit it was built from; give that too if it is set.
 - **Which network is involved**: Tari layer 1, Ootle (layer 2) or both, and whether it
   was a test network.
 - **How to reproduce it**, step by step: the requests you sent, the responses you got,
