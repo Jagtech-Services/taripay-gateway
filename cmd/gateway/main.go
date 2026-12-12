@@ -915,9 +915,24 @@ func toInvoiceResponse(snap *invoice.Snapshot) invoiceResponse {
 // read or cancel that invoice without any other lookup. Both endpoints require the
 // API token, so this exposes nothing a caller could not already read.
 type conflictResponse struct {
-	Error   string          `json:"error"`
+	Error string `json:"error"`
+	// Reason says, for a program, why POST /invoice conflicts (conflictOverdue or
+	// conflictAmountOrChain), so a store plugin need not compare the invoice's
+	// expires_at with its own clock to tell. Left out of the cancel endpoint's 409.
+	Reason  string          `json:"reason,omitempty"`
 	Invoice invoiceResponse `json:"invoice"`
 }
+
+// conflictResponse.Reason values for POST /invoice.
+const (
+	// conflictOverdue: the order's invoice is pending and past its expires_at but
+	// not closed yet (invoice.ErrOrderRefOverdue). It may still close as confirmed
+	// (an on-time payment found late) as well as expired.
+	conflictOverdue = "overdue"
+	// conflictAmountOrChain: the order's open invoice is for another amount or on
+	// another chain (invoice.ErrOrderRefConflict).
+	conflictAmountOrChain = "amount_or_chain"
+)
 
 // errorResponse is the JSON shape returned for any 4xx/5xx error.
 //
@@ -1140,9 +1155,12 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 			switch {
 			case errors.Is(err, invoice.ErrOrderRefOverdue):
 				// Not closed yet: the expiry sweep waits for a wallet check,
-				// and a payment made on time may still confirm it.
+				// and a payment made on time may still confirm it. It can close
+				// as confirmed, after which the same POST would create a new
+				// invoice for a paid order, so the store must read it first.
 				writeJSON(w, http.StatusConflict, conflictResponse{
-					Error:   "order_ref's invoice is past its expires_at but not closed yet: a payment made on time may still confirm it, so do not bill the order again (or show the invoice's address again) until it is expired",
+					Error:   "order_ref's invoice is past its expires_at but not closed yet: a payment made on time may still confirm it. Do not bill the order again, or show the invoice's address again, while it is open. It may close as confirmed as well as expired, and once it is closed this request would create a new invoice, so read it with GET /invoice/{id} first: bill the order again only if it ends expired (or cancelled) with nothing received or seen",
+					Reason:  conflictOverdue,
 					Invoice: toInvoiceResponse(snap),
 				})
 			case errors.Is(err, invoice.ErrOrderRefConflict):
@@ -1150,6 +1168,7 @@ func newHandler(store *invoice.Store, defaultTTL time.Duration, pool *pgxpool.Po
 				// store that lost the first response can still find it.
 				writeJSON(w, http.StatusConflict, conflictResponse{
 					Error:   "order_ref already has an open invoice for a different amount or chain",
+					Reason:  conflictAmountOrChain,
 					Invoice: toInvoiceResponse(snap),
 				})
 			case errors.Is(err, invoice.ErrChainUnavailable):
