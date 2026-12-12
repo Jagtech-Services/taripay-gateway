@@ -332,6 +332,7 @@ func TestReconcile_RetriesWhatTheDatabaseRefused(t *testing.T) {
 func TestLockedPaymentsAreHeldUntilTheyUnlock(t *testing.T) {
 	w := (&Watcher{}).WithConfirmationDepth(10, func(context.Context) (uint64, error) { return 0, nil }, nil)
 	locked := tari_generated.TransactionStatus_TRANSACTION_STATUS_ONE_SIDED_CONFIRMED_LOCKED
+	notInChain := tari_generated.TransactionStatus_TRANSACTION_STATUS_COINBASE_NOT_IN_BLOCK_CHAIN
 	for _, tc := range []struct {
 		name       string
 		status     tari_generated.TransactionStatus
@@ -349,6 +350,12 @@ func TestLockedPaymentsAreHeldUntilTheyUnlock(t *testing.T) {
 		{"locked status, no lock height", locked, 0, false, 500, invoice.StatusSeen},
 		{"mined locked status, no lock height", tari_generated.TransactionStatus_TRANSACTION_STATUS_MINED_CONFIRMED_LOCKED, 0, false, 500, invoice.StatusSeen},
 		{"cancelled", oneSidedConfirmed, 0, true, 120, invoice.StatusRejected},
+		// A rejected record never unlocks into anything countable, and a status
+		// the gateway does not know is ignored, lock or no lock.
+		{"rejected, lock height above tip", tari_generated.TransactionStatus_TRANSACTION_STATUS_REJECTED, 150, false, 120, invoice.StatusRejected},
+		{"not in chain, lock height above tip", notInChain, 150, false, 120, invoice.StatusRejected},
+		{"not in chain, lock height set, tip unknown", notInChain, 150, false, 0, invoice.StatusRejected},
+		{"not found, lock height above tip", tari_generated.TransactionStatus_TRANSACTION_STATUS_NOT_FOUND, 150, false, 120, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			txn := minedTxn(tc.status, 7, 1000, 100)
@@ -360,6 +367,30 @@ func TestLockedPaymentsAreHeldUntilTheyUnlock(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A rejected record carrying a lock height (an orphaned coinbase carries its
+// maturity) is not shown to the store as a payment on its way.
+func TestReconcile_RejectedRecordWithALockHeightIsNotSeen(t *testing.T) {
+	wallet := newFakeWallet(120)
+	store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	inv, err := store.Create(ctx, "order-orphan", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	orphan := minedTxn(tari_generated.TransactionStatus_TRANSACTION_STATUS_COINBASE_NOT_IN_BLOCK_CHAIN, 7, 1000, 0)
+	orphan.LockHeight = 150
+	wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{orphan}
+
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Coinbase Not In Block Chain", "7", 1000))
+	if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending {
+		t.Fatalf("status %q, want pending (the payment was rejected)", got.Status)
+	}
+	wantWebhooks()
 }
 
 // Every wallet status the gateway can be sent maps to a ledger status (except

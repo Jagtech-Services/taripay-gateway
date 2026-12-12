@@ -149,6 +149,12 @@ func (w *Watcher) walletTransactionStatus(txn *tari_generated.TransactionInfo, t
 		// looks like. A cancelled transaction never counts.
 		return invoice.StatusRejected, walletStatus + " (cancelled)"
 	}
+	if txStatus := mapStatus(walletStatus); txStatus == "" || txStatus == invoice.StatusRejected {
+		// A rejected record never unlocks into anything countable (an orphaned
+		// coinbase still carries its maturity as a lock height), and a status the
+		// gateway does not know is ignored; neither is held as a locked payment.
+		return txStatus, walletStatus
+	}
 	if locked, height := lockedUntil(txn, tip); locked {
 		if height > 0 {
 			return invoice.StatusSeen, fmt.Sprintf("%s (locked until block %d)", walletStatus, height)
