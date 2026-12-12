@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -125,8 +126,9 @@ func TestLoad_WalletGRPCServerNameDefault(t *testing.T) {
 	}
 
 	// An address with no host to take a name from needs the server name set: a unix
-	// socket, in every form gRPC accepts, or a resolver gRPC does not have.
-	for _, addr := range []string{"unix:///run/wallet.sock", "unix:/run/wallet.sock", "unix:run/wallet.sock", "unix-abstract:wallet", "xds:///wallet:18143"} {
+	// socket, in every form gRPC accepts. (A resolver gRPC does not have, such as
+	// xds:///wallet:18143, is refused outright: see TestLoad_WalletGRPCAddressValidated.)
+	for _, addr := range []string{"unix:///run/wallet.sock", "unix:/run/wallet.sock", "unix:run/wallet.sock", "unix-abstract:wallet"} {
 		cfg, err := Load(Flags{WalletGRPCAddress: addr, WalletGRPCTLSCAFile: "/etc/taripay/wallet_ca.pem"})
 		if err == nil {
 			t.Errorf("address %q with TLS: server name %q, want an error asking for %s", addr, cfg.WalletGRPCTLSServerName, envWalletGRPCTLSServerName)
@@ -137,6 +139,56 @@ func TestLoad_WalletGRPCServerNameDefault(t *testing.T) {
 	cfg, err = Load(Flags{WalletGRPCAddress: "unix:///run/wallet.sock", WalletGRPCTLSCAFile: "/etc/taripay/wallet_ca.pem", WalletGRPCTLSServerName: "localhost"})
 	if err != nil || cfg.WalletGRPCTLSServerName != "localhost" {
 		t.Errorf("unix socket address with a server name: server name %v, error %v", cfg, err)
+	}
+}
+
+// TestLoad_WalletGRPCAddressValidated: a wallet gRPC address gRPC can never dial
+// stops the gateway at startup with an error naming the setting and the address,
+// instead of failing every call later with the code a wallet outage gets. Every
+// form gRPC does dial is still accepted.
+func TestLoad_WalletGRPCAddressValidated(t *testing.T) {
+	t.Setenv(envPostgresDSN, "postgres://example/db")
+	for _, addr := range []string{
+		"127.0.0.1:18143", "[::1]:18143", "wallet:18143", "wallet.internal.example:18143",
+		":18143", "localhost:18143", "LOCALHOST:18143", "[2001:db8::1]:18143",
+		"dns:///wallet:18143", "dns://8.8.8.8/wallet:18143", "dns:wallet:18143", "dns:[::1]:18143",
+		"passthrough:///10.0.0.5:18143", "passthrough:10.0.0.5:18143",
+		"unix:///run/wallet.sock", "unix:/run/wallet.sock", "unix:run/wallet.sock", "unix-abstract:wallet",
+		// gRPC's dns resolver dials port 443 for a host or IP address with no port.
+		"wallet", "10.0.0.5", "::1", "dns:///wallet",
+	} {
+		if _, err := Load(Flags{WalletGRPCAddress: addr}); err != nil {
+			t.Errorf("address %q: Load() error = %v, want it accepted", addr, err)
+		}
+	}
+
+	for _, tc := range []struct{ addr, want string }{
+		{"wallet:", "ends with a colon but has no port"},
+		{"127.0.0.1:", "ends with a colon but has no port"},
+		{"dns:///wallet:", "ends with a colon but has no port"},
+		{"wallet:abc", `has the port "abc", which is not a number from 1 to 65535`},
+		{"wallet:0", `has the port "0"`},
+		{"wallet:70000", `has the port "70000"`},
+		{"xds:///wallet:18143", `uses the scheme "xds", which gRPC has no resolver for`},
+		{"foo://wallet:18143", `uses the scheme "foo"`},
+		{"https://wallet:18143", `uses the scheme "https"`},
+		{"unix://", "names no socket"},
+		{"unix-abstract:", "names no socket"},
+		{"dns:///", "has no host or port"},
+		{"passthrough:///10.0.0.5", "has no port"},
+		{"passthrough:///wallet", "has no port"},
+		{"wallet:18143:1", "is not host:port"},
+	} {
+		_, err := Load(Flags{WalletGRPCAddress: tc.addr})
+		if err == nil {
+			t.Errorf("address %q: Load() accepted it, want an error", tc.addr)
+			continue
+		}
+		for _, want := range []string{envWalletGRPCAddress, "wallet_grpc_address", fmt.Sprintf("%q", tc.addr), tc.want} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("address %q: error = %v, want it to contain %q", tc.addr, err, want)
+			}
+		}
 	}
 }
 
