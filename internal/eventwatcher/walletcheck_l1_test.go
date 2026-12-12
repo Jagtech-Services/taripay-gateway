@@ -705,6 +705,7 @@ func TestL1CheckOverdue_AStuckSpellThenALongGapFailsHealth(t *testing.T) {
 	}{
 		{"18m then 18m", 18 * time.Minute, 18 * time.Minute, false},
 		{"22m then 18m", 22 * time.Minute, 18 * time.Minute, false},
+		{"24m (stuck) then 18m", 24 * time.Minute, 18 * time.Minute, true},
 		{"26m (stuck) then 18m", 26 * time.Minute, 18 * time.Minute, true},
 		{"26m (stuck) then 6m", 26 * time.Minute, 6 * time.Minute, false},
 	} {
