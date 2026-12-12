@@ -72,8 +72,9 @@ A report is easiest to act on when it says:
 - **Which version you tested.** Give the output of `gateway -version` or the `version`
   field of `GET /health`. A build without a version stamp reports `dev`. If you built
   the gateway yourself, also give the commit you built from. If you run a container
-  image that you pulled rather than built, also give the image's tag and digest, because
-  the image may report `dev`.
+  image that you pulled rather than built, also give the image's tag and digest: images
+  this repository publishes are stamped with their release version, but an image built
+  elsewhere may report `dev`.
   `docker image inspect --format '{{index .RepoDigests 0}}' IMAGE` prints the digest,
   and for an image built by this repository's workflow,
   `docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' IMAGE`
