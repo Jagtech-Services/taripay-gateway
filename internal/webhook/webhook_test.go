@@ -49,7 +49,7 @@ func setupStore(t *testing.T) (*Store, uuid.UUID) {
 	t.Cleanup(pool.Close)
 
 	database := &db.DB{Pool: pool}
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices CASCADE`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS schema_migrations, invoice_transactions, webhook_deliveries, invoices, ootle_poll_state CASCADE`); err != nil {
 		t.Fatalf("cleanup before test: %v", err)
 	}
 	if err := database.Migrate(ctx); err != nil {

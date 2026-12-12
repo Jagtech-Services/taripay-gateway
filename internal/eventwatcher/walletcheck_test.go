@@ -853,7 +853,11 @@ func backdateOotlePolls(p *OotlePoller, d time.Duration) {
 	back(&v.uncountedSince)
 }
 
-func TestOotlePoll_FirstPassAfterStartDatesNow(t *testing.T) {
+// With no counted poll to date by, here or before the gateway started, the first
+// poll dates what it finds as the next poll would date an output it finds: the list
+// lag before the first poll. (Without a list lag that is the first poll's start, so
+// an output found then for an invoice already past its deadline is late.)
+func TestOotlePoll_FirstPassAfterStartDatesByThatPass(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
 	inv := ootleInvoice(t, store, "order-ootle-first", 1000)
 	makeOverdue(t, store, inv)
@@ -863,6 +867,121 @@ func TestOotlePoll_FirstPassAfterStartDatesNow(t *testing.T) {
 		t.Fatalf("status %q, want expired (nothing says the payment was on time)", got.Status)
 	}
 	wantWebhooks(EventInvoiceExpired, EventPaymentLate)
+}
+
+// Two invoices' deadlines fall while the gateway is being redeployed; customer A
+// paid before customer B, both before the deadline. When the gateway is back the
+// daemon has listed A, and lists B only after its next scan. Nothing is stored
+// from before the restart (the first run of this version), so the first poll has no
+// counted poll to date by. A must not be dated later than B: the first poll dates
+// A the list lag before it, as the second poll dates B, and both are on time.
+func TestOotlePoll_FirstPassAfterStartDoesNotDateAnEarlierPaymentLater(t *testing.T) {
+	store, w, wantWebhooks := ootleStores(t)
+	w.WithExpiryGate(nil, DefaultWalletCheckMargin, 0, 0).WithOotleListLag(DefaultOotleListLag)
+	a := ootleInvoice(t, store, "order-ootle-restart-a", 1000)
+	b := ootleInvoice(t, store, "order-ootle-restart-b", 1000)
+	deadline := time.Now().Add(-30 * time.Second)
+	setExpiresAt(t, store, a, deadline)
+	setExpiresAt(t, store, b, deadline)
+	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-a", 1000, a.PaymentID, ootle.OutputStatusUnspent, true)}}
+	p := w.NewOotlePoller(wallet.list) // the gateway has just started
+
+	mustPoll(t, p, 1)
+	wallet.outputs = append(wallet.outputs, out("utxo-b", 1000, b.PaymentID, ootle.OutputStatusUnspent, true))
+	mustPoll(t, p, 1)
+	for _, inv := range []*invoice.Invoice{a, b} {
+		if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {
+			t.Errorf("invoice %s (%s): status %q, want confirmed", inv.OrderRef, inv.PaymentID, got.Status)
+		}
+	}
+	if fa, fb := firstSeenAt(t, store, a, "utxo-a"), firstSeenAt(t, store, b, "utxo-b"); fa.After(fb) {
+		t.Errorf("A, listed first, is dated %v, after B (%v)", fa, fb)
+	}
+	wantWebhooks(EventPaymentConfirmed, EventPaymentConfirmed)
+}
+
+// The start of the last poll that counted is kept in the database, so across a
+// restart of the gateway an output first seen afterwards is dated by it, exactly as
+// across a daemon outage: a payment made during the downtime, before an invoice's
+// deadline, is on time however late the gateway finds it, whichever poll after the
+// restart lists it. An unpaid invoice is still held until a poll counts.
+func TestOotlePoll_DatesFromTheLastCountedPollBeforeARestart(t *testing.T) {
+	store, w, wantWebhooks := ootleStores(t)
+	const lag = time.Hour
+	w.WithExpiryGate(nil, 0, 0, 0).WithOotleListLag(lag)
+	ctx := context.Background()
+
+	// Before the restart: a poll counts, and its start is stored.
+	before := w.NewOotlePoller((&walletOutputs{}).list)
+	answeredFor(before, lag)
+	mustPoll(t, before, 0)
+	stored, err := store.LastCountedOotlePoll(ctx)
+	if err != nil || !stored.Equal(w.WalletCheckedAt(invoice.ChainOotle).Truncate(time.Microsecond)) {
+		t.Fatalf("stored start = %v, %v; want the counted poll's start %v", stored, err, w.WalletCheckedAt(invoice.ChainOotle))
+	}
+
+	// That was three hours ago (the gateway then went down); the deadlines fell
+	// during the downtime, two hours ago, and both customers paid before them.
+	if _, err := store.Pool().Exec(ctx, `UPDATE ootle_poll_state SET last_counted_started_at = now() - interval '3 hours'`); err != nil {
+		t.Fatalf("backdate the stored poll: %v", err)
+	}
+	a := ootleInvoice(t, store, "order-ootle-down-a", 1000)
+	b := ootleInvoice(t, store, "order-ootle-down-b", 1000)
+	unpaid := ootleInvoice(t, store, "order-ootle-down-unpaid", 1000)
+	for _, inv := range []*invoice.Invoice{a, b, unpaid} {
+		setExpiresAt(t, store, inv, time.Now().Add(-2*time.Hour))
+	}
+
+	// The restart: a new watcher and poller. The first poll lists A, the next B.
+	after := NewWatcher(store, w.webhookStore, &spySender{}, testCallbackURL, nil).WithExpiryGate(nil, 0, 0, 0).WithOotleListLag(lag)
+	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-a", 1000, a.PaymentID, ootle.OutputStatusUnspent, true)}}
+	p := after.NewOotlePoller(wallet.list)
+	logBuf := captureLog(t)
+	mustPoll(t, p, 1)
+	wallet.outputs = append(wallet.outputs, out("utxo-b", 1000, b.PaymentID, ootle.OutputStatusUnspent, true))
+	mustPoll(t, p, 1)
+	for _, inv := range []*invoice.Invoice{a, b} {
+		if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {
+			t.Errorf("invoice %s: status %q, want confirmed (paid during the downtime, before the deadline)", inv.OrderRef, got.Status)
+		}
+	}
+	if !strings.Contains(logBuf.String(), "before the gateway started") {
+		t.Errorf("log does not say new outputs are dated by the last poll before the restart:\n%s", logBuf.String())
+	}
+	if n, err := after.ExpireDue(ctx); err != nil || n != 0 {
+		t.Fatalf("ExpireDue() = %d, %v before a poll has counted since the restart; want 0", n, err)
+	}
+
+	// Once the daemon has answered for the list lag, polls count again and the
+	// unpaid invoice expires.
+	answeredFor(p, lag)
+	mustPoll(t, p, 0)
+	if n, err := after.ExpireDue(ctx); err != nil || n != 1 {
+		t.Fatalf("ExpireDue() = %d, %v once a poll counts; want 1", n, err)
+	}
+	wantWebhooks(EventPaymentConfirmed, EventPaymentConfirmed, EventInvoiceExpired)
+}
+
+// A poll whose start cannot be stored does not count: otherwise the gateway would,
+// after a restart, date new outputs by an older poll than the ones it counted.
+func TestOotlePoll_DoesNotCountUnlessItsStartIsStored(t *testing.T) {
+	store, w, _ := ootleStores(t)
+	ctx := context.Background()
+	p := w.NewOotlePoller((&walletOutputs{}).list)
+	mustPoll(t, p, 0)
+	checked := w.WalletCheckedAt(invoice.ChainOotle)
+	if checked.IsZero() {
+		t.Fatalf("a complete poll with no list lag did not count")
+	}
+	if _, err := store.Pool().Exec(ctx, `DROP TABLE ootle_poll_state`); err != nil {
+		t.Fatalf("drop ootle_poll_state: %v", err)
+	}
+	if _, err := p.Poll(ctx); err == nil || !strings.Contains(err.Error(), "store when") {
+		t.Errorf("Poll() with the poll state unwritable: error = %v, want the store failure", err)
+	}
+	if got := w.WalletCheckedAt(invoice.ChainOotle); !got.Equal(checked) {
+		t.Errorf("WalletCheckedAt moved to %v, want %v: a poll whose start was not stored counted", got, checked)
+	}
 }
 
 func TestExpiryGate_OotleInvoiceWaitsForACompletePoll(t *testing.T) {
@@ -1295,38 +1414,40 @@ func TestOotlePoll_LateOutputLeavesAHeldInvoiceOpen(t *testing.T) {
 	wantWebhooks(EventInvoiceExpired, EventPaymentLate)
 }
 
-// An output the first poll after the gateway starts finds for an invoice past its
-// deadline is dated by that poll, as any output found then is: nothing shows how
-// long it had been in the wallet. Held back while the invoice waits for a counted
-// poll (errHeldForWallet), it keeps that date. The next poll must not date it as
-// an output it has just found, the list lag before the first poll, which would
-// turn this payment, made after the deadline, into an on-time one.
+// An output first seen after the deadline of an invoice expiry is holding is held
+// back (errHeldForWallet) and keeps the date the poll that first saw it gave it.
+// The poll that counts and releases the invoice moves the date later polls give new
+// outputs; the held-back output is recorded with its own, earlier date, not as an
+// output that poll has just found.
 func TestOotlePoll_HeldBackOutputKeepsTheDateOfThePollThatFirstSawIt(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
 	const lag = time.Hour
 	w.WithExpiryGate(nil, 0, 0, 0).WithOotleListLag(lag)
 	inv := ootleInvoice(t, store, "order-ootle-held-back", 1000)
-	// The deadline passed a minute before the gateway started, well inside the
-	// list lag.
-	setExpiresAt(t, store, inv, time.Now().Add(-time.Minute))
+	// The deadline passed more than the list lag before the gateway started.
+	setExpiresAt(t, store, inv, time.Now().Add(-2*lag))
 	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
 	p := w.NewOotlePoller(wallet.list)
 
-	mustPoll(t, p, 0) // dated now, after the deadline: held back
-	mustPoll(t, p, 0) // still held back, with the same date
+	mustPoll(t, p, 0) // dated the list lag before this poll, after the deadline: held back
+	dated := p.lastComplete.Add(-lag)
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending || got.AmountReceivedUTari != 0 {
-		t.Fatalf("status %q received %d after the second poll, want pending / 0: the output was dated as if that poll had just found it", got.Status, got.AmountReceivedUTari)
+		t.Fatalf("status %q received %d after the first poll, want pending / 0 (held)", got.Status, got.AmountReceivedUTari)
 	}
 
-	// Once a poll counts past the deadline plus the list lag, the invoice expires
-	// and the output is recorded as late.
-	setExpiresAt(t, store, inv, time.Now().Add(-2*lag))
+	// A poll counts; the invoice expires, and the output is recorded as late.
 	answeredFor(p, lag)
 	mustPoll(t, p, 0)
+	if !p.lastComplete.After(dated.Add(lag)) {
+		t.Fatalf("the counted poll did not move the date new outputs get")
+	}
 	mustExpire(t, w, 1)
 	mustPoll(t, p, 1)
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 1000 {
 		t.Fatalf("status %q received %d, want expired / 1000", got.Status, got.AmountReceivedUTari)
+	}
+	if got := firstSeenAt(t, store, inv, "utxo-1"); !got.Equal(dated.Truncate(time.Microsecond)) {
+		t.Errorf("first_seen_at = %v, want %v, the date the poll that first saw it gave it", got, dated)
 	}
 	if len(p.heldBack) != 0 {
 		t.Errorf("heldBack = %v after the output was recorded, want empty", p.heldBack)
