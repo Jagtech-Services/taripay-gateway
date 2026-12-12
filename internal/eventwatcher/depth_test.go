@@ -231,6 +231,52 @@ func TestConfirmDue_RecordFailureIsReturnedNotLogged(t *testing.T) {
 	}
 }
 
+// A new wallet can report no chain height for hours. The wallet checks (every two
+// minutes, every 30 minutes, and on every reconnect of the event stream) log that
+// once, not on every check, and again only after the wallet has had a height.
+func TestWalletChecks_NoChainHeightIsLoggedOnce(t *testing.T) {
+	invoiceStore, webhookStore := setupStores(t)
+	ctx := context.Background()
+	closed, err := invoiceStore.Create(ctx, "order-no-height-closed", 1000, time.Hour)
+	if err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	chain := &fakeChain{txns: map[string][]*tari_generated.TransactionInfo{}}
+	w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil).
+		WithConfirmationDepth(10, chain.tipHeight, chain.lookup)
+	if _, err := w.Cancel(ctx, closed.ID); err != nil {
+		t.Fatalf("Cancel() error = %v", err)
+	}
+	if _, err := invoiceStore.Create(ctx, "order-no-height-open", 1000, time.Hour); err != nil {
+		t.Fatalf("create invoice: %v", err)
+	}
+	logged := captureLog(t)
+	const line = "the layer-1 wallet reports no chain height yet"
+	checks := func() {
+		t.Helper()
+		for i := 0; i < 3; i++ {
+			if _, err := w.Reconcile(ctx, chain.lookup); err != nil {
+				t.Fatalf("Reconcile() error = %v", err)
+			}
+			if n, err := w.ReconcileClosed(ctx, chain.lookup, time.Now().Add(-time.Hour)); err != nil || n != 1 {
+				t.Fatalf("ReconcileClosed() = %d, %v; want 1, nil", n, err)
+			}
+		}
+	}
+
+	checks()
+	if n := strings.Count(logged.String(), line); n != 1 {
+		t.Fatalf("logged %d time(s) over six checks, want 1:\n%s", n, logged)
+	}
+	chain.tip = 100
+	checks()
+	chain.tip = 0
+	checks()
+	if n := strings.Count(logged.String(), line); n != 2 {
+		t.Fatalf("logged %d time(s), want 2 (once more after the wallet had a height):\n%s", n, logged)
+	}
+}
+
 // A live event for a payment already deep enough confirms at once.
 func TestDepth_LiveEventAlreadyDeepConfirmsImmediately(t *testing.T) {
 	invoiceStore, webhookStore := setupStores(t)

@@ -59,6 +59,22 @@ func isMinedStatus(walletStatus string) bool {
 	return strings.Contains(upper, "MINED") || strings.Contains(upper, "ONE-SIDED")
 }
 
+// noteTipKnown records whether a wallet check (Reconcile, ReconcileClosed) found a
+// chain height. A wallet that reports none (a new wallet that has not scanned any
+// blocks yet, which can take hours) is logged once, when that starts, not on every
+// check: every two minutes, every 30 minutes and on every reconnect of the event
+// stream until it has a height. Mined payments are held as seen meanwhile, and
+// the expiry gate reports the same state (walletcheck.go).
+func (w *Watcher) noteTipKnown(known bool) {
+	if known {
+		w.noTipLogged.Store(false)
+		return
+	}
+	if w.noTipLogged.CompareAndSwap(false, true) {
+		log.Printf("eventwatcher: the layer-1 wallet reports no chain height yet; holding mined payments as seen until it does (logged once until the wallet reports a height)")
+	}
+}
+
 // chainTip returns the wallet's chain height, or 0 when depth gating is off.
 func (w *Watcher) chainTip(ctx context.Context) (uint64, error) {
 	if !w.depthGated() {
