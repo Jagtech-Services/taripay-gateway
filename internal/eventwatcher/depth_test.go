@@ -189,6 +189,36 @@ func TestDepth_LiveEventFallsBackToSeen(t *testing.T) {
 	wantEvents(t, webhookStore, EventPaymentSeen, EventPaymentConfirmed)
 }
 
+// A live event whose transaction the wallet's history holds, but with a status the
+// gateway cannot record, is still recorded as seen from the event itself, so an
+// on-time payment is in the ledger before the invoice's deadline.
+func TestDepth_LiveEventFallsBackWhenHistoryRecordUnrecognised(t *testing.T) {
+	for _, st := range []tari_generated.TransactionStatus{
+		tari_generated.TransactionStatus(999),
+		tari_generated.TransactionStatus_TRANSACTION_STATUS_NOT_FOUND,
+	} {
+		t.Run(st.String(), func(t *testing.T) {
+			invoiceStore, webhookStore := setupStores(t)
+			ctx := context.Background()
+			inv, err := invoiceStore.Create(ctx, "order-unrecognised", 1000, time.Hour)
+			if err != nil {
+				t.Fatalf("create invoice: %v", err)
+			}
+			chain := &fakeChain{tip: 100, txns: map[string][]*tari_generated.TransactionInfo{
+				inv.PaymentID: {minedTxn(st, 7, 1000, 95)},
+			}}
+			w := NewWatcher(invoiceStore, webhookStore, &spySender{}, testCallbackURL, nil).
+				WithConfirmationDepth(10, chain.tipHeight, chain.lookup)
+
+			w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "Mined Unconfirmed", "7", 1000))
+			if got := mustInvoice(t, invoiceStore, inv.ID); got.Status != invoice.StatusSeen {
+				t.Fatalf("status %q, want seen (the event must be recorded when its history record is not)", got.Status)
+			}
+			wantEvents(t, webhookStore, EventPaymentSeen)
+		})
+	}
+}
+
 // Reconcile (startup) applies the depth too, and a wallet that has scanned
 // nothing yet (height 0) confirms nothing.
 func TestDepth_ReconcileAppliesDepth(t *testing.T) {
