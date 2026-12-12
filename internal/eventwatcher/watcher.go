@@ -585,7 +585,7 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 			if currentStatus == invoice.StatusConfirmed {
 				event = EventPaymentOverpaid
 			}
-			log.Printf("eventwatcher: PAYMENT ON CLOSED INVOICE: invoice %s (payment_id=%s, order_ref=%s, status=%q) received a confirmed transaction (tx_id=%s, %d utari; received total now %d/%d utari) — recorded, status unchanged, firing %s", inv.ID, inv.PaymentID, inv.OrderRef, currentStatus, txID, amount, total, inv.AmountUTari, event)
+			log.Printf("eventwatcher: PAYMENT ON CLOSED INVOICE: invoice %s (payment_id=%s, order_ref=%q, status=%q) received a confirmed transaction (tx_id=%s, %d utari; received total now %d/%d utari) — recorded, status unchanged, firing %s", inv.ID, inv.PaymentID, inv.OrderRef, currentStatus, txID, amount, total, inv.AmountUTari, event)
 			if err := queue(currentStatus, event, txID, nil); err != nil {
 				return nil, err
 			}
@@ -768,7 +768,7 @@ func (w *Watcher) closeInvoiceTx(ctx context.Context, tx pgx.Tx, inv *invoice.In
 		}
 	}
 	if len(held) > 0 {
-		log.Printf("eventwatcher: invoice %s (payment_id=%s, order_ref=%s) closed as %q with %d transaction(s) held for a wallet check recorded on it (received total now %d/%d utari)", inv.ID, inv.PaymentID, inv.OrderRef, status, len(held), received, inv.AmountUTari)
+		log.Printf("eventwatcher: invoice %s (payment_id=%s, order_ref=%q) closed as %q with %d transaction(s) held for a wallet check recorded on it (received total now %d/%d utari)", inv.ID, inv.PaymentID, inv.OrderRef, status, len(held), received, inv.AmountUTari)
 	}
 
 	var deliveries []*webhook.Delivery
@@ -786,7 +786,7 @@ func (w *Watcher) closeInvoiceTx(ctx context.Context, tx pgx.Tx, inv *invoice.In
 		return nil, err
 	}
 	for _, h := range late {
-		log.Printf("eventwatcher: PAYMENT ON CLOSED INVOICE: invoice %s (payment_id=%s, order_ref=%s, status=%q) received a confirmed transaction (tx_id=%s, %d utari; received total now %d/%d utari) — recorded, status unchanged, firing %s", inv.ID, inv.PaymentID, inv.OrderRef, status, h.txID, h.amount, received, inv.AmountUTari, EventPaymentLate)
+		log.Printf("eventwatcher: PAYMENT ON CLOSED INVOICE: invoice %s (payment_id=%s, order_ref=%q, status=%q) received a confirmed transaction (tx_id=%s, %d utari; received total now %d/%d utari) — recorded, status unchanged, firing %s", inv.ID, inv.PaymentID, inv.OrderRef, status, h.txID, h.amount, received, inv.AmountUTari, EventPaymentLate)
 		if err := queue(EventPaymentLate, h.txID); err != nil {
 			return nil, err
 		}

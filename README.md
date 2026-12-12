@@ -301,7 +301,7 @@ ignored.
 
 | Field | Required | Meaning |
 |---|---|---|
-| `order_ref` | yes | The store's reference for the order, 1 to 255 bytes. |
+| `order_ref` | yes | The store's reference for the order, 1 to 255 bytes, without control characters (such as NUL, tab, CR, LF, ESC, DEL or U+0080 to U+009F) or bidirectional formatting characters (such as U+202E). |
 | `amount_utari` | yes | The amount to bill, as a JSON integer from 1 to 9223372036854775807. On layer 1 it is in microtari (1 XTM is 1,000,000 microtari). On Ootle it is in the smallest unit of the configured resource. |
 | `chain` | no | `"l1"` (the default) or `"ootle"` (see [Ootle invoices](#ootle-layer-2-invoices)). |
 
@@ -431,7 +431,7 @@ Every error from the invoice endpoints is a JSON object:
 |---|---|---|---|
 | `200` | The order's open invoice for the same amount and chain, unchanged. | The invoice is now cancelled, or already was. | The invoice. |
 | `201` | A new invoice. | | |
-| `400` | The body is larger than 64 KiB, or is not a single JSON object (including anything but whitespace after the object); `order_ref` is missing or longer than 255 bytes; `amount_utari` is missing, 0 or too large; or `chain` is not `l1` or `ootle`, or names a chain this gateway has not enabled and the order has no open invoice (an order whose open invoice is on a chain switched off since still gets `200` or `409` with it). | The id is not a UUID. | The id is not a UUID. |
+| `400` | The body is larger than 64 KiB, or is not a single JSON object (including anything but whitespace after the object); `order_ref` is missing, longer than 255 bytes, or contains a control or bidirectional formatting character; `amount_utari` is missing, 0 or too large; or `chain` is not `l1` or `ootle`, or names a chain this gateway has not enabled and the order has no open invoice (an order whose open invoice is on a chain switched off since still gets `200` or `409` with it). | The id is not a UUID. | The id is not a UUID. |
 | `401` | The API token is missing or wrong. The body is `{"error":"unauthorized"}`. | The same. | |
 | `404` | | No invoice has this id. | No invoice has this id. |
 | `409` | The order already has an open invoice for a different amount or on a different chain (`reason` `amount_or_chain`), or its `pending` invoice is past its `expires_at` but not closed yet (`reason` `overdue`; it may still close as `confirmed` or `expired`). | A payment has been seen for the invoice (`seen` or `underpaid`), or it is closed in another way (`confirmed`, `expired`, or `rejected` on an invoice from an older version). | |
