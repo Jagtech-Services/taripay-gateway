@@ -321,6 +321,7 @@ func (w *Watcher) ConfirmDue(ctx context.Context, lookup GetCompletedByPaymentID
 	if !w.depthGated() {
 		return 0, nil
 	}
+	defer w.unknown.flush(invoice.ChainL1)
 	paymentIDs, err := w.invoiceStore.ListUnsettledPaymentIDs(ctx, invoice.ChainL1)
 	if err != nil {
 		return 0, fmt.Errorf("eventwatcher: confirm due: %w", err)

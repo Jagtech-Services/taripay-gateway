@@ -104,8 +104,10 @@ func ootleOutputStatus(o ootle.Output) string {
 // and does not stop the pass counting. An output first seen after the deadline of
 // an invoice the expiry sweep is holding is not a failure either: it is left for a
 // pass after the invoice has been decided (errHeldForWallet), and keeps the date
-// the pass that first saw it gave it. A failure to list the wallet's outputs is
-// returned at once.
+// the pass that first saw it gave it. Nor is an output whose payment ID matches no
+// invoice in this database: it is skipped, and its payment ID is logged once per
+// run of the gateway, on one line per pass with the others the pass met
+// (unknownPayments). A failure to list the wallet's outputs is returned at once.
 //
 // An output this pass sees for the first time was not listed when the last
 // complete pass that counted listed the wallet's outputs, so it reached the
@@ -148,6 +150,7 @@ func ootleOutputStatus(o ootle.Output) string {
 // answered for the list lag. The same holds when the gateway starts, since the
 // daemon may have started with it (a host restart).
 func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
+	defer p.watcher.unknown.flush(invoice.ChainOotle)
 	if !p.loaded {
 		if err := p.loadLastCounted(ctx); err != nil {
 			return 0, err
