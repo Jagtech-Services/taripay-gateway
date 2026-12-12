@@ -1,11 +1,16 @@
-// Package config resolves this repo's process-wide configuration: the wallet gRPC
-// address, the Postgres DSN, the HTTP listen address, the confirmation-depth
-// threshold, and the invoice TTL.
+// Package config resolves this repo's process-wide configuration: the Tari network,
+// the wallet gRPC address, the Postgres DSN, the HTTP listen address, the
+// confirmation-depth threshold, the invoice TTL, webhook and auth secrets, and the
+// optional Ootle settings.
 //
 // Resolution order for every field is CLI flag > env var > config file > default,
 // following the pattern used by sibling repo go-tari-ootle-explorer's
 // internal/config/config.go (see that package's doc comment) — AGENTS.md requires
 // this repo match that precedent rather than inventing a new resolution order.
+// Some settings have no CLI flag (see Flags for the list); for them the order
+// starts at the env var. A config file key the gateway does not know is an error,
+// so a misspelling cannot silently leave a setting at its default (misspelled env
+// vars are reported by UnknownEnvVars).
 //
 // Per AGENTS.md's "no static/hardcoded assumptions" rule, every field here is
 // config-driven; the only genuine defaults are ones documented and cited below (either
@@ -14,9 +19,14 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -43,7 +53,8 @@ const DefaultConfirmationDepth = 10
 // DefaultInvoiceTTLMinutes is how long a new invoice can be paid. 30 minutes was
 // confirmed by the project owner (Alex) on 2026-12-11. Override via
 // TARIPAY_INVOICE_TTL_MINUTES, the -invoice-ttl-minutes flag, or
-// invoice_ttl_minutes in a config file.
+// invoice_ttl_minutes in a config file (minimum 1: an invoice must be payable for
+// some time after it is created; for the maximum see checkFitsDuration).
 const DefaultInvoiceTTLMinutes = 30
 
 // DefaultPaymentSettleGraceMinutes is how long past its expires_at an invoice
@@ -51,7 +62,9 @@ const DefaultInvoiceTTLMinutes = 30
 // minutes was confirmed by the project owner (Alex) on 2026-12-11; it comfortably
 // covers DefaultConfirmationDepth blocks at Tari's two-minute target block time.
 // Override via TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES or
-// payment_settle_grace_minutes in a config file. 0 disables the grace period.
+// payment_settle_grace_minutes in a config file (no flag). 0 disables the grace
+// period; for the maximum see checkFitsDuration. Config.Warnings flags a grace
+// period too short for the configured depth.
 const DefaultPaymentSettleGraceMinutes = 60
 
 // DefaultOotleResourceAddress is the Ootle network's native Tari resource
@@ -71,6 +84,7 @@ const DefaultOotlePollSeconds = 15
 // go-tari-ootle-explorer's TARI_OOTLE_EXPLORER_* / this repo's TARIPAY_* prefix).
 const (
 	envConfigFile         = "TARIPAY_CONFIG_FILE"
+	envNetwork            = "TARIPAY_NETWORK"
 	envWalletGRPCAddress  = "TARIPAY_WALLET_GRPC_ADDR"
 	envPostgresDSN        = "TARIPAY_POSTGRES_DSN"
 	envHTTPListenAddr     = "TARIPAY_HTTP_LISTEN_ADDR"
@@ -106,6 +120,12 @@ const (
 // the webhook fields. See cmd/gateway/main.go's admin-route wiring for that
 // enforcement; this package only resolves the value.
 type Config struct {
+	// ConfigFile is the TOML file the configuration was read from, "" if none.
+	ConfigFile string
+	// Network is the Tari network every wallet the gateway uses must be on (one
+	// of Networks); see DefaultNetwork. Each address a wallet hands out for an
+	// invoice is checked against it.
+	Network           string
 	WalletGRPCAddress string
 	PostgresDSN       string
 	HTTPListenAddr    string
@@ -151,23 +171,23 @@ type Config struct {
 // ConfirmationDepth/InvoiceTTLMinutes are pointers rather than plain ints so an unset
 // flag (zero value 0) can be distinguished from an explicit "0" override — a plain int
 // would make "flag not passed" indistinguishable from "flag explicitly set to 0" and
-// therefore always win over env/file/default.
+// therefore always win over env/file/default. cmd/gateway sets them only for flags
+// that were actually given on the command line.
 //
-// PostgresDSN/WebhookHMACSecret (the I3 security-boundaries fix, task brief part 3):
-// these two fields remain here — this package still resolves them at flag > env >
-// file > default precedence like every other field, and any caller (including this
-// package's own tests) can still set them programmatically — but cmd/gateway/main.go
-// deliberately no longer registers an actual `-postgres-dsn`/`-webhook-hmac-secret`
-// CLI flag.String(...) to populate them from: a CLI flag's value is visible in
+// Not every field has a real CLI flag. cmd/gateway registers -config, -network,
+// -wallet-grpc-addr, -http-addr, -confirmation-depth, -invoice-ttl-minutes,
+// -webhook-callback-url, -admin-auth-token and -ootle-walletd-url.
+// PaymentSettleGraceMinutes has no flag. PostgresDSN and WebhookHMACSecret
+// deliberately have none either: a CLI flag's value is visible in
 // /proc/<pid>/cmdline, `ps`, and shell history, which is a real exposure for two
 // genuinely secret values, when the env var and config-file paths already cover the
-// same need with none of that exposure. Left as plain (non-pointer) strings — unlike
-// ConfirmationDepth/InvoiceTTLMinutes above — since "" is already exactly the right
-// "not set" sentinel for both (see Config's own doc comment: neither has a hard
-// Load()-time-required default, so there's no ambiguity a pointer would need to
-// resolve).
+// same need with none of that exposure. The fields stay here so callers (including
+// this package's own tests) can still set them programmatically, at flag > env >
+// file > default precedence like every other field. They are plain strings because
+// "" is already the right "not set" sentinel for both.
 type Flags struct {
 	ConfigFile                string
+	Network                   string
 	WalletGRPCAddress         string
 	PostgresDSN               string
 	HTTPListenAddr            string
@@ -185,6 +205,7 @@ type Flags struct {
 // default config file path, per AGENTS.md's rule against hardcoded/implicit infra
 // assumptions.
 type fileConfig struct {
+	Network                   string `toml:"network"`
 	WalletGRPCAddress         string `toml:"wallet_grpc_address"`
 	PostgresDSN               string `toml:"postgres_dsn"`
 	HTTPListenAddr            string `toml:"http_listen_addr"`
@@ -203,7 +224,8 @@ type fileConfig struct {
 }
 
 // Load resolves a Config from flags, env vars, an optional TOML config file, and this
-// package's defaults, in that precedence order for every field.
+// package's defaults, in that precedence order for every field. A key in the config
+// file that is not one of the documented settings is an error.
 //
 // PostgresDSN has no real default (see AGENTS.md: "must error clearly if unset in a
 // non-test context") — if it resolves to empty after checking every source, Load
@@ -218,9 +240,14 @@ func Load(flags Flags) (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("config: read %s: %w", configPath, err)
 		}
-		if err := toml.Unmarshal(raw, &file); err != nil {
+		if err := decodeConfigFile(raw, &file); err != nil {
 			return nil, fmt.Errorf("config: parse %s: %w", configPath, err)
 		}
+	}
+
+	network := strings.ToLower(strings.TrimSpace(firstNonEmpty(flags.Network, os.Getenv(envNetwork), file.Network, DefaultNetwork)))
+	if !validNetwork(network) {
+		return nil, fmt.Errorf("config: %s: unknown network %q, want one of %s", envNetwork, network, networkList())
 	}
 
 	walletAddr := firstNonEmpty(flags.WalletGRPCAddress, os.Getenv(envWalletGRPCAddress), file.WalletGRPCAddress, DefaultWalletGRPCAddress)
@@ -229,7 +256,7 @@ func Load(flags Flags) (*Config, error) {
 	postgresDSN := firstNonEmpty(flags.PostgresDSN, os.Getenv(envPostgresDSN), file.PostgresDSN)
 	if postgresDSN == "" {
 		return nil, fmt.Errorf(
-			"config: postgres DSN is required — set the -postgres-dsn flag, %s, or postgres_dsn in a config file (no default is provided; see AGENTS.md)",
+			"config: postgres DSN is required — set %s or postgres_dsn in a config file (it has no default, and deliberately no command-line flag, because a flag's value is visible in the process list)",
 			envPostgresDSN,
 		)
 	}
@@ -246,6 +273,12 @@ func Load(flags Flags) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("config: %s: %w", envInvoiceTTLMinutes, err)
 	}
+	if invoiceTTLMinutes < 1 {
+		return nil, fmt.Errorf("config: %s: must be at least 1, got %d", envInvoiceTTLMinutes, invoiceTTLMinutes)
+	}
+	if err := checkFitsDuration(envInvoiceTTLMinutes, invoiceTTLMinutes, time.Minute, "minutes"); err != nil {
+		return nil, err
+	}
 
 	// WebhookCallbackURL/WebhookHMACSecret: no default, and deliberately NOT
 	// validated as required here (contrast PostgresDSN above) — see this
@@ -258,6 +291,9 @@ func Load(flags Flags) (*Config, error) {
 	}
 	if settleGraceMinutes < 0 {
 		return nil, fmt.Errorf("config: %s: must not be negative, got %d", envSettleGraceMinutes, settleGraceMinutes)
+	}
+	if err := checkFitsDuration(envSettleGraceMinutes, settleGraceMinutes, time.Minute, "minutes"); err != nil {
+		return nil, err
 	}
 
 	webhookCallbackURL := firstNonEmpty(flags.WebhookCallbackURL, os.Getenv(envWebhookCallbackURL), file.WebhookCallbackURL)
@@ -276,8 +312,13 @@ func Load(flags Flags) (*Config, error) {
 	if ootlePollSeconds < 1 {
 		return nil, fmt.Errorf("config: %s: must be at least 1, got %d", envOotlePollSeconds, ootlePollSeconds)
 	}
+	if err := checkFitsDuration(envOotlePollSeconds, ootlePollSeconds, time.Second, "seconds"); err != nil {
+		return nil, err
+	}
 
 	return &Config{
+		ConfigFile:                configPath,
+		Network:                   network,
 		WalletGRPCAddress:         walletAddr,
 		PostgresDSN:               postgresDSN,
 		HTTPListenAddr:            httpAddr,
@@ -294,6 +335,39 @@ func Load(flags Flags) (*Config, error) {
 		OotleResourceAddress:      firstNonEmpty(os.Getenv(envOotleResourceAddress), file.OotleResourceAddress, DefaultOotleResourceAddress),
 		OotlePollSeconds:          ootlePollSeconds,
 	}, nil
+}
+
+// decodeConfigFile decodes a TOML config file into file, refusing any key that is
+// not a known setting. The error names each unknown key and its line, never a
+// value: a misspelled secret's value must not reach the log.
+func decodeConfigFile(raw []byte, file *fileConfig) error {
+	err := toml.NewDecoder(bytes.NewReader(raw)).DisallowUnknownFields().Decode(file)
+	var strict *toml.StrictMissingError
+	if !errors.As(err, &strict) {
+		return err
+	}
+	keys := make([]string, 0, len(strict.Errors))
+	for _, e := range strict.Errors {
+		line, _ := e.Position()
+		keys = append(keys, fmt.Sprintf("%q (line %d)", strings.Join(e.Key(), "."), line))
+	}
+	return fmt.Errorf("unknown setting(s) %s: check the spelling against the configuration table in the README", strings.Join(keys, ", "))
+}
+
+// checkFitsDuration returns an error naming env when v units of unit are longer
+// than a Go time.Duration can hold (about 292 years). The gateway turns the
+// invoice TTL, the settle grace period and the Ootle poll interval into a
+// time.Duration, and a larger value would wrap around to a negative one: every
+// invoice would be created already expired, the grace period would end before
+// the invoice did, or the poll loop would panic. This is a technical limit, not a
+// policy choice; a lower, business-sensible maximum is for the project owner to
+// decide.
+func checkFitsDuration(env string, v int, unit time.Duration, unitName string) error {
+	limit := int64(math.MaxInt64 / unit)
+	if int64(v) > limit {
+		return fmt.Errorf("config: %s: must be at most %d %s (about 292 years, the longest time span the gateway can represent), got %d", env, limit, unitName, v)
+	}
+	return nil
 }
 
 // firstNonEmpty returns the first non-empty string in vals, or "" if all are empty.

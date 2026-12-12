@@ -16,16 +16,82 @@ so only reach the admin UI over TLS or a trusted network.
 
 ## Configuration
 
-Every setting is resolved in `CLI flag > env var > TOML config file > default` order
-(run `gateway -h` for the full list of flags). Two settings are the exception:
-**Postgres DSN** (`TARIPAY_POSTGRES_DSN` / `postgres_dsn` in the config file) and the
-**webhook HMAC signing secret** (`TARIPAY_WEBHOOK_HMAC_SECRET` /
-`webhook_hmac_secret`) have no corresponding CLI flag — they are env-var/config-file
-only. This is deliberate: a CLI flag's value is visible to any other local user via
-`/proc/<pid>/cmdline` or `ps`, and typically ends up in shell history too, which is a
-real exposure for two genuinely secret values. Every other setting (wallet gRPC
-address, HTTP listen address, webhook callback URL, admin auth token, etc.) remains
-flag-settable as usual — this fix covers only the two values called out above.
+Each setting is taken from the first of these that provides it: the command-line flag,
+the environment variable, the TOML config file, then the default. The config file is
+only read when `-config` or `TARIPAY_CONFIG_FILE` names one. Run `gateway -h` to see
+the flags.
+
+| Setting | Flag | Environment variable | Config file key | Default |
+|---|---|---|---|---|
+| Config file to read | `-config` | `TARIPAY_CONFIG_FILE` | (none) | none: no file is read |
+| Tari network the wallets must be on | `-network` | `TARIPAY_NETWORK` | `network` | `mainnet` |
+| Layer-1 wallet gRPC address | `-wallet-grpc-addr` | `TARIPAY_WALLET_GRPC_ADDR` | `wallet_grpc_address` | `127.0.0.1:18143` |
+| HTTP listen address | `-http-addr` | `TARIPAY_HTTP_LISTEN_ADDR` | `http_listen_addr` | `:8090` |
+| Postgres DSN (secret) | none | `TARIPAY_POSTGRES_DSN` | `postgres_dsn` | none: required |
+| Layer-1 confirmation depth | `-confirmation-depth` | `TARIPAY_CONFIRMATION_DEPTH` | `confirmation_depth` | `10` (at least 1) |
+| Invoice lifetime, in minutes | `-invoice-ttl-minutes` | `TARIPAY_INVOICE_TTL_MINUTES` | `invoice_ttl_minutes` | `30` (at least 1) |
+| Settle grace period, in minutes | none | `TARIPAY_PAYMENT_SETTLE_GRACE_MINUTES` | `payment_settle_grace_minutes` | `60` (`0` turns it off) |
+| Webhook callback URL | `-webhook-callback-url` | `TARIPAY_WEBHOOK_CALLBACK_URL` | `webhook_callback_url` | none: webhooks are off |
+| Webhook HMAC secret (secret) | none | `TARIPAY_WEBHOOK_HMAC_SECRET` | `webhook_hmac_secret` | none: required when a callback URL is set |
+| Admin UI token (secret) | `-admin-auth-token` | `TARIPAY_ADMIN_AUTH_TOKEN` | `admin_auth_token` | none: the admin UI is off |
+| Invoice API token (secret) | none | `TARIPAY_API_AUTH_TOKEN` | `api_auth_token` | none: `POST` endpoints answer `503` |
+| Ootle wallet daemon URL | `-ootle-walletd-url` | `TARIPAY_OOTLE_WALLETD_URL` | `ootle_walletd_url` | none: Ootle invoices are off |
+| Ootle wallet daemon API key (secret) | none | `TARIPAY_OOTLE_WALLETD_API_KEY` | `ootle_walletd_api_key` | none |
+| Ootle receiving account | none | `TARIPAY_OOTLE_ACCOUNT` | `ootle_account` | the wallet's default account |
+| Ootle resource invoices are paid in | none | `TARIPAY_OOTLE_RESOURCE_ADDRESS` | `ootle_resource_address` | native Tari |
+| Ootle poll interval, in seconds | none | `TARIPAY_OOTLE_POLL_SECONDS` | `ootle_poll_seconds` | `15` (at least 1) |
+
+The Postgres DSN, the webhook HMAC secret, the invoice API token and the Ootle API key
+have no command-line flag on purpose: a flag's value can be read by any local user
+through `ps` or `/proc/<pid>/cmdline`, and often ends up in shell history. The admin
+token still has a flag for compatibility, but the environment variable or the config
+file is the safer place for it.
+
+Two more variables belong to the same deployment but are not gateway settings:
+`TARIPAY_HEALTHCHECK_URL` is read by the `healthcheck` binary in the container image
+(default `http://127.0.0.1:8090/health`), and `TARIPAY_TEST_POSTGRES_DSN` points the
+test suite at a throwaway database.
+
+### Checks at startup
+
+- **Misspellings.** A config file key that is not in the table above stops the
+  gateway with an error naming the key and its line. An environment variable that
+  starts with `TARIPAY_` but is not one of the names above is reported with a warning,
+  since it is otherwise ignored.
+- **Effective configuration.** The gateway logs every setting once when it starts.
+  Secrets appear only as `set` or `unset`, and passwords and query values inside URLs
+  are masked.
+- **Weak secrets.** The admin token, the API token and the webhook HMAC secret should
+  each be at least 32 random characters, for example the output of
+  `openssl rand -hex 32`. A shorter one is accepted but logged with an `INSECURE`
+  warning: a short HMAC secret can be recovered offline from a single captured
+  webhook. Every request refused by the admin UI or the invoice API is also logged
+  with its path and remote address, at most about one line per second, with a count
+  of the refusals in between.
+- **Network.** Every address a wallet hands out for an invoice must belong to the
+  configured network: `mainnet`, `esmeralda`, `nextnet`, `stagenet`, `igor` or
+  `localnet`. At startup the gateway asks each wallet for its address, logs the
+  network it is on, and refuses to start if that is not the configured one. A wallet
+  that cannot be reached at startup is checked when it hands out its first address
+  instead, and an invoice whose address is on the wrong network is not created (the
+  invoice API answers `502` and the log names both networks). The `mainnet` default
+  is provisional and awaits the project owner's confirmation; it makes a gateway that
+  was not told otherwise refuse a wallet left on a test network. A test deployment
+  must set the network it uses, for example `TARIPAY_NETWORK=esmeralda`.
+- **Confirmation depth and settle grace period.** Tari's target block time is two
+  minutes, so a depth of `N` takes about `2 × N` minutes to reach after the payment is
+  mined. An on-time payment that is still short of the depth when its invoice expires
+  is only kept open for the settle grace period, so the grace period should cover the
+  depth with room for slow blocks. The gateway warns at startup when the depth times
+  three minutes (the target block time plus a provisional 50% allowance) is longer
+  than the grace period. The defaults, 10 confirmations and 60 minutes, pass: 10
+  blocks need about 20 minutes, or 30 with the allowance. Raise the grace period
+  when you raise the depth.
+- **Out-of-range values.** A value below the minimum shown in the table, or a
+  negative settle grace period, stops the gateway at startup. So does an invoice
+  lifetime, settle grace period or Ootle poll interval longer than about 292 years,
+  the longest time span the gateway can represent: a larger value would wrap around
+  to a negative one, and every invoice would be created already expired.
 
 ## Invoice API
 

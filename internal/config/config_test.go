@@ -1,10 +1,13 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestLoad_DefaultsApplyWhenNothingSet covers the "no flag, no env, no config file"
@@ -72,6 +75,16 @@ func TestLoad_MissingPostgresDSNErrors(t *testing.T) {
 	if !strings.Contains(err.Error(), "postgres DSN is required") {
 		t.Errorf("Load() error = %q, want it to mention the missing postgres DSN clearly", err.Error())
 	}
+	// The error must name only ways that exist: the -postgres-dsn flag was
+	// deliberately removed.
+	for _, want := range []string{envPostgresDSN, "postgres_dsn"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Load() error = %q, want it to name %s", err.Error(), want)
+		}
+	}
+	if strings.Contains(err.Error(), "-postgres-dsn") {
+		t.Errorf("Load() error = %q names a -postgres-dsn flag, which does not exist", err.Error())
+	}
 }
 
 // TestLoad_PrecedenceFlagOverEnvOverFileOverDefault verifies the full precedence chain
@@ -119,6 +132,173 @@ func TestLoad_ExplicitZeroConfirmationDepthRejected(t *testing.T) {
 	zero := 0
 	if _, err := Load(Flags{PostgresDSN: "postgres://example/db", ConfirmationDepth: &zero}); err == nil {
 		t.Fatal("Load() error = nil, want an error for a confirmation depth of 0")
+	}
+}
+
+// TestLoad_InvoiceTTLBelowOneRejected: an invoice TTL of 0 or less would create
+// every invoice already expired, so it is refused from every source, the same way
+// a confirmation depth of 0 is. An explicit 0 must not fall back to the default.
+func TestLoad_InvoiceTTLBelowOneRejected(t *testing.T) {
+	t.Setenv(envPostgresDSN, "postgres://example/db")
+
+	for _, v := range []int{0, -5} {
+		if _, err := Load(Flags{InvoiceTTLMinutes: &v}); err == nil || !strings.Contains(err.Error(), envInvoiceTTLMinutes) {
+			t.Errorf("flag %d: error = %v, want an error naming %s", v, err, envInvoiceTTLMinutes)
+		}
+	}
+
+	for _, v := range []string{"0", "-5"} {
+		t.Setenv(envInvoiceTTLMinutes, v)
+		if _, err := Load(Flags{}); err == nil || !strings.Contains(err.Error(), "must be at least 1") {
+			t.Errorf("env %q: error = %v, want a must-be-at-least-1 error", v, err)
+		}
+	}
+	t.Setenv(envInvoiceTTLMinutes, "")
+
+	path := writeTempConfig(t, "invoice_ttl_minutes = 0\n")
+	if _, err := Load(Flags{ConfigFile: path}); err == nil {
+		t.Error("config file invoice_ttl_minutes = 0: error = nil, want an error")
+	}
+
+	// 1 minute is the smallest accepted value.
+	one := 1
+	cfg, err := Load(Flags{InvoiceTTLMinutes: &one})
+	if err != nil || cfg.InvoiceTTLMinutes != 1 {
+		t.Errorf("flag 1: InvoiceTTLMinutes = %v, error = %v; want 1", cfg, err)
+	}
+}
+
+// TestLoad_DurationsTooLongRejected: the invoice TTL, the settle grace period and
+// the Ootle poll interval become a time.Duration, which wraps around to a negative
+// value past about 292 years. A wrapped TTL would create every invoice already
+// expired and a wrapped grace period would end before the invoice did, so a value
+// that does not fit is refused from every source. The largest value that fits is
+// accepted and converts to a positive duration.
+func TestLoad_DurationsTooLongRejected(t *testing.T) {
+	t.Setenv(envPostgresDSN, "postgres://example/db")
+
+	maxMinutes := int(math.MaxInt64 / time.Minute) // 153722867
+	maxSeconds := int64(math.MaxInt64 / time.Second)
+
+	for _, v := range []int{maxMinutes + 1, 200000000, math.MaxInt32, math.MaxInt} {
+		if _, err := Load(Flags{InvoiceTTLMinutes: &v}); err == nil || !strings.Contains(err.Error(), envInvoiceTTLMinutes) || !strings.Contains(err.Error(), "must be at most") {
+			t.Errorf("TTL flag %d: error = %v, want a must-be-at-most error naming %s", v, err, envInvoiceTTLMinutes)
+		}
+		if _, err := Load(Flags{PaymentSettleGraceMinutes: &v}); err == nil || !strings.Contains(err.Error(), envSettleGraceMinutes) || !strings.Contains(err.Error(), "must be at most") {
+			t.Errorf("grace flag %d: error = %v, want a must-be-at-most error naming %s", v, err, envSettleGraceMinutes)
+		}
+	}
+
+	for _, tc := range []struct{ env, value string }{
+		{envInvoiceTTLMinutes, "200000000"},
+		{envSettleGraceMinutes, "200000000"},
+		{envOotlePollSeconds, strconv.FormatInt(maxSeconds+1, 10)},
+	} {
+		t.Run(tc.env, func(t *testing.T) {
+			t.Setenv(tc.env, tc.value)
+			if _, err := Load(Flags{}); err == nil || !strings.Contains(err.Error(), tc.env) || !strings.Contains(err.Error(), "must be at most") {
+				t.Errorf("%s=%s: error = %v, want a must-be-at-most error naming it", tc.env, tc.value, err)
+			}
+		})
+	}
+
+	for _, contents := range []string{"invoice_ttl_minutes = 200000000\n", "payment_settle_grace_minutes = 200000000\n"} {
+		if _, err := Load(Flags{ConfigFile: writeTempConfig(t, contents)}); err == nil || !strings.Contains(err.Error(), "must be at most") {
+			t.Errorf("config file %q: error = %v, want a must-be-at-most error", contents, err)
+		}
+	}
+
+	// The largest value that fits is accepted, and is still a positive duration,
+	// so an invoice created with it expires in the future.
+	cfg, err := Load(Flags{InvoiceTTLMinutes: &maxMinutes, PaymentSettleGraceMinutes: &maxMinutes})
+	if err != nil {
+		t.Fatalf("Load() with TTL and grace %d: error = %v", maxMinutes, err)
+	}
+	for name, minutes := range map[string]int{"TTL": cfg.InvoiceTTLMinutes, "grace": cfg.PaymentSettleGraceMinutes} {
+		if d := time.Duration(minutes) * time.Minute; d <= 0 || !time.Now().Add(d).After(time.Now()) {
+			t.Errorf("%s %d minutes converts to %v, want a positive duration", name, minutes, d)
+		}
+	}
+}
+
+// TestLoad_IntFlagsBeatEnvAndFile: -confirmation-depth and -invoice-ttl-minutes,
+// when given, override the env var and the config file.
+func TestLoad_IntFlagsBeatEnvAndFile(t *testing.T) {
+	t.Setenv(envPostgresDSN, "postgres://example/db")
+	t.Setenv(envConfirmationDepth, "12")
+	t.Setenv(envInvoiceTTLMinutes, "40")
+	path := writeTempConfig(t, "confirmation_depth = 15\ninvoice_ttl_minutes = 50\n")
+
+	cfg, err := Load(Flags{ConfigFile: path})
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.ConfirmationDepth != 12 || cfg.InvoiceTTLMinutes != 40 {
+		t.Errorf("env over file: depth %d, TTL %d; want 12, 40", cfg.ConfirmationDepth, cfg.InvoiceTTLMinutes)
+	}
+
+	depth, ttl := 20, 45
+	cfg, err = Load(Flags{ConfigFile: path, ConfirmationDepth: &depth, InvoiceTTLMinutes: &ttl})
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.ConfirmationDepth != 20 || cfg.InvoiceTTLMinutes != 45 {
+		t.Errorf("flag over env: depth %d, TTL %d; want 20, 45", cfg.ConfirmationDepth, cfg.InvoiceTTLMinutes)
+	}
+	if cfg.ConfigFile != path {
+		t.Errorf("ConfigFile = %q, want %q", cfg.ConfigFile, path)
+	}
+}
+
+// TestLoad_UnknownConfigFileKeyRejected: a misspelled key in the config file is an
+// error naming the key and its line, not silently ignored. The error must not
+// repeat the value, which may be a secret.
+func TestLoad_UnknownConfigFileKeyRejected(t *testing.T) {
+	t.Setenv(envPostgresDSN, "postgres://example/db")
+
+	path := writeTempConfig(t, "invoice_ttl_minutes = 45\ninvoice_ttl = 60\nwallet_grpc_addr = \"wallet:18143\"\nwebhook_hmac_secrett = \"do-not-log-me\"\n")
+	_, err := Load(Flags{ConfigFile: path})
+	if err == nil {
+		t.Fatal("Load() error = nil, want an error for unknown config file keys")
+	}
+	for _, want := range []string{`"invoice_ttl" (line 2)`, `"wallet_grpc_addr" (line 3)`, `"webhook_hmac_secrett" (line 4)`, path} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %s", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "do-not-log-me") {
+		t.Errorf("error %q repeats a value from the config file", err)
+	}
+	if strings.Contains(err.Error(), "invoice_ttl_minutes") {
+		t.Errorf("error %q reports a known key as unknown", err)
+	}
+
+	// A table the gateway does not have is refused too.
+	path = writeTempConfig(t, "[ootle]\naccount = \"shop\"\n")
+	if _, err := Load(Flags{ConfigFile: path}); err == nil {
+		t.Error("Load() with an [ootle] table: error = nil, want an error")
+	}
+
+	// Every documented key is accepted.
+	path = writeTempConfig(t, `network = "mainnet"
+wallet_grpc_address = "wallet:18143"
+postgres_dsn = "postgres://file/db"
+http_listen_addr = ":8090"
+confirmation_depth = 10
+invoice_ttl_minutes = 30
+payment_settle_grace_minutes = 60
+webhook_callback_url = "https://shop.example/hook"
+webhook_hmac_secret = "s"
+admin_auth_token = "a"
+api_auth_token = "b"
+ootle_walletd_url = "http://127.0.0.1:5100"
+ootle_walletd_api_key = "k"
+ootle_account = "shop"
+ootle_resource_address = "resource_ff"
+ootle_poll_seconds = 15
+`)
+	if _, err := Load(Flags{ConfigFile: path}); err != nil {
+		t.Errorf("Load() with every documented key: error = %v", err)
 	}
 }
 
