@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"net"
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	"github.com/Jagtech-Services/go-tari-lib/v3/address"
 	"github.com/Jagtech-Services/go-tari-lib/v3/walletGRPC"
 
+	"github.com/Jagtech-Services/taripay-gateway/internal/config"
 	"github.com/Jagtech-Services/taripay-gateway/internal/walletconn"
 	"github.com/Jagtech-Services/taripay-gateway/internal/walletconn/walletconntest"
 )
@@ -26,20 +29,39 @@ const (
 	testStreamWindow = 200 * time.Millisecond
 )
 
-// dialTestWallet dials addr the way main does: walletconn's dial options through
-// go-tari-lib's walletGRPC.New.
+// dialTestWallet connects to the wallet at addr with s through newWalletClient,
+// which main uses too.
 func dialTestWallet(t *testing.T, addr string, s walletconn.Settings) *walletGRPC.Client {
 	t.Helper()
-	opts, err := walletconn.DialOptions(s)
+	client, err := newWalletClient(&config.Config{
+		WalletGRPCAddress:       addr,
+		WalletGRPCUsername:      s.Username,
+		WalletGRPCPassword:      s.Password,
+		WalletGRPCTLSCAFile:     s.CAFile,
+		WalletGRPCTLSServerName: s.ServerName,
+	})
 	if err != nil {
-		t.Fatalf("DialOptions() error = %v", err)
-	}
-	client, err := walletGRPC.New(addr, opts...)
-	if err != nil {
-		t.Fatalf("walletGRPC.New() error = %v", err)
+		t.Fatalf("newWalletClient() error = %v", err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
 	return client
+}
+
+// startTestTLSWallet starts a stand-in wallet like startTestWallet's, serving TLS
+// with a certificate that names only localhost, as one from the wallet's
+// create-tls-certs is reached by another name, and returns it with the path of a
+// file holding its CA certificate.
+func startTestTLSWallet(t *testing.T, network address.Network) (*walletconntest.Server, string) {
+	t.Helper()
+	ca := walletconntest.NewCA(t)
+	srv := walletconntest.Start(t, walletconntest.Options{
+		Username:    testWalletUser,
+		Password:    testWalletPassword,
+		Allow:       walletconn.RequiredMethods,
+		Certificate: ca.Issue(t, "localhost"),
+		Wallet:      &walletconntest.Wallet{OneSidedAddress: testL1Address(t, network, "")},
+	})
+	return srv, ca.WriteFile(t)
 }
 
 // startTestWallet starts a stand-in wallet on mainnet that requires the test
@@ -294,6 +316,233 @@ func TestCheckWalletAccess_Classification(t *testing.T) {
 	for _, want := range []string{"get_payment_id_address", "get_balance", "WARNING"} {
 		if !strings.Contains(logBuf.String(), want) {
 			t.Errorf("log %q does not mention %q", logBuf.String(), want)
+		}
+	}
+}
+
+// TestCheckWalletAccess_CertificateRejected: a wallet certificate the gateway
+// rejects, because another CA issued it than the one in the CA file or because it
+// does not carry the server name, is a configuration error as certain as a refused
+// password, so it stops startup instead of being logged as a wallet not reachable
+// yet. (A wallet that is down still only warns: TestCheckWalletAccess_WalletDownOnlyWarns.)
+func TestCheckWalletAccess_CertificateRejected(t *testing.T) {
+	srv, caFile := startTestTLSWallet(t, address.MainNet)
+	untrusted := walletconntest.NewCA(t).WriteFile(t)
+	for _, tc := range []struct {
+		name     string
+		settings walletconn.Settings
+		want     string
+	}{
+		{"CA file of another CA", walletconn.Settings{Username: testWalletUser, Password: testWalletPassword, CAFile: untrusted, ServerName: "localhost"}, "unknown authority"},
+		{"server name not in the certificate", walletconn.Settings{Username: testWalletUser, Password: testWalletPassword, CAFile: caFile, ServerName: "127.0.0.1"}, "certificate for 127.0.0.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := dialTestWallet(t, srv.Addr, tc.settings)
+			logBuf := captureLog(t)
+			err := checkWalletAccess(context.Background(), walletAccessProbes(client, testStreamWindow))
+			if err == nil {
+				t.Fatalf("checkWalletAccess() error = nil, want startup to stop; log:\n%s", logBuf)
+			}
+			for _, want := range []string{"could not set up TLS", "TARIPAY_WALLET_GRPC_TLS_CA_FILE", "TARIPAY_WALLET_GRPC_TLS_SERVER_NAME", "refusing to start", tc.want} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+			if strings.Contains(logBuf.String(), "not reachable") {
+				t.Errorf("a rejected certificate was logged as an outage:\n%s", logBuf)
+			}
+
+			if err := checkL1WalletNetwork(context.Background(), client.GetAddresses, "mainnet"); err == nil || !strings.Contains(err.Error(), "refusing to start") {
+				t.Errorf("checkL1WalletNetwork() error = %v, want startup to stop", err)
+			}
+		})
+	}
+}
+
+// TestNewWalletClient_UsesTheConfiguredConnection: the client built from the
+// configuration (config.Load, then newWalletClient, as in main) uses the
+// configured CA file, server name and credentials, and checkL1WalletAtStartup then
+// passes, having checked every method the gateway uses and the wallet's network.
+// Leaving any one of those settings out, or a wallet on another network, fails.
+func TestNewWalletClient_UsesTheConfiguredConnection(t *testing.T) {
+	srv, caFile := startTestTLSWallet(t, address.MainNet)
+	ctx := context.Background()
+	full := config.Flags{WalletGRPCUsername: testWalletUser, WalletGRPCTLSCAFile: caFile, WalletGRPCTLSServerName: "localhost"}
+	connect := func(t *testing.T, addr string, flags config.Flags, password string) (*walletGRPC.Client, *config.Config) {
+		t.Helper()
+		t.Setenv("TARIPAY_WALLET_GRPC_PASSWORD", password)
+		flags.WalletGRPCAddress, flags.Network, flags.PostgresDSN = addr, "mainnet", "postgres://example/db"
+		cfg, err := config.Load(flags)
+		if err != nil {
+			t.Fatalf("config.Load() error = %v", err)
+		}
+		wallet, err := newWalletClient(cfg)
+		if err != nil {
+			t.Fatalf("newWalletClient() error = %v", err)
+		}
+		t.Cleanup(func() { _ = wallet.Close() })
+		return wallet, cfg
+	}
+
+	t.Run("every setting", func(t *testing.T) {
+		wallet, cfg := connect(t, srv.Addr, full, testWalletPassword)
+		logBuf := captureLog(t)
+		if err := checkL1WalletAtStartup(ctx, wallet, cfg.Network, testStreamWindow); err != nil {
+			t.Fatalf("checkL1WalletAtStartup() error = %v", err)
+		}
+		called := srv.Calls()
+		for _, m := range walletconn.RequiredMethods {
+			if !slices.Contains(called, m) {
+				t.Errorf("the startup check did not call %s; it called %v", m, called)
+			}
+		}
+		logged := logBuf.String()
+		if !strings.Contains(logged, "layer-1 wallet is on mainnet") || strings.Contains(logged, "WARNING") {
+			t.Errorf("log = %q, want the wallet's network and no warning", logged)
+		}
+	})
+
+	t.Run("no credentials", func(t *testing.T) {
+		noCredentials := full
+		noCredentials.WalletGRPCUsername = ""
+		wallet, cfg := connect(t, srv.Addr, noCredentials, "")
+		if err := checkL1WalletAtStartup(ctx, wallet, cfg.Network, testStreamWindow); err == nil || !strings.Contains(err.Error(), "sent none") {
+			t.Errorf("checkL1WalletAtStartup() error = %v, want the wallet's refusal of a gateway that sent no credentials", err)
+		}
+	})
+
+	t.Run("no server name", func(t *testing.T) {
+		// The default server name is the address's host, 127.0.0.1, which the
+		// certificate does not carry.
+		noServerName := full
+		noServerName.WalletGRPCTLSServerName = ""
+		wallet, cfg := connect(t, srv.Addr, noServerName, testWalletPassword)
+		if err := checkL1WalletAtStartup(ctx, wallet, cfg.Network, testStreamWindow); err == nil || !strings.Contains(err.Error(), "certificate for 127.0.0.1") {
+			t.Errorf("checkL1WalletAtStartup() error = %v, want the certificate rejected for its name", err)
+		}
+	})
+
+	t.Run("no TLS", func(t *testing.T) {
+		// A plaintext gateway cannot tell a TLS wallet from one that closed the
+		// connection, so this only warns, saying what to check.
+		wallet, cfg := connect(t, srv.Addr, config.Flags{WalletGRPCUsername: testWalletUser}, testWalletPassword)
+		logBuf := captureLog(t)
+		if err := checkL1WalletAtStartup(ctx, wallet, cfg.Network, testStreamWindow); err != nil {
+			t.Errorf("checkL1WalletAtStartup() error = %v, want only warnings", err)
+		}
+		if logged := logBuf.String(); !strings.Contains(logged, "WARNING") || !strings.Contains(logged, "grpc_tls_enabled") {
+			t.Errorf("log = %q, want a warning that names grpc_tls_enabled", logged)
+		}
+	})
+
+	t.Run("wallet on another network", func(t *testing.T) {
+		other, otherCAFile := startTestTLSWallet(t, address.Esmeralda)
+		flags := full
+		flags.WalletGRPCTLSCAFile = otherCAFile
+		wallet, cfg := connect(t, other.Addr, flags, testWalletPassword)
+		if err := checkL1WalletAtStartup(ctx, wallet, cfg.Network, testStreamWindow); err == nil || !strings.Contains(err.Error(), "esmeralda") {
+			t.Errorf("checkL1WalletAtStartup() error = %v, want the network mismatch", err)
+		}
+	})
+}
+
+// ---- main ----
+
+// runMainEnv, set to 1 in a child process's environment, makes TestGatewayMainChild
+// run main there. It does not start with TARIPAY_, so main does not report it as a
+// misspelled setting.
+const runMainEnv = "GATEWAY_TEST_RUN_MAIN"
+
+// TestGatewayMainChild runs main in the child process runGatewayMain starts, and
+// does nothing anywhere else.
+func TestGatewayMainChild(t *testing.T) {
+	if os.Getenv(runMainEnv) != "1" {
+		return
+	}
+	os.Args = []string{"gateway"}
+	main()
+}
+
+// runGatewayMain runs main in a child process (this test binary, running
+// TestGatewayMainChild) whose only TARIPAY_ variables are settings, and returns its
+// combined output and its exit error.
+func runGatewayMain(t *testing.T, settings ...string) (string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGatewayMainChild$")
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "TARIPAY_") && !strings.HasPrefix(kv, runMainEnv+"=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, runMainEnv+"=1")
+	cmd.Env = append(cmd.Env, settings...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// TestGatewayMain_ChecksTheWalletAtStartup runs main itself against a stand-in
+// wallet that requires credentials and TLS, with a certificate naming only
+// localhost, as a create-tls-certs wallet reached by its IP address. With the right
+// settings main connects, passes the wallet checks and goes on to the database
+// (which is not there, so it then stops). With a wrong password, or a CA file that
+// did not issue the wallet's certificate, it stops at the wallet check, before the
+// database.
+func TestGatewayMain_ChecksTheWalletAtStartup(t *testing.T) {
+	srv, caFile := startTestTLSWallet(t, address.MainNet)
+	untrusted := walletconntest.NewCA(t).WriteFile(t)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	noDatabase := lis.Addr().String()
+	_ = lis.Close()
+
+	settings := func(password, caFile string) []string {
+		return []string{
+			"TARIPAY_NETWORK=mainnet",
+			"TARIPAY_WALLET_GRPC_ADDR=" + srv.Addr,
+			"TARIPAY_WALLET_GRPC_USERNAME=" + testWalletUser,
+			"TARIPAY_WALLET_GRPC_PASSWORD=" + password,
+			"TARIPAY_WALLET_GRPC_TLS_CA_FILE=" + caFile,
+			"TARIPAY_WALLET_GRPC_TLS_SERVER_NAME=localhost",
+			"TARIPAY_HTTP_LISTEN_ADDR=127.0.0.1:0",
+			"TARIPAY_POSTGRES_DSN=postgres://taripay@" + noDatabase + "/taripay?sslmode=disable&connect_timeout=5",
+		}
+	}
+	const reachedDatabase = "gateway: db: "
+
+	out, err := runGatewayMain(t, settings(testWalletPassword, caFile)...)
+	if err == nil {
+		t.Errorf("right settings: main exited cleanly, want it to stop at the missing database")
+	}
+	for _, want := range []string{"layer-1 wallet answered every gRPC method the gateway uses", "layer-1 wallet is on mainnet", reachedDatabase} {
+		if !strings.Contains(out, want) {
+			t.Errorf("right settings: output does not contain %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "WARNING: layer-1 wallet") {
+		t.Errorf("right settings: output warns about the wallet:\n%s", out)
+	}
+
+	for _, tc := range []struct {
+		name, password, caFile, want string
+	}{
+		{"wrong password", "not-the-password-0123456789abcdef", caFile, "refused the gateway's gRPC credentials"},
+		{"CA file of another CA", testWalletPassword, untrusted, "could not set up TLS"},
+	} {
+		out, err := runGatewayMain(t, settings(tc.password, tc.caFile)...)
+		if err == nil {
+			t.Errorf("%s: main exited cleanly, want it to stop", tc.name)
+		}
+		for _, want := range []string{tc.want, "refusing to start"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s: output does not contain %q:\n%s", tc.name, want, out)
+			}
+		}
+		if strings.Contains(out, reachedDatabase) {
+			t.Errorf("%s: main went on to the database:\n%s", tc.name, out)
 		}
 	}
 }

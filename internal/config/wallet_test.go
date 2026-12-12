@@ -96,6 +96,12 @@ func TestLoad_WalletGRPCServerNameDefault(t *testing.T) {
 		{"dns:///wallet.internal.example:18143", "wallet.internal.example"},
 		{"dns://8.8.8.8/wallet.internal.example:18143", "wallet.internal.example"},
 		{"passthrough:///10.0.0.5:18143", "10.0.0.5"},
+		// The opaque form of the same targets, which gRPC dials too.
+		{"dns:127.0.0.1:18143", "127.0.0.1"},
+		{"dns:wallet.internal.example:18143", "wallet.internal.example"},
+		{"dns:[::1]:18143", "::1"},
+		{"passthrough:10.0.0.5:18143", "10.0.0.5"},
+		{"localhost:18143", "localhost"},
 		// gRPC dials the local machine for an empty host, as net.Dial does.
 		{":18143", "localhost"},
 		{"wallet", "wallet"},
@@ -118,9 +124,15 @@ func TestLoad_WalletGRPCServerNameDefault(t *testing.T) {
 		t.Errorf("TLS off: WalletGRPCTLSServerName = %q, want empty", cfg.WalletGRPCTLSServerName)
 	}
 
-	// An address with no host to take a name from needs the server name set.
-	if _, err := Load(Flags{WalletGRPCAddress: "unix:///run/wallet.sock", WalletGRPCTLSCAFile: "/etc/taripay/wallet_ca.pem"}); err == nil || !strings.Contains(err.Error(), envWalletGRPCTLSServerName) {
-		t.Errorf("unix socket address with TLS: error = %v, want one asking for %s", err, envWalletGRPCTLSServerName)
+	// An address with no host to take a name from needs the server name set: a unix
+	// socket, in every form gRPC accepts, or a resolver gRPC does not have.
+	for _, addr := range []string{"unix:///run/wallet.sock", "unix:/run/wallet.sock", "unix:run/wallet.sock", "unix-abstract:wallet", "xds:///wallet:18143"} {
+		cfg, err := Load(Flags{WalletGRPCAddress: addr, WalletGRPCTLSCAFile: "/etc/taripay/wallet_ca.pem"})
+		if err == nil {
+			t.Errorf("address %q with TLS: server name %q, want an error asking for %s", addr, cfg.WalletGRPCTLSServerName, envWalletGRPCTLSServerName)
+		} else if !strings.Contains(err.Error(), envWalletGRPCTLSServerName) {
+			t.Errorf("address %q with TLS: error = %v, want one asking for %s", addr, err, envWalletGRPCTLSServerName)
+		}
 	}
 	cfg, err = Load(Flags{WalletGRPCAddress: "unix:///run/wallet.sock", WalletGRPCTLSCAFile: "/etc/taripay/wallet_ca.pem", WalletGRPCTLSServerName: "localhost"})
 	if err != nil || cfg.WalletGRPCTLSServerName != "localhost" {
@@ -256,9 +268,10 @@ func TestSummary_WalletGRPCSettings(t *testing.T) {
 	}
 }
 
-// TestWarnings_WalletGRPC: a wallet reached over the network without TLS is warned
-// about, and loudly when a password goes with it; a wallet on loopback, or one
-// reached with TLS, is not.
+// TestWarnings_WalletGRPC: a wallet reached over the network is warned about when
+// the traffic is not encrypted (loudly when a password goes with it) and, whether or
+// not TLS is on, when the gateway sends no credentials; a wallet on loopback or on a
+// unix socket is not.
 func TestWarnings_WalletGRPC(t *testing.T) {
 	long := strings.Repeat("p", MinSecretLength)
 	base := func(addr string) *Config {
@@ -272,23 +285,38 @@ func TestWarnings_WalletGRPC(t *testing.T) {
 		c.WalletGRPCTLSCAFile, c.WalletGRPCTLSServerName = "/etc/taripay/wallet_ca.pem", "localhost"
 		return c
 	}
+	isNoCredentials := func(w string) bool {
+		return strings.Contains(w, "INSECURE") && strings.Contains(w, "no wallet gRPC credentials") &&
+			strings.Contains(w, envWalletGRPCUsername) && strings.Contains(w, "grpc_authentication") && strings.Contains(w, "TLS does not change that")
+	}
 
-	for _, addr := range []string{"127.0.0.1:18143", "127.1.2.3:18143", "localhost:18143", "LOCALHOST:18143", "[::1]:18143", ":18143", "dns:///localhost:18143"} {
+	for _, addr := range []string{
+		"127.0.0.1:18143", "127.1.2.3:18143", "localhost:18143", "LOCALHOST:18143", "[::1]:18143", ":18143",
+		"dns:///localhost:18143", "dns:127.0.0.1:18143", "passthrough:127.0.0.1:18143", "dns://8.8.8.8/localhost:18143",
+		"unix:///run/wallet.sock", "unix:/run/wallet.sock", "unix:run/wallet.sock", "unix-abstract:wallet",
+	} {
 		for name, cfg := range map[string]*Config{
 			"plain":       base(addr),
 			"credentials": withCredentials(base(addr)),
 			"TLS":         withTLS(withCredentials(base(addr))),
 		} {
 			if got := cfg.Warnings(); len(got) != 0 {
-				t.Errorf("loopback %s, %s: Warnings() = %q, want none", addr, name, got)
+				t.Errorf("local %s, %s: Warnings() = %q, want none", addr, name, got)
 			}
 		}
 	}
 
-	for _, addr := range []string{"wallet:18143", "10.0.0.5:18143", "[2001:db8::1]:18143", "dns:///wallet.internal.example:18143"} {
+	for _, addr := range []string{"wallet:18143", "10.0.0.5:18143", "[2001:db8::1]:18143", "dns:///wallet.internal.example:18143", "dns:10.0.0.5:18143"} {
 		got := base(addr).Warnings()
-		if len(got) != 1 || !strings.Contains(got[0], "unencrypted") || !strings.Contains(got[0], envWalletGRPCTLSCAFile) {
-			t.Errorf("%s without TLS: Warnings() = %q, want one saying the traffic is unencrypted and naming %s", addr, got, envWalletGRPCTLSCAFile)
+		if len(got) != 2 || !strings.Contains(got[0], "unencrypted") || !strings.Contains(got[0], envWalletGRPCTLSCAFile) || !isNoCredentials(got[1]) {
+			t.Errorf("%s without TLS or credentials: Warnings() = %q, want one saying the traffic is unencrypted and naming %s, then one saying loudly that no credentials are set", addr, got, envWalletGRPCTLSCAFile)
+		}
+
+		// TLS proves the wallet to the gateway but does not keep anyone else from
+		// using a wallet that asks for no credentials.
+		got = withTLS(base(addr)).Warnings()
+		if len(got) != 1 || !isNoCredentials(got[0]) {
+			t.Errorf("%s with TLS, without credentials: Warnings() = %q, want one saying loudly that no credentials are set", addr, got)
 		}
 
 		got = withCredentials(base(addr)).Warnings()
