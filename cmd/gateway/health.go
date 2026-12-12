@@ -85,11 +85,20 @@ func (e *healthEndpoint) check() healthResult {
 		go func() {
 			defer wg.Done()
 			// getWalletConnectivity bounds its own call by healthCheckTimeout.
-			if resp, err := e.getWalletConnectivity(); err != nil {
+			// A wallet that answers but is not Online (Connecting, Offline or
+			// Degraded: not connected to its base node) fails this check as
+			// much as one that does not answer: /health reports it down, so the
+			// log names why, and does not call it a recovery.
+			resp, err := e.getWalletConnectivity()
+			switch {
+			case err != nil:
 				e.walletLog.fail(err.Error(), err.Error())
-			} else {
+			case resp.GetStatus() != tari_generated.CheckConnectivityResponse_Online:
+				status := resp.GetStatus().String()
+				e.walletLog.fail("status "+status, "the wallet reports its connectivity status as "+status+", not Online")
+			default:
 				e.walletLog.ok()
-				walletConnected = resp.GetStatus() == tari_generated.CheckConnectivityResponse_Online
+				walletConnected = true
 			}
 		}()
 	}

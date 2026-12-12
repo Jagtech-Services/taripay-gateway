@@ -883,7 +883,7 @@ If it does not work:
 | The gateway exits with `migrate:` | A database migration failed. See [How migrations run](#how-migrations-run). |
 | The gateway exits with `webhook callback URL (TARIPAY_WEBHOOK_CALLBACK_URL)` followed by `must be an absolute URL`, `must include a host name` or `is not a valid URL` | The address is not an absolute `https://` or `http://` URL with a host name. |
 | The gateway exits with `is configured but no webhook HMAC secret` | Set `TARIPAY_WEBHOOK_HMAC_SECRET`. |
-| `GET /health` shows `"wallet_connected":false` | The wallet is not reachable at `TARIPAY_WALLET_GRPC_ADDR`, refuses the gateway, or is not online yet. The log says which. |
+| `GET /health` shows `"wallet_connected":false` | The wallet is not reachable at `TARIPAY_WALLET_GRPC_ADDR`, refuses the gateway, or is not online yet. The log says which: a wallet that answers but is not connected to its base node is logged as `gateway: health: wallet connectivity check: the wallet reports its connectivity status as Offline, not Online` (or `Connecting`, or `Degraded`). |
 | `GET /health` shows `"wallet_checked":false` or `"ootle_connected":false` | See [The health endpoint](#the-health-endpoint). |
 | `POST /invoice` answers `401` | The store sent the wrong API token. The gateway logs `gateway: invoice API: authentication failed` with the path and the caller's address. |
 | `POST /invoice` answers `503` | `TARIPAY_API_AUTH_TOKEN` is not set. |
@@ -1268,7 +1268,7 @@ Log lines worth an alert:
 | `layer-1 wallet check incomplete` or `expiry: holding` | Invoices past their deadline are held. See [Held invoices](#held-invoices). |
 | `gateway: wallet check`, `closed-invoice look-back`, `confirmation loop`, `ttl sweep loop` or `ootle poll loop` followed by an error | A background check failed, usually because a wallet or the database did not answer. It tries again by itself. For the expiry sweep and the confirmation loop the line gives how many invoices or payments it could not handle and the first reason. |
 | `webhook: worker` followed by an error | The webhook worker could not read its queue, usually because the database did not answer. It tries again by itself; webhooks wait in the queue meanwhile. |
-| `health: wallet connectivity check`, `health: db ping`, `health: ootle` or `health: layer-1 wallet checks` | A `GET /health` check failed. The line gives the reason. |
+| `health: wallet connectivity check`, `health: db ping`, `health: ootle` or `health: layer-1 wallet checks` | A `GET /health` check failed. The line gives the reason; for the wallet that includes a wallet that answers but reports itself `Offline`, `Connecting` or `Degraded` rather than `Online`. `succeeding again` follows only once the check passes, for the wallet once it reports itself `Online`. |
 | `transaction event stream` followed by an error, or `stream ended cleanly` | The connection to the layer-1 wallet's event stream failed or was closed by the wallet. The gateway reconnects by itself (the line ends with the wait, `restarting in ...`), and the two-minute wallet check covers the gap. While it keeps failing, the line repeats every 10 minutes; `succeeding again` follows once a connection has stayed open for a minute. |
 | `the wallet refused` | The layer-1 wallet refused the gateway's credentials or a method. The line says which setting to change. |
 | `webhook: ... attempt N failed` | A webhook delivery failed; the line gives the reason and the next retry. |
