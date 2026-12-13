@@ -3,7 +3,7 @@ module github.com/Jagtech-Services/taripay-gateway
 go 1.27.5
 
 require (
-	github.com/Jagtech-Services/go-tari-grpc-lib/v3 v3.5.0
+	github.com/Jagtech-Services/go-tari-grpc-lib/v3 v3.5.1-0.20261213174734-9ce94a6809b5
 	github.com/Jagtech-Services/go-tari-lib/v3 v3.1.0
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.11.0
