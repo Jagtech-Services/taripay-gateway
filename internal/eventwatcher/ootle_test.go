@@ -119,28 +119,6 @@ func mustPoll(t *testing.T, p *OotlePoller, wantApplied int) {
 	}
 }
 
-func TestOotleOutputStatus(t *testing.T) {
-	for _, tc := range []struct {
-		status  string
-		onChain bool
-		want    string
-	}{
-		{ootle.OutputStatusUnspent, true, invoice.StatusConfirmed},
-		{ootle.OutputStatusUnspent, false, invoice.StatusSeen},
-		{ootle.OutputStatusLockedUnconfirmed, false, invoice.StatusSeen},
-		{ootle.OutputStatusLockedForSpend, true, invoice.StatusConfirmed},
-		{ootle.OutputStatusSpent, false, invoice.StatusConfirmed},
-		{ootle.OutputStatusBurnt, false, invoice.StatusConfirmed},
-		{ootle.OutputStatusInvalid, true, invoice.StatusRejected},
-		{ootle.OutputStatusInvalid, false, invoice.StatusRejected},
-		{"SomethingNew", false, invoice.StatusSeen},
-	} {
-		if got := ootleOutputStatus(ootle.Output{Status: tc.status, OnChain: tc.onChain, Auth: ootle.SpendAuthKey}, ""); got != tc.want {
-			t.Errorf("status %q onChain %t -> %q, want %q", tc.status, tc.onChain, got, tc.want)
-		}
-	}
-}
-
 func TestOotlePoll_PaymentConfirmsInvoiceOnce(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
 	inv := ootleInvoice(t, store, "order-ootle-1", 1000)
@@ -197,8 +175,11 @@ func TestOotlePoll_PartPaymentThenTopUp(t *testing.T) {
 	wantWebhooks(EventPaymentUnderpaid, EventPaymentConfirmed)
 }
 
+// An output the wallet marks Invalid is recorded as rejected with the reason in
+// its wallet status, and reported for review: its spend key may be the payer's.
 func TestOotlePoll_SeenThenConfirmedAndInvalid(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
+	logs := captureLog(t)
 	inv := ootleInvoice(t, store, "order-ootle-seen", 1000)
 	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, false)}}
 	p := w.NewOotlePoller(wallet.list)
@@ -212,6 +193,12 @@ func TestOotlePoll_SeenThenConfirmedAndInvalid(t *testing.T) {
 	mustPoll(t, p, 1)
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending || got.AmountReceivedUTari != 0 {
 		t.Errorf("after invalid output: Status = %q, received = %d; want pending, 0", got.Status, got.AmountReceivedUTari)
+	}
+	if row := mustLedgerRow(t, store, inv, "utxo-1"); row.Status != invoice.StatusRejected || !strings.Contains(row.WalletStatus, ", NOT COUNTED: the wallet marked it Invalid") {
+		t.Errorf("ledger row = %+v, want rejected with the reason in its wallet status", row)
+	}
+	if text := logs.String(); strings.Count(text, "PAYMENT NOT COUNTED: invoice "+inv.ID.String()) != 1 || !strings.Contains(text, "the wallet marked it Invalid") {
+		t.Errorf("the invalid output was not reported once for review:\n%s", text)
 	}
 	wantWebhooks(EventPaymentSeen, EventPaymentRejected)
 }
@@ -450,8 +437,11 @@ func TestOotlePoll_ListFailureIsReported(t *testing.T) {
 // wallet lists it as Unspent and on chain, and once the payer spends it back, as
 // Spent. Neither must pay the invoice; nor must an output whose authorization is
 // unknown, one that is frozen or one in another resource. Each is recorded as
-// rejected and reported for review once. A key-path output still pays, and a frozen
-// one pays once it is unfrozen.
+// rejected and reported for review once. A key-path output still pays. A frozen
+// one stays rejected once it is unfrozen, and is reported for review again: a
+// refusal is never reversed (decideOotle): after a freeze and an unfreeze, a wallet
+// that verifies what its indexer reports can list as Unspent again an output it
+// held as Invalid, whose spend key is the payer's.
 func TestOotlePoll_OutputTheMerchantCannotSpendDoesNotPay(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
 	logBuf := captureLog(t)
@@ -512,16 +502,19 @@ func TestOotlePoll_OutputTheMerchantCannotSpendDoesNotPay(t *testing.T) {
 		}
 	}
 	mustPoll(t, p, 3)
-	for _, name := range []string{"script", "key-and-script"} {
+	for _, name := range []string{"script", "key-and-script", "frozen"} {
 		if got := mustInvoice(t, store, invoices[name].ID); got.Status != invoice.StatusPending || got.AmountReceivedUTari != 0 {
-			t.Errorf("%s after the payer spent it back: Status = %q, received = %d; want pending, 0", name, got.Status, got.AmountReceivedUTari)
+			t.Errorf("%s after its change: Status = %q, received = %d; want pending, 0", name, got.Status, got.AmountReceivedUTari)
 		}
 	}
-	// Unfrozen, the output is the merchant's again and pays.
-	if got := mustInvoice(t, store, invoices["frozen"].ID); got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 1000 {
-		t.Errorf("unfrozen: Status = %q, received = %d; want confirmed, 1000", got.Status, got.AmountReceivedUTari)
+	if row := mustLedgerRow(t, store, invoices["frozen"], "utxo-frozen"); row.Status != invoice.StatusRejected || !strings.Contains(row.WalletStatus, "it is frozen") {
+		t.Errorf("unfrozen output's ledger row = %+v, want rejected, still reading frozen", row)
 	}
-	wantWebhooks(EventPaymentConfirmed, EventPaymentConfirmed)
+	if n := strings.Count(logBuf.String(), "that the gateway refused when it first saw it"); n != 1 {
+		t.Errorf("the unfrozen output was reported %d time(s) as refused when first seen, want 1:\n%s", n, logBuf.String())
+	}
+	mustPoll(t, p, 0)
+	wantWebhooks(EventPaymentConfirmed)
 }
 
 // The poller takes from the list only the outputs a pass has something to do

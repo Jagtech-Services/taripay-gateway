@@ -489,19 +489,45 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
 - A payment only counts towards an invoice on its own chain.
 - Only an output the merchant's account alone can spend counts: a **key-path**
   stealth output (`pay_to` a stealth public key, the wallet daemon's default for a
-  transfer), not frozen, in the configured resource. A payer can instead lock an
-  output with a condition tree (`pay_to` `AccessRule`, `TemplateFunction` or
-  `Conditions`, TIP-0006), alone or next to a key path; whoever the conditions name,
-  for example the payer, can then spend it back after the store has shipped. Such an
-  output, a frozen one, one in another resource, and one whose spend authorization
-  the daemon does not report in a form the gateway knows (an older or newer daemon)
-  never pays an invoice. It is recorded on the invoice as `rejected` and logged once
-  with `PAYMENT NOT COUNTED ... NEEDS MANUAL REVIEW`; settle with the customer outside
-  the gateway. A frozen output is checked again on every poll and counts once it is
-  unfrozen. An output that a release before these checks had already counted as
-  confirmed stays counted (the ledger never takes a confirmed payment back) and is
-  logged instead with `PAYMENT COUNTED BEFORE THIS CHECK ... NEEDS MANUAL REVIEW`:
-  its invoice may have been paid, and the order shipped, with it.
+  transfer), not frozen, in the configured resource, that the wallet holds as the
+  account's own (`Unspent`, `LockedForSpend` or `LockedUnconfirmed`). A payer can
+  instead lock an output with a condition tree (`pay_to` `AccessRule`,
+  `TemplateFunction` or `Conditions`, TIP-0006), alone or next to a key path; whoever
+  the conditions name, for example the payer, can then spend it back after the store
+  has shipped. A payer can also send an output whose spend key is their own: the
+  wallet stores it as `Invalid`, and lists it as `Spent` once the payer has spent it
+  back. So none of these ever pays an invoice: an output locked by conditions, a
+  frozen one, one in another resource, one whose spend authorization the daemon does
+  not report in a form the gateway knows (an older or newer daemon), one the wallet
+  marks `Invalid`, one it lists as `Burnt` (the resource's issuer destroyed its
+  value), and one the gateway first sees as `Spent`, as the wallet's list cannot show
+  who spent it. It is recorded on the invoice as `rejected` and logged with
+  `PAYMENT NOT COUNTED ... NEEDS MANUAL REVIEW`; settle with the customer outside the
+  gateway, which has no way to accept it afterwards. An output first seen `Spent` is
+  most often one the merchant's own wallet spent while the gateway was not watching:
+  see "Ootle outputs first seen Spent" in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+- An output is decided when the gateway first sees it, and the decision stands:
+  - A refusal is never reversed. An output refused when first seen stays `rejected`
+    even if it later passes every check (a frozen output unfrozen, or an `Invalid`
+    one the wallet lists as `Unspent` again): a payer can make an output look clean
+    after it was refused. It is logged for review instead, once per run of the
+    gateway and again whenever the wallet lists it differently.
+  - A payment counted is never taken back. The merchant spending an output the
+    gateway counted is not reported. An output counted before that now fails a check
+    in another way (frozen, burnt or invalidated after it was counted), or that a
+    release before these checks counted while the wallet already listed it `Spent` or
+    `Burnt`, stays counted and is logged with `PAYMENT COUNTED BEFORE THIS CHECK ...
+    NEEDS MANUAL REVIEW`: its invoice may have been paid, and the order shipped,
+    with it.
+  - An output in a status this release does not know (a newer wallet daemon's) is
+    recorded as `seen`, which does not pay the invoice, and logged with `OOTLE OUTPUT
+    NOT COUNTED YET ... NEEDS MANUAL REVIEW`. It counts once the wallet lists it
+    `Unspent` or `LockedForSpend` on chain, and is refused if the wallet lists it
+    `Spent`, `Invalid` or `Burnt`.
+  - An output first seen while its invoice is held for a wallet check, or kept open
+    by the settle grace, is decided then too, although it is only recorded once the
+    invoice has been decided. If the gateway restarts in between, it decides the
+    output again from what the wallet then lists.
 - An output the gateway can never record is logged with `NEEDS MANUAL REVIEW` and
   skipped: it does not count towards its invoice, and it does not stop polls
   completing. In practice that is an output whose value, alone or added to what the

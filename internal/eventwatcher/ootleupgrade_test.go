@@ -8,11 +8,12 @@ import (
 	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 )
 
-// A release before the spend checks (8ad504e) counted an output the merchant's
-// account cannot spend alone, and the invoice was confirmed. After the upgrade the
-// output is recorded as rejected, but the ledger never takes back a confirmed
-// transaction, so it still pays the invoice. The review line must say so, not that
-// it "does not pay the invoice": the order may well have shipped against it.
+// A release before the spend checks (a6c0240) counted an output the merchant's
+// account cannot spend alone, and the invoice was confirmed. An output counted
+// while it passed every check can also be burnt, or marked Invalid, afterwards.
+// The ledger never takes back a confirmed transaction, so it still pays the
+// invoice. The review line must say so, not that it "does not pay the invoice":
+// the order may well have shipped against it.
 func TestOotlePoll_OutputCountedBeforeTheCheckIsReportedAsCounted(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -21,6 +22,8 @@ func TestOotlePoll_OutputCountedBeforeTheCheckIsReportedAsCounted(t *testing.T) 
 		{"script", func(o *ootle.Output) { o.Auth = ootle.SpendAuthScript }},
 		{"key-and-script", func(o *ootle.Output) { o.Auth = ootle.SpendAuthKeyAndScript }},
 		{"frozen", func(o *ootle.Output) { o.Frozen = true }},
+		{"burnt", func(o *ootle.Output) { o.Status = ootle.OutputStatusBurnt }},
+		{"invalid", func(o *ootle.Output) { o.Status = ootle.OutputStatusInvalid }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			store, w, wantWebhooks := ootleStores(t)
