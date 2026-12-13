@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle"
+
 	"github.com/Jagtech-Services/taripay-gateway/internal/safeurl"
 )
 
@@ -265,5 +267,42 @@ func TestWarnings_OotleWalletd(t *testing.T) {
 		if tc.transport != "" && !strings.Contains(got[len(got)-1], `"`+tc.transport+`"`) {
 			t.Errorf("%q: warning %q, want it to name the host %q", tc.url, got[len(got)-1], tc.transport)
 		}
+	}
+}
+
+// A resource other than native Tari may be frozen or recalled, by its owner or
+// whoever its rules allow, so the gateway warns once at startup that payments in it
+// can be taken back unseen, or (with indexer_trust "verify") counted when they
+// should not be. Native Tari, however spelled, and Ootle turned off draw no warning.
+func TestWarnings_OotleResourceAPayerMayFreeze(t *testing.T) {
+	other := "resource_" + strings.Repeat("ab", 32)
+	for _, tc := range []struct {
+		name, url, resource string
+		warn                bool
+	}{
+		{"native Tari", "http://walletd:5100", ootle.NativeTariResourceAddress, false},
+		{"native Tari, no prefix, upper case", "http://walletd:5100", strings.Repeat("01", 32), false},
+		{"unset (native Tari)", "http://walletd:5100", "", false},
+		{"another resource", "http://walletd:5100", other, true},
+		{"another resource, Ootle off", "", other, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{ConfirmationDepth: 1, PaymentSettleGraceMinutes: 60, OotleWalletdURL: tc.url, OotleWalletdAPIKey: "k", OotleResourceAddress: tc.resource}
+			got := cfg.Warnings()
+			if !tc.warn {
+				if len(got) != 0 {
+					t.Errorf("Warnings() = %q, want none", got)
+				}
+				return
+			}
+			if len(got) != 1 {
+				t.Fatalf("Warnings() = %q, want one", got)
+			}
+			for _, want := range []string{other, envOotleResourceAddress, "freeze", "recall", `indexer_trust "verify"`, "Wallet daemon indexer trust"} {
+				if !strings.Contains(got[0], want) {
+					t.Errorf("warning %q does not mention %q", got[0], want)
+				}
+			}
+		})
 	}
 }

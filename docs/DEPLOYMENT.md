@@ -264,7 +264,7 @@ Ootle (layer 2), all optional:
 | `TARIPAY_OOTLE_WALLETD_URL` | `-ootle-walletd-url` | `ootle_walletd_url` | none | No. Ootle invoices are off until it is set. |
 | `TARIPAY_OOTLE_WALLETD_API_KEY` **Secret** | - | `ootle_walletd_api_key` | none | Needed unless the wallet daemon runs with authentication `none`. |
 | `TARIPAY_OOTLE_ACCOUNT` | - | `ootle_account` | the wallet's default account | No. |
-| `TARIPAY_OOTLE_RESOURCE_ADDRESS` | - | `ootle_resource_address` | native Tari, `resource_0101010101010101010101010101010101010101010101010101010101010101` | No. `resource_` and 64 hex digits (prefix optional, any case); anything else stops the gateway. |
+| `TARIPAY_OOTLE_RESOURCE_ADDRESS` | - | `ootle_resource_address` | native Tari, `resource_0101010101010101010101010101010101010101010101010101010101010101` | No. `resource_` and 64 hex digits (prefix optional, any case); anything else stops the gateway. Any resource but native Tari draws a startup warning: see [Wallet daemon indexer trust](#wallet-daemon-indexer-trust). |
 | `TARIPAY_OOTLE_POLL_SECONDS` | - | `ootle_poll_seconds` | `15` | No. Minimum 1. |
 
 Do not unset `TARIPAY_OOTLE_WALLETD_URL`, or change `TARIPAY_OOTLE_ACCOUNT` or
@@ -811,6 +811,34 @@ Then set these in `.env`:
 TARIPAY_OOTLE_WALLETD_URL=http://walletd:5100
 TARIPAY_OOTLE_WALLETD_API_KEY=<the key the daemon showed you>
 ```
+
+#### Wallet daemon indexer trust
+
+The wallet daemon learns about payments from an Ootle indexer. Its `indexer_trust`
+setting says how far it believes what the indexer serves:
+
+- `trust`, the default, takes the indexer at its word. A dishonest or compromised
+  indexer can make the daemon list payments that were never made, and the gateway
+  counts them. Use your own indexer, or one whose operator you trust.
+- `verify` checks what the indexer serves against the network's validator sets. But
+  when an output is frozen or unfrozen, the daemon takes the new version back
+  without checking whose it is (reported to the Ootle project; not fixed in 0.57.0).
+  Whoever can freeze an output can then make one the gateway must refuse, such as a
+  payment whose spend key is the payer's own, look like an ordinary payment before
+  the gateway sees it, and it is counted.
+
+Native Tari, the default `TARIPAY_OOTLE_RESOURCE_ADDRESS`, has no owner, and nobody
+can mint, burn, recall or freeze it (tari-ootle
+`applications/tari_ootle_app_utilities/src/genesis_resources.rs`,
+`get_stealth_tari_resource`), so the `verify` gap does not reach it. Another
+resource's owner can freeze its outputs whatever its rules say, and its rules may let
+others freeze or recall them. Its payments can also be taken back after they were
+counted: an output frozen or recalled after the gateway counted it looks like one the
+merchant spent, so the payment stays counted and nothing is reported, although the
+order may have shipped. The gateway logs a startup warning when
+`TARIPAY_OOTLE_RESOURCE_ADDRESS` is not native Tari. Accept Ootle payments only in a
+resource nobody can freeze or recall, or check each Ootle payment by hand before you
+ship.
 
 #### What payers and you should expect
 
