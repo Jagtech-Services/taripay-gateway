@@ -54,9 +54,11 @@ The code is laid out as `cmd/<binary>/main.go` plus `internal/<package>/`:
 | `internal/admin` | The admin UI (Go templates and HTMX). |
 | `internal/httpauth` | The bearer-token check used by the invoice API. |
 | `internal/walletconn` | How the gateway connects to the layer-1 wallet: TLS, credentials, and the list of gRPC methods it needs. `walletconntest` is a stand-in wallet for tests. |
-| `internal/ootle` | Ootle (layer 2) addresses and the read-only client for the Ootle wallet daemon. |
 | `internal/safeurl` | Checks the webhook and Ootle wallet daemon URLs, and describes them for logs without any part that could hold a credential. |
 | `internal/logline` | Keeps every log entry on one line. |
+
+Ootle (layer 2) addresses and the client for the Ootle wallet daemon come from
+go-tari-grpc-lib's `ootle` and `ootle/walletd` packages.
 
 ## Running the tests
 
@@ -122,8 +124,8 @@ SKIP: TARIPAY_TEST_POSTGRES_DSN not set, no live Postgres to test against
 
 `go test` still reports success, but only the tests that need no database have run: all
 of `cmd/healthcheck`, `internal/config`, `internal/httpauth`, `internal/logline`,
-`internal/ootle`, `internal/safeurl` and `internal/walletconn`, and some of the tests in
-the other packages. The database-backed tests in `cmd/gateway`, `internal/admin`,
+`internal/safeurl` and `internal/walletconn`, and some of the tests in the other
+packages. The database-backed tests in `cmd/gateway`, `internal/admin`,
 `internal/db`, `internal/eventwatcher`, `internal/invoice` and `internal/webhook` have
 not. A passing run without the variable therefore says very little. Without `-v` the
 skipped tests are not shown at all.
@@ -366,7 +368,7 @@ gets a gateway, a wallet and a database of their own. Do not add anything that p
 several merchants' funds, wallets or records into one process or one database. For
 example, do not add tenant or merchant identifiers to the schema or the API.
 
-### Wallet gRPC calls go through go-tari-lib
+### Wallet calls go through the Jagtech libraries
 
 The gateway talks to the layer-1 wallet (`minotari_console_wallet`) only through the
 `walletGRPC` package of [go-tari-lib](https://github.com/Jagtech-Services/go-tari-lib).
@@ -395,8 +397,13 @@ that list, the startup check in `cmd/gateway/wallet_access.go` and the lists in
 `README.md` and `docs/DEPLOYMENT.md` changed with it, and it must never be a method that
 spends.
 
-The Ootle wallet daemon is a separate case. It speaks JSON-RPC, not gRPC, and its small
-read-only client lives in this repository in `internal/ootle`.
+The Ootle wallet daemon (`tari_ootle_walletd`) speaks JSON-RPC, not gRPC. The gateway
+talks to it only through go-tari-grpc-lib's `ootle/walletd` package: the one
+`walletd.Client` that `newOotleClient` in `cmd/gateway/ootle.go` builds with
+`walletd.New`. Do not write JSON-RPC calls to the daemon in this repository. If the
+method you need is missing from the library, stop and raise it there first. The gateway
+uses read methods only. A method that submits a transaction would need its unknown
+outcomes handled (`ootle.ErrAmbiguousSubmit`) and an operator's decision first.
 
 ### Settings come from configuration
 
