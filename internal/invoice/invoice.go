@@ -892,6 +892,32 @@ func (s *Store) TransactionStatus(ctx context.Context, invoiceID uuid.UUID, txID
 	return status, nil
 }
 
+// LedgerRow is what the ledger (invoice_transactions) holds for one transaction of
+// an invoice: the gateway's status for it (StatusSeen, StatusConfirmed or
+// StatusRejected) and the wallet's status text recorded beside it.
+type LedgerRow struct {
+	Status       string
+	WalletStatus string
+}
+
+// LedgerRowTx returns the ledger row of transaction txID of invoiceID, read inside
+// tx, or nil if the ledger has none. Only a missing row gives nil: any other
+// failure is an error, so a caller deciding what to record for a transaction from
+// its row never takes a read that failed for a transaction the ledger has not seen.
+// Callers must hold the invoice's row lock in tx (GetByPaymentIDForUpdateTx), so
+// the row cannot change before they record what they decide.
+func (s *Store) LedgerRowTx(ctx context.Context, tx pgx.Tx, invoiceID uuid.UUID, txID string) (*LedgerRow, error) {
+	var row LedgerRow
+	err := tx.QueryRow(ctx, `SELECT status, wallet_status FROM invoice_transactions WHERE invoice_id = $1 AND tx_id = $2`, invoiceID, txID).Scan(&row.Status, &row.WalletStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("invoice: read ledger row: %w", err)
+	}
+	return &row, nil
+}
+
 // KnownPaymentIDs reports which of paymentIDs are the payment ID of an invoice in
 // this database, on either chain, in one query: the Ootle poller asks it for a
 // batch of listed outputs at a time, so that an output whose payment ID matches no

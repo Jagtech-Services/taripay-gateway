@@ -53,6 +53,34 @@ func newOotleWallet(client ootleWalletClient, network, accountName, resourceAddr
 	return &ootleWallet{client: client, network: network, accountName: accountName, resourceAddress: resourceAddress}
 }
 
+// newOotleClient builds the client for the Ootle wallet daemon at
+// cfg.OotleWalletdURL, sending cfg.OotleWalletdAPIKey as its key (with none, the
+// client asks the daemon for a token before each call). main builds the gateway's
+// client with it, so that a test can build the same client from a configuration
+// and point it at a stand-in daemon. ootle.NewClient accepts any URL (config.Load
+// has checked it), so the error is always nil.
+func newOotleClient(cfg *config.Config) (*ootle.Client, error) {
+	return ootle.NewClient(cfg.OotleWalletdURL, cfg.OotleWalletdAPIKey), nil
+}
+
+// newOotleWalletFromConfig binds client to the account and resource cfg configures,
+// on cfg's network (newOotleWallet), and checks the account against the open
+// invoices store lists (withOpenInvoices). startOotle builds the gateway's Ootle
+// wallet with it, so that a test can build the same wallet from a configuration.
+// newOotleWallet takes the resource as config.Load wrote it (checked, and in the
+// form the daemon lists resources in), so the error is always nil.
+func newOotleWalletFromConfig(cfg *config.Config, client ootleWalletClient, store *invoice.Store) (*ootleWallet, error) {
+	return newOotleWallet(client, cfg.Network, cfg.OotleAccount, cfg.OotleResourceAddress).withOpenInvoices(store.ListNonTerminal), nil
+}
+
+// newPoller builds the poller startOotle runs: it records the outputs the wallet
+// lists (pollOutputs) against watcher's invoices and counts only those in the
+// wallet's resource. It sets watcher's list lag to listLag
+// (eventwatcher.Watcher.WithOotleListLag).
+func (o *ootleWallet) newPoller(watcher *eventwatcher.Watcher, listLag time.Duration) *eventwatcher.OotlePoller {
+	return watcher.WithOotleListLag(listLag).NewOotlePoller(o.pollOutputs).WithResource(o.resourceAddress)
+}
+
 // withOpenInvoices makes the account lookup check the open Ootle invoices listed by
 // list (see account).
 func (o *ootleWallet) withOpenInvoices(list func(ctx context.Context) ([]*invoice.Invoice, error)) *ootleWallet {
@@ -380,7 +408,10 @@ func warnIfOotleAuthIsOpen(ctx context.Context, prober ootleAuthProber) {
 // issue Ootle invoices only while polls are completing, and returns the check GET
 // /health reports as ootle_connected.
 func startOotle(ctx context.Context, client ootleWalletClient, cfg *config.Config, pollInterval, listLag time.Duration, store *invoice.Store, watcher *eventwatcher.Watcher) (ootleHealthFunc, error) {
-	wallet := newOotleWallet(client, cfg.Network, cfg.OotleAccount, cfg.OotleResourceAddress).withOpenInvoices(store.ListNonTerminal)
+	wallet, err := newOotleWalletFromConfig(cfg, client, store)
+	if err != nil {
+		return nil, err
+	}
 	checkCtx, cancel := context.WithTimeout(ctx, ootleCallTimeout)
 	acct, err := wallet.account(checkCtx)
 	cancel()
@@ -401,7 +432,7 @@ func startOotle(ctx context.Context, client ootleWalletClient, cfg *config.Confi
 	}
 
 	store.WithOotleResource(cfg.OotleResourceAddress)
-	poller := watcher.WithOotleListLag(listLag).NewOotlePoller(wallet.pollOutputs).WithResource(cfg.OotleResourceAddress)
+	poller := wallet.newPoller(watcher, listLag)
 	go runOotlePollLoop(ctx, poller.Poll, pollInterval)
 	health := ootlePollHealth(watcher, pollInterval, time.Now)
 	store.WithChainResolver(invoice.ChainOotle, guardOotleResolver(health, wallet.invoiceAddress))

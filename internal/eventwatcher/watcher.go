@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -193,6 +194,16 @@ func mapStatus(status string) string {
 // records and reports confirmed money that arrives on one.
 func isTerminalStatus(status string) bool {
 	return invoice.TerminalStatuses[status]
+}
+
+// isLedgerStatus reports whether status is one the ledger records a transaction in:
+// invoice.StatusSeen, StatusConfirmed or StatusRejected.
+func isLedgerStatus(status string) bool {
+	switch status {
+	case invoice.StatusSeen, invoice.StatusConfirmed, invoice.StatusRejected:
+		return true
+	}
+	return false
 }
 
 // Run opens the wallet's transaction-event stream and processes events until the
@@ -482,9 +493,44 @@ var errHeldForWallet = errors.New("eventwatcher: invoice is waiting for a wallet
 // for the wallet) is an undated layer-1 transaction on an open invoice past its
 // expires_at: it returns errHeldForWallet.
 func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, txID, txStatus, status string, amount uint64, observedAt time.Time) ([]*webhook.Delivery, error) {
+	deliveries, _, err := w.applyDecided(ctx, chain, paymentID, txID, amount, observedAt, ledgerDecision{txStatus: txStatus, walletStatus: status}, nil)
+	return deliveries, err
+}
+
+// ledgerDecision is what applyDecided records for one transaction.
+type ledgerDecision struct {
+	// skip leaves the ledger as it is: nothing is recorded or held for the
+	// transaction, nothing else changes, and applyDecided succeeds.
+	skip bool
+	// txStatus is the ledger status recorded for the transaction (confirmed, seen
+	// or rejected), and walletStatus the wallet's status text recorded beside it.
+	txStatus     string
+	walletStatus string
+}
+
+// decideFunc decides what applyDecided records for a transaction, once inv, the
+// invoice it pays, is locked: row is the transaction's ledger row, nil when the
+// ledger has none (invoice.Store.LedgerRowTx). It must not change inv.
+type decideFunc func(inv *invoice.Invoice, row *invoice.LedgerRow) ledgerDecision
+
+// applyDecided is applyChainTransaction with what is recorded for the transaction
+// decided under the invoice's row lock, so that a chain can decide each
+// transaction against what the ledger already holds for it. With decide nil it
+// records given and reads no ledger row: that is applyChainTransaction, which
+// records the status the wallet reports. Otherwise decide decides, after the
+// invoice is locked and found to be on chain. A failure to read the transaction's
+// ledger row fails the call, and so does a decision that names no ledger status
+// (invoice_transactions.status has no CHECK constraint, so the ledger would take
+// any text), both with nothing recorded. A decision to skip returns before
+// anything is recorded or held, and leaves the ledger as it was. Whatever is
+// decided then goes through the same ledger and lifecycle rules (recordDecidedTx).
+//
+// It returns the decision it applied, or the zero ledgerDecision when it decided
+// nothing: the payment ID matches no invoice, or the invoice is on another chain.
+func (w *Watcher) applyDecided(ctx context.Context, chain, paymentID, txID string, amount uint64, observedAt time.Time, given ledgerDecision, decide decideFunc) ([]*webhook.Delivery, ledgerDecision, error) {
 	tx, err := w.invoiceStore.Pool().Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("begin tx: %w", err)
+		return nil, ledgerDecision{}, fmt.Errorf("begin tx: %w", err)
 	}
 	// Rollback after a successful Commit is a harmless no-op (pgx.ErrTxClosed).
 	defer func() { _ = tx.Rollback(ctx) }()
@@ -495,15 +541,39 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 			// Not for an invoice in this database. Logged once per payment ID
 			// per run, together with the others the pass met, not on a line
 			// per payment (unknown.go).
-			w.unknown.note(chain, paymentID, txID, amount)
-			return nil, nil
+			w.unknown.note(chain, paymentID, txID, strconv.FormatUint(amount, 10))
+			return nil, ledgerDecision{}, nil
 		}
-		return nil, fmt.Errorf("lookup invoice: %w", err)
+		return nil, ledgerDecision{}, fmt.Errorf("lookup invoice: %w", err)
 	}
 	if inv.Chain != chain {
 		log.Printf("eventwatcher: WRONG CHAIN: a payment on chain %q (tx_id=%s, amount=%d) quotes payment_id %q, which belongs to invoice %s on chain %q — not counted", chain, txID, amount, paymentID, inv.ID, inv.Chain)
-		return nil, nil
+		return nil, ledgerDecision{}, nil
 	}
+	decision := given
+	if decide != nil {
+		row, err := w.invoiceStore.LedgerRowTx(ctx, tx, inv.ID, txID)
+		if err != nil {
+			return nil, ledgerDecision{}, fmt.Errorf("ledger row for invoice %s: %w", inv.ID, err)
+		}
+		decision = decide(inv, row)
+		if !decision.skip && !isLedgerStatus(decision.txStatus) {
+			return nil, ledgerDecision{}, fmt.Errorf("invoice %s: no ledger status decided for tx_id=%s (got %q)", inv.ID, txID, decision.txStatus)
+		}
+	}
+	if decision.skip {
+		return nil, decision, nil
+	}
+	deliveries, err := w.recordDecidedTx(ctx, tx, inv, chain, paymentID, txID, decision.txStatus, decision.walletStatus, amount, observedAt)
+	return deliveries, decision, err
+}
+
+// recordDecidedTx is the rest of applyDecided, in its database transaction tx with
+// inv, the invoice paymentID belongs to, locked and on chain: it records the
+// transaction as txStatus, with the wallet's status text beside it, and applies
+// the lifecycle rules (see applyTransaction), committing tx unless it fails or the
+// transaction is held (errHeldForWallet).
+func (w *Watcher) recordDecidedTx(ctx context.Context, tx pgx.Tx, inv *invoice.Invoice, chain, paymentID, txID, txStatus, status string, amount uint64, observedAt time.Time) ([]*webhook.Delivery, error) {
 	if observedAt.IsZero() && chain == invoice.ChainL1 && w.gate.enabled && !isTerminalStatus(inv.Status) && time.Now().After(inv.ExpiresAt) {
 		// Dated now, this transaction would be late for good, whether or not
 		// expiry is holding the invoice (it may be open for the settle grace),

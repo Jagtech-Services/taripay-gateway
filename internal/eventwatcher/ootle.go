@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 
@@ -398,7 +399,7 @@ func (s *outputSieve) flush() {
 			s.kept = append(s.kept, o)
 			continue
 		}
-		s.p.watcher.unknown.note(invoice.ChainOotle, paymentID, o.ID, o.Value)
+		s.p.watcher.unknown.note(invoice.ChainOotle, paymentID, o.ID, strconv.FormatUint(o.Value, 10))
 		s.p.applied[o.ID] = outputState(o, o.CreditProblem(s.p.resource))
 		delete(s.p.heldBack, o.ID)
 	}

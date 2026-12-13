@@ -26,10 +26,10 @@ func TestUnknownPayments_EveryIDNamedOncePerRun(t *testing.T) {
 	ids := make([]string, 12)
 	for i := range ids {
 		ids[i] = fmt.Sprintf("00000000-0000-4000-8000-%012d", i)
-		u.note(invoice.ChainL1, ids[i], fmt.Sprint(100+i), uint64(1000+i))
+		u.note(invoice.ChainL1, ids[i], fmt.Sprint(100+i), fmt.Sprint(1000+i))
 	}
-	u.note(invoice.ChainL1, ids[0], "999", 5) // a second payment to the same ID
-	u.note(invoice.ChainOotle, "00000000-0000-4000-8000-ffffffffffff", "utxo-1", 7)
+	u.note(invoice.ChainL1, ids[0], "999", "5") // a second payment to the same ID
+	u.note(invoice.ChainOotle, "00000000-0000-4000-8000-ffffffffffff", "utxo-1", "7")
 	u.flush(invoice.ChainL1)
 
 	lines := logLinesOf(logged.String())
@@ -69,7 +69,7 @@ func TestUnknownPayments_EveryIDNamedOncePerRun(t *testing.T) {
 
 	// Seen again: nothing new to log.
 	for _, id := range ids {
-		u.note(invoice.ChainL1, id, "1", 1)
+		u.note(invoice.ChainL1, id, "1", "1")
 	}
 	u.flush(invoice.ChainL1)
 	if n := len(logLinesOf(logged.String())); n != 3 {
@@ -95,7 +95,7 @@ func TestUnknownPayments_DefaultBoundFitsOnOneLine(t *testing.T) {
 	logged := captureLog(t)
 	var u unknownPayments
 	for i := 0; i < unknownPaymentsPerLine; i++ {
-		u.note(invoice.ChainL1, fmt.Sprintf("00000000-0000-4000-8000-%012d", i), fmt.Sprint(i), 1)
+		u.note(invoice.ChainL1, fmt.Sprintf("00000000-0000-4000-8000-%012d", i), fmt.Sprint(i), "1")
 	}
 	u.flush(invoice.ChainL1)
 	lines := logLinesOf(logged.String())
@@ -110,15 +110,15 @@ func TestUnknownPayments_RemembersABoundedNumber(t *testing.T) {
 	logged := captureLog(t)
 	u := unknownPayments{max: 3}
 	for _, id := range []string{"a", "b", "c", "d"} {
-		u.note(invoice.ChainL1, id, "1", 1)
+		u.note(invoice.ChainL1, id, "1", "1")
 	}
 	u.flush(invoice.ChainL1)
 	if len(u.logged) != 3 || len(u.ring) != 3 {
 		t.Fatalf("remembers %d IDs in a ring of %d, want 3 and 3", len(u.logged), len(u.ring))
 	}
-	u.note(invoice.ChainL1, "d", "1", 1) // still remembered
-	u.note(invoice.ChainL1, "a", "1", 1) // forgotten: logged again, forgetting b
-	u.note(invoice.ChainL1, "b", "1", 1) // forgotten too, forgetting c
+	u.note(invoice.ChainL1, "d", "1", "1") // still remembered
+	u.note(invoice.ChainL1, "a", "1", "1") // forgotten: logged again, forgetting b
+	u.note(invoice.ChainL1, "b", "1", "1") // forgotten too, forgetting c
 	u.flush(invoice.ChainL1)
 	lines := logLinesOf(logged.String())
 	if len(lines) != 2 || !strings.Contains(lines[1], "2 payment ID(s)") || !strings.Contains(lines[1], "payment_id=a ") || !strings.Contains(lines[1], "payment_id=b ") {
@@ -337,12 +337,12 @@ func TestUnknownPayments_PassNamesABoundedNumber(t *testing.T) {
 	ids := make([]string, 25)
 	for i := range ids {
 		ids[i] = fmt.Sprintf("00000000-0000-4000-8000-%012d", i)
-		u.note(invoice.ChainOotle, ids[i], fmt.Sprintf("utxo-%d", i), 1)
+		u.note(invoice.ChainOotle, ids[i], fmt.Sprintf("utxo-%d", i), "1")
 	}
 	if n := len(u.pending[invoice.ChainOotle]); n != 10 {
 		t.Fatalf("the pass holds %d payment IDs, want 10", n)
 	}
-	u.note(invoice.ChainL1, "00000000-0000-4000-8000-ffffffffffff", "1", 1) // another chain's pass has its own bound
+	u.note(invoice.ChainL1, "00000000-0000-4000-8000-ffffffffffff", "1", "1") // another chain's pass has its own bound
 	u.flush(invoice.ChainOotle)
 
 	lines := logLinesOf(logged.String())
@@ -366,7 +366,7 @@ func TestUnknownPayments_PassNamesABoundedNumber(t *testing.T) {
 	// The next pass names the next ten, and counts the five it cannot.
 	logged = captureLog(t)
 	for i, id := range ids {
-		u.note(invoice.ChainOotle, id, fmt.Sprintf("utxo-%d", i), 1)
+		u.note(invoice.ChainOotle, id, fmt.Sprintf("utxo-%d", i), "1")
 	}
 	u.flush(invoice.ChainOotle)
 	for _, id := range ids[10:20] {
