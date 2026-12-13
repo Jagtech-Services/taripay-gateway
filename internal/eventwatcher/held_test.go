@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/walletd"
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 	"github.com/Jagtech-Services/taripay-gateway/internal/webhook"
 )
 
@@ -142,7 +142,7 @@ func TestOotlePoll_HeldOutputIsRecordedWithInvoiceExpired(t *testing.T) {
 	w.WithExpiryGate(nil, 0, 0, 0)
 	inv := ootleInvoice(t, store, "order-ootle-held-expired", 1000)
 	makeOverdue(t, store, inv)
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-late", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)}}
 	p := w.NewOotlePoller(wallet.list)
 
 	mustPoll(t, p, 0) // held, and the poll releases the invoice
@@ -329,7 +329,7 @@ func TestCancel_PaymentSentJustBeforeACancelIsReportedLate(t *testing.T) {
 		if replacement.ID == inv.ID {
 			t.Fatal("no replacement invoice was created")
 		}
-		wallet.outputs = []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}
+		wallet.outputs = []walletd.UTXO{out("utxo-1", 1000, inv.PaymentID, walletd.OutputUnspent, true)}
 		mustPoll(t, p, 1)
 		check(t, store, inv, replacement, wantWebhooks)
 	})
@@ -438,7 +438,7 @@ func TestOotlePoll_HeldLateOutputIsLoggedOnce(t *testing.T) {
 	if err := store.SetLastCountedOotlePoll(ctx, time.Now().Add(-30*time.Second)); err != nil {
 		t.Fatalf("SetLastCountedOotlePoll() error = %v", err)
 	}
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-late", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)}}
 	p := w.NewOotlePoller(wallet.list)
 	logged := captureLog(t)
 

@@ -3,6 +3,8 @@ package eventwatcher
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -12,11 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle"
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/walletd"
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 )
 
 // ootleStores is setupStores with Ootle invoices enabled (the address resolver is
@@ -43,32 +46,107 @@ func ootleInvoice(t *testing.T, s *invoice.Store, orderRef string, amount uint64
 	return inv
 }
 
-func out(id string, value uint64, tag, status string, onChain bool) ootle.Output {
-	var t []byte
-	if tag != "" {
-		t = []byte(tag)
+// testNativeTari is the native Tari resource, which Ootle invoices are paid in
+// unless the gateway is configured otherwise.
+var testNativeTari = mustResourceAddress(ootle.NativeTariResourceAddress)
+
+// testOtherResource is a resource Ootle invoices are not paid in.
+var testOtherResource = mustResourceAddress("resource_" + strings.Repeat("ab", 32))
+
+// testSpendKey is the one-time spend key of the output in go-tari-grpc-lib's golden
+// stealth_utxos.list answer (ootle/walletd/testdata/golden), and testConditionRoot
+// a condition-tree root: what a Key, Script or KeyAndScript output carries.
+var (
+	testSpendKey      = mustKey("26c6ca8d553ebf5633cad2f5becd608acb99bfade1005254aa59bc4fc372985a")
+	testConditionRoot = sha256.Sum256([]byte("a condition tree naming the payer's own key"))
+)
+
+func mustResourceAddress(s string) ootle.ResourceAddress {
+	r, err := ootle.ParseResourceAddress(s)
+	if err != nil {
+		panic(err)
 	}
-	return ootle.Output{ID: id, Value: value, Status: status, OnChain: onChain, DestinationTag: t, Auth: ootle.SpendAuthKey, Resource: ootle.NativeTariResourceAddress}
+	return r
+}
+
+func mustKey(s string) [32]byte {
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != 32 {
+		panic(fmt.Sprintf("bad key %q", s))
+	}
+	return [32]byte(b)
+}
+
+// testAuth is a spend authorization of the given kind, as the wallet daemon lists
+// it. Only ootle.SpendAuthKey leaves the output to the merchant's key alone.
+func testAuth(kind ootle.SpendAuthKind) ootle.SpendAuthorization {
+	auth := ootle.SpendAuthorization{Kind: kind}
+	switch kind {
+	case ootle.SpendAuthKey:
+		auth.SpendKey = testSpendKey
+	case ootle.SpendAuthScript:
+		auth.ConditionRoot = testConditionRoot
+	case ootle.SpendAuthKeyAndScript:
+		auth.SpendKey, auth.ConditionRoot = testSpendKey, testConditionRoot
+	}
+	return auth
+}
+
+// utxoID is the output ID of the output a test calls label.
+func utxoID(label string) walletd.UTXOID {
+	return walletd.UTXOID(sha256.Sum256([]byte(label)))
+}
+
+// txID is the ledger transaction ID of the output a test calls label: its output
+// ID as the wallet daemon writes it (64 lower-case hex digits).
+func txID(label string) string {
+	return utxoID(label).String()
+}
+
+// out is an output of native Tari that only the merchant's key can spend, as the
+// wallet daemon lists it, carrying tag (any bytes; "" for no memo) as its
+// destination tag. The output a test calls label has ID utxoID(label).
+func out(label string, value uint64, tag string, status walletd.OutputStatus, onChain bool) walletd.UTXO {
+	u := walletd.UTXO{
+		Address:   walletd.UTXOAddress{ResourceAddress: testNativeTari, ID: utxoID(label)},
+		Value:     ootle.AmountFromUint64(value),
+		Status:    status,
+		Auth:      testAuth(ootle.SpendAuthKey),
+		IsOnChain: onChain,
+	}
+	if tag != "" {
+		memo, err := ootle.NewDestinationTagMemo([]byte(tag), nil)
+		if err != nil {
+			panic(fmt.Sprintf("destination tag %q: %v", tag, err))
+		}
+		u.Memo = &memo
+	}
+	return u
 }
 
 // walletOutputs is a ListOotleOutputsFunc over a slice the test edits between
 // polls.
 type walletOutputs struct {
-	outputs []ootle.Output
+	outputs []walletd.UTXO
 	err     error
 }
 
 // list applies keep as the real list function does, so the tests also check what
-// the poller asks to keep.
-func (w *walletOutputs) list(_ context.Context, keep func(ootle.Output) bool) ([]ootle.Output, error) {
+// the poller asks to keep. Like walletd.Client.ListStealthUTXOs it hands keep a
+// pointer to its own copy of each output; it then wipes that copy, so a keep that
+// held on to the pointer would see nothing.
+func (w *walletOutputs) list(_ context.Context, keep func(*walletd.UTXO) bool) ([]walletd.UTXO, error) {
 	if w.err != nil {
 		return nil, w.err
 	}
-	var kept []ootle.Output
+	var kept []walletd.UTXO
 	for _, o := range w.outputs {
-		if keep == nil || keep(o) {
-			kept = append(kept, o)
+		u := new(walletd.UTXO)
+		*u = o
+		if keep == nil || keep(u) {
+			kept = append(kept, *u)
 		}
+		*u = walletd.UTXO{}
 	}
 	return kept, nil
 }
@@ -122,9 +200,9 @@ func mustPoll(t *testing.T, p *OotlePoller, wantApplied int) {
 func TestOotlePoll_PaymentConfirmsInvoiceOnce(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
 	inv := ootleInvoice(t, store, "order-ootle-1", 1000)
-	wallet := &walletOutputs{outputs: []ootle.Output{
-		out("utxo-untagged", 5000, "", ootle.OutputStatusUnspent, true),
-		out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true),
+	wallet := &walletOutputs{outputs: []walletd.UTXO{
+		out("utxo-untagged", 5000, "", walletd.OutputUnspent, true),
+		out("utxo-1", 1000, inv.PaymentID, walletd.OutputUnspent, true),
 	}}
 	p := w.NewOotlePoller(wallet.list)
 
@@ -137,8 +215,9 @@ func TestOotlePoll_PaymentConfirmsInvoiceOnce(t *testing.T) {
 
 	// Later polls list the same output again; nothing more happens.
 	mustPoll(t, p, 0)
-	// The merchant spends the output: still the same payment.
-	wallet.outputs[1] = out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusSpent, false)
+	// The merchant spends the output: still the same payment. (Marking an output
+	// Spent leaves its on-chain flag as it was.)
+	wallet.outputs[1] = out("utxo-1", 1000, inv.PaymentID, walletd.OutputSpent, true)
 	mustPoll(t, p, 1)
 	// A restarted gateway (fresh poller, empty cache) feeds everything through
 	// again, and the ledger still counts the output once.
@@ -153,7 +232,7 @@ func TestOotlePoll_PaymentConfirmsInvoiceOnce(t *testing.T) {
 func TestOotlePoll_PartPaymentThenTopUp(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
 	inv := ootleInvoice(t, store, "order-ootle-parts", 1000)
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-a", 400, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-a", 400, inv.PaymentID, walletd.OutputUnspent, true)}}
 	p := w.NewOotlePoller(wallet.list)
 
 	mustPoll(t, p, 1)
@@ -162,12 +241,16 @@ func TestOotlePoll_PartPaymentThenTopUp(t *testing.T) {
 	}
 
 	// The top-up is known to the wallet before it is on chain, then lands.
-	wallet.outputs = append(wallet.outputs, out("utxo-b", 700, inv.PaymentID, ootle.OutputStatusUnspent, false))
+	// (Synthetic: the wallet daemon stores the outputs it receives as on chain;
+	// LockedUnconfirmed, off chain, is how it lists an output of a transaction of
+	// its own that is still pending. The gateway treats any output that is not
+	// yet on chain the same way.)
+	wallet.outputs = append(wallet.outputs, out("utxo-b", 700, inv.PaymentID, walletd.OutputLockedUnconfirmed, false))
 	mustPoll(t, p, 1)
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusUnderpaid || got.AmountReceivedUTari != 400 {
 		t.Errorf("top-up not on chain yet: Status = %q, received = %d; want underpaid, 400", got.Status, got.AmountReceivedUTari)
 	}
-	wallet.outputs[1].OnChain = true
+	wallet.outputs[1].Status, wallet.outputs[1].IsOnChain = walletd.OutputUnspent, true
 	mustPoll(t, p, 1)
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 1100 {
 		t.Errorf("after top-up: Status = %q, received = %d; want confirmed, 1100", got.Status, got.AmountReceivedUTari)
@@ -181,7 +264,8 @@ func TestOotlePoll_SeenThenConfirmedAndInvalid(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
 	logs := captureLog(t)
 	inv := ootleInvoice(t, store, "order-ootle-seen", 1000)
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, false)}}
+	// Not on chain yet (synthetic: see TestOotlePoll_PartPaymentThenTopUp).
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-1", 1000, inv.PaymentID, walletd.OutputLockedUnconfirmed, false)}}
 	p := w.NewOotlePoller(wallet.list)
 
 	mustPoll(t, p, 1)
@@ -189,12 +273,12 @@ func TestOotlePoll_SeenThenConfirmedAndInvalid(t *testing.T) {
 		t.Fatalf("not on chain yet: Status = %q, want seen", got.Status)
 	}
 	// It never makes it: the invoice is payable again.
-	wallet.outputs[0].Status = ootle.OutputStatusInvalid
+	wallet.outputs[0].Status = walletd.OutputInvalid
 	mustPoll(t, p, 1)
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending || got.AmountReceivedUTari != 0 {
 		t.Errorf("after invalid output: Status = %q, received = %d; want pending, 0", got.Status, got.AmountReceivedUTari)
 	}
-	if row := mustLedgerRow(t, store, inv, "utxo-1"); row.Status != invoice.StatusRejected || !strings.Contains(row.WalletStatus, ", NOT COUNTED: the wallet marked it Invalid") {
+	if row := mustLedgerRow(t, store, inv, txID("utxo-1")); row.Status != invoice.StatusRejected || !strings.Contains(row.WalletStatus, ", NOT COUNTED: the wallet marked it Invalid") {
 		t.Errorf("ledger row = %+v, want rejected with the reason in its wallet status", row)
 	}
 	if text := logs.String(); strings.Count(text, "PAYMENT NOT COUNTED: invoice "+inv.ID.String()) != 1 || !strings.Contains(text, "the wallet marked it Invalid") {
@@ -207,7 +291,7 @@ func TestOotlePoll_LatePaymentIsRecordedNotConfirmed(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
 	inv := ootleInvoice(t, store, "order-ootle-late", 1000)
 	makeOverdue(t, store, inv)
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-late", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)}}
 
 	mustPoll(t, w.NewOotlePoller(wallet.list), 1)
 	got := mustInvoice(t, store, inv.ID)
@@ -229,7 +313,7 @@ func TestOotlePoll_PaymentsNeverCrossChains(t *testing.T) {
 	ootleInv := ootleInvoice(t, store, "order-ootle", 1000)
 
 	// An Ootle output tagged with the layer-1 invoice's payment ID.
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-x", 1000, l1Inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-x", 1000, l1Inv.PaymentID, walletd.OutputUnspent, true)}}
 	mustPoll(t, w.NewOotlePoller(wallet.list), 1)
 	if got := mustInvoice(t, store, l1Inv.ID); got.Status != invoice.StatusPending || got.AmountReceivedUTari != 0 {
 		t.Errorf("l1 invoice after an ootle payment: Status = %q, received = %d; want untouched", got.Status, got.AmountReceivedUTari)
@@ -258,20 +342,20 @@ func TestOotlePoll_PaymentsNeverCrossChains(t *testing.T) {
 func TestOotlePoll_IgnoresWhatIsNotAnInvoicePayment(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
 	inv := ootleInvoice(t, store, "order-ootle-ignore", 1000)
-	wallet := &walletOutputs{outputs: []ootle.Output{
-		out("utxo-untagged", 1000, "", ootle.OutputStatusUnspent, true),
-		out("utxo-unknown", 1000, "6f1c2a4e-9b7d-4c3a-8e2f-1a2b3c4d5e6f", ootle.OutputStatusUnspent, true),
-		out("utxo-not-a-uuid", 1000, "no-such-payment-id", ootle.OutputStatusUnspent, true),
-		out("utxo-zero", 0, inv.PaymentID, ootle.OutputStatusUnspent, true),
-		{ID: "utxo-binary", Value: 1000, Status: ootle.OutputStatusUnspent, OnChain: true, DestinationTag: []byte{0xff, 0xfe, 0x00}},
+	wallet := &walletOutputs{outputs: []walletd.UTXO{
+		out("utxo-untagged", 1000, "", walletd.OutputUnspent, true),
+		out("utxo-unknown", 1000, "6f1c2a4e-9b7d-4c3a-8e2f-1a2b3c4d5e6f", walletd.OutputUnspent, true),
+		out("utxo-not-a-uuid", 1000, "no-such-payment-id", walletd.OutputUnspent, true),
+		out("utxo-zero", 0, inv.PaymentID, walletd.OutputUnspent, true),
+		out("utxo-binary", 1000, "\xff\xfe\x00", walletd.OutputUnspent, true),
 		// A NUL byte is valid UTF-8 but Postgres rejects it in text: before
 		// the tag check, such an output failed (and was logged) on every pass.
-		{ID: "utxo-nul", Value: 1000, Status: ootle.OutputStatusUnspent, OnChain: true, DestinationTag: []byte{0x00}},
-		{ID: "utxo-nul-suffix", Value: 1000, Status: ootle.OutputStatusUnspent, OnChain: true, DestinationTag: []byte(inv.PaymentID + "\x00")},
+		out("utxo-nul", 1000, "\x00", walletd.OutputUnspent, true),
+		out("utxo-nul-suffix", 1000, inv.PaymentID+"\x00", walletd.OutputUnspent, true),
 		// Other spellings of the invoice's own UUID are not its payment ID.
-		out("utxo-upper", 1000, strings.ToUpper(inv.PaymentID), ootle.OutputStatusUnspent, true),
-		out("utxo-braces", 1000, "{"+inv.PaymentID+"}", ootle.OutputStatusUnspent, true),
-		out("utxo-urn", 1000, "urn:uuid:"+inv.PaymentID, ootle.OutputStatusUnspent, true),
+		out("utxo-upper", 1000, strings.ToUpper(inv.PaymentID), walletd.OutputUnspent, true),
+		out("utxo-braces", 1000, "{"+inv.PaymentID+"}", walletd.OutputUnspent, true),
+		out("utxo-urn", 1000, "urn:uuid:"+inv.PaymentID, walletd.OutputUnspent, true),
 	}}
 	p := w.NewOotlePoller(wallet.list)
 	// Only the well-formed but unknown payment ID reaches the database, in the
@@ -293,16 +377,16 @@ func TestOotlePoll_IgnoresWhatIsNotAnInvoicePayment(t *testing.T) {
 func TestOotlePoll_OutputThatCanNeverBeRecordedDoesNotBlockPolls(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		outputs func(paymentID string) []ootle.Output
+		outputs func(paymentID string) []walletd.UTXO
 	}{
-		{"value beyond BIGINT", func(paymentID string) []ootle.Output {
-			return []ootle.Output{out("utxo-huge", uint64(math.MaxInt64)+1, paymentID, ootle.OutputStatusUnspent, true)}
+		{"value beyond BIGINT", func(paymentID string) []walletd.UTXO {
+			return []walletd.UTXO{out("utxo-huge", uint64(math.MaxInt64)+1, paymentID, walletd.OutputUnspent, true)}
 		}},
-		{"total beyond BIGINT", func(paymentID string) []ootle.Output {
+		{"total beyond BIGINT", func(paymentID string) []walletd.UTXO {
 			half := uint64(math.MaxInt64)/2 + 1
-			return []ootle.Output{
-				out("utxo-half-1", half, paymentID, ootle.OutputStatusUnspent, true),
-				out("utxo-half-2", half, paymentID, ootle.OutputStatusUnspent, true),
+			return []walletd.UTXO{
+				out("utxo-half-1", half, paymentID, walletd.OutputUnspent, true),
+				out("utxo-half-2", half, paymentID, walletd.OutputUnspent, true),
 			}
 		}},
 	} {
@@ -378,15 +462,15 @@ func TestOotlePoll_RecordFailureIsNotACompletePoll(t *testing.T) {
 	// The customer's on-time payment is listed by a poll that cannot record it.
 	// The poll says so in one error naming the output (the gateway's poll loop
 	// rate-limits it), not in a log line of its own per output and poll.
-	wallet.outputs = []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}
+	wallet.outputs = []walletd.UTXO{out("utxo-1", 1000, inv.PaymentID, walletd.OutputUnspent, true)}
 	logged := captureLog(t)
 	_, err := p.Poll(ctx)
 	if err == nil {
 		t.Errorf("Poll() while the ledger is unavailable: error = nil, want an incomplete poll")
-	} else if msg := err.Error(); !strings.Contains(msg, "1 output(s) could not be recorded") || !strings.Contains(msg, "utxo-1") || !strings.Contains(msg, inv.PaymentID) {
+	} else if msg := err.Error(); !strings.Contains(msg, "1 output(s) could not be recorded") || !strings.Contains(msg, txID("utxo-1")) || !strings.Contains(msg, inv.PaymentID) {
 		t.Errorf("Poll() error = %q, want the number of outputs that failed and the first one", msg)
 	}
-	if strings.Contains(logged.String(), "utxo-1") {
+	if strings.Contains(logged.String(), txID("utxo-1")) {
 		t.Errorf("the poll logged the failed output itself:\n%s", logged.String())
 	}
 	if got := w.WalletCheckedAt(invoice.ChainOotle); !got.Equal(before) {
@@ -447,26 +531,26 @@ func TestOotlePoll_OutputTheMerchantCannotSpendDoesNotPay(t *testing.T) {
 	logBuf := captureLog(t)
 	type tc struct {
 		name string
-		edit func(o *ootle.Output)
+		edit func(o *walletd.UTXO)
 	}
 	cases := []tc{
-		{"script", func(o *ootle.Output) { o.Auth = ootle.SpendAuthScript }},
-		{"key-and-script", func(o *ootle.Output) { o.Auth = ootle.SpendAuthKeyAndScript }},
-		{"unknown-auth", func(o *ootle.Output) { o.Auth = ootle.SpendAuthUnknown }},
-		{"frozen", func(o *ootle.Output) { o.Frozen = true }},
-		{"other-resource", func(o *ootle.Output) { o.Resource = "resource_other" }},
+		{"script", func(o *walletd.UTXO) { o.Auth = testAuth(ootle.SpendAuthScript) }},
+		{"key-and-script", func(o *walletd.UTXO) { o.Auth = testAuth(ootle.SpendAuthKeyAndScript) }},
+		{"unknown-auth", func(o *walletd.UTXO) { o.Auth = testAuth(ootle.SpendAuthUnknown) }},
+		{"frozen", func(o *walletd.UTXO) { o.IsFrozen = true }},
+		{"other-resource", func(o *walletd.UTXO) { o.Address.ResourceAddress = testOtherResource }},
 	}
 	wallet := &walletOutputs{}
 	invoices := map[string]*invoice.Invoice{}
 	for _, c := range cases {
 		inv := ootleInvoice(t, store, "order-unspendable-"+c.name, 1000)
 		invoices[c.name] = inv
-		o := out("utxo-"+c.name, 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)
+		o := out("utxo-"+c.name, 1000, inv.PaymentID, walletd.OutputUnspent, true)
 		c.edit(&o)
 		wallet.outputs = append(wallet.outputs, o)
 	}
 	control := ootleInvoice(t, store, "order-unspendable-control", 1000)
-	wallet.outputs = append(wallet.outputs, out("utxo-control", 1000, control.PaymentID, ootle.OutputStatusUnspent, true))
+	wallet.outputs = append(wallet.outputs, out("utxo-control", 1000, control.PaymentID, walletd.OutputUnspent, true))
 	p := w.NewOotlePoller(wallet.list).WithResource(ootle.NativeTariResourceAddress)
 
 	mustPoll(t, p, len(cases)+1)
@@ -476,7 +560,7 @@ func TestOotlePoll_OutputTheMerchantCannotSpendDoesNotPay(t *testing.T) {
 		if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending || got.AmountReceivedUTari != 0 {
 			t.Errorf("%s: Status = %q, received = %d; want pending, 0", c.name, got.Status, got.AmountReceivedUTari)
 		}
-		if n := strings.Count(logBuf.String(), "utxo-"+c.name+" "); n != 1 {
+		if n := strings.Count(logBuf.String(), txID("utxo-"+c.name)+" "); n != 1 {
 			t.Errorf("%s: logged %d time(s) over two polls, want once: %s", c.name, n, logBuf.String())
 		}
 	}
@@ -494,11 +578,11 @@ func TestOotlePoll_OutputTheMerchantCannotSpendDoesNotPay(t *testing.T) {
 	// The payer spends the condition-tree outputs back: the wallet lists them as
 	// Spent, which is not the merchant having moved them.
 	for i := range wallet.outputs {
-		switch wallet.outputs[i].ID {
-		case "utxo-script", "utxo-key-and-script":
-			wallet.outputs[i].Status, wallet.outputs[i].OnChain = ootle.OutputStatusSpent, false
-		case "utxo-frozen":
-			wallet.outputs[i].Frozen = false
+		switch wallet.outputs[i].Address.ID {
+		case utxoID("utxo-script"), utxoID("utxo-key-and-script"):
+			wallet.outputs[i].Status = walletd.OutputSpent
+		case utxoID("utxo-frozen"):
+			wallet.outputs[i].IsFrozen = false
 		}
 	}
 	mustPoll(t, p, 3)
@@ -507,7 +591,7 @@ func TestOotlePoll_OutputTheMerchantCannotSpendDoesNotPay(t *testing.T) {
 			t.Errorf("%s after its change: Status = %q, received = %d; want pending, 0", name, got.Status, got.AmountReceivedUTari)
 		}
 	}
-	if row := mustLedgerRow(t, store, invoices["frozen"], "utxo-frozen"); row.Status != invoice.StatusRejected || !strings.Contains(row.WalletStatus, "it is frozen") {
+	if row := mustLedgerRow(t, store, invoices["frozen"], txID("utxo-frozen")); row.Status != invoice.StatusRejected || !strings.Contains(row.WalletStatus, "it is frozen") {
 		t.Errorf("unfrozen output's ledger row = %+v, want rejected, still reading frozen", row)
 	}
 	if n := strings.Count(logBuf.String(), "that the gateway refused when it first saw it"); n != 1 {
@@ -526,19 +610,19 @@ func TestOotlePoll_OutputTheMerchantCannotSpendDoesNotPay(t *testing.T) {
 func TestOotlePoll_ListKeepsOnlyWhatThePollNeeds(t *testing.T) {
 	store, w, _ := ootleStores(t)
 	inv := ootleInvoice(t, store, "order-ootle-keep", 1000)
-	listed := []ootle.Output{
-		out("utxo-untagged", 5, "", ootle.OutputStatusUnspent, true),
-		out("utxo-not-a-uuid", 5, "dust", ootle.OutputStatusUnspent, true),
-		out("utxo-zero", 0, inv.PaymentID, ootle.OutputStatusUnspent, true),
-		out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, false),
+	listed := []walletd.UTXO{
+		out("utxo-untagged", 5, "", walletd.OutputUnspent, true),
+		out("utxo-not-a-uuid", 5, "dust", walletd.OutputUnspent, true),
+		out("utxo-zero", 0, inv.PaymentID, walletd.OutputUnspent, true),
+		out("utxo-1", 1000, inv.PaymentID, walletd.OutputLockedUnconfirmed, false),
 	}
-	list := func(_ context.Context, keep func(ootle.Output) bool) ([]ootle.Output, error) {
+	list := func(_ context.Context, keep func(*walletd.UTXO) bool) ([]walletd.UTXO, error) {
 		if keep == nil {
 			t.Fatal("the poller passed no keep function")
 		}
 		for _, o := range listed {
-			if keep(o) {
-				t.Errorf("the list function was asked to hold %s", o.ID)
+			if keep(&o) {
+				t.Errorf("the list function was asked to hold %s", o.Address.ID)
 			}
 		}
 		return nil, nil
@@ -546,11 +630,11 @@ func TestOotlePoll_ListKeepsOnlyWhatThePollNeeds(t *testing.T) {
 	p := w.NewOotlePoller(list)
 
 	mustPoll(t, p, 1)
-	if len(p.applied) != 1 || p.applied["utxo-1"] == "" {
+	if len(p.applied) != 1 || p.applied[txID("utxo-1")] == "" {
 		t.Errorf("first poll took %v, want only the invoice's output", p.applied)
 	}
 	mustPoll(t, p, 0) // the output has not changed
-	listed[3] = out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)
+	listed[3] = out("utxo-1", 1000, inv.PaymentID, walletd.OutputUnspent, true)
 	mustPoll(t, p, 1)
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {
 		t.Errorf("Status = %q, want confirmed", got.Status)

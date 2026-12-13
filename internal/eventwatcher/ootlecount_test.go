@@ -6,10 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle"
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/walletd"
 	"github.com/google/uuid"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 )
 
 // mustLedgerRow is ledgerRowOf for inv, failing the test if the ledger has no row
@@ -29,27 +30,27 @@ func mustLedgerRow(t *testing.T, store *invoice.Store, inv *invoice.Invoice, txI
 func TestDecideOotle(t *testing.T) {
 	inv := &invoice.Invoice{ID: uuid.MustParse("6f1c2a4e-9b7d-4c3a-8e2f-1a2b3c4d5e6f"), OrderRef: "order-1"}
 	resource := ootle.NativeTariResourceAddress
-	output := func(status string, onChain bool, edit ...func(*ootle.Output)) ootle.Output {
+	output := func(status walletd.OutputStatus, onChain bool, edit ...func(*walletd.UTXO)) walletd.UTXO {
 		o := out("utxo-1", 1000, inv.PaymentID, status, onChain)
 		for _, e := range edit {
 			e(&o)
 		}
 		return o
 	}
-	script := func(o *ootle.Output) { o.Auth = ootle.SpendAuthScript }
-	frozen := func(o *ootle.Output) { o.Frozen = true }
+	script := func(o *walletd.UTXO) { o.Auth = testAuth(ootle.SpendAuthScript) }
+	frozen := func(o *walletd.UTXO) { o.IsFrozen = true }
 	var (
-		clean     = output(ootle.OutputStatusUnspent, true)
-		locked    = output(ootle.OutputStatusLockedForSpend, true)
-		pending   = output(ootle.OutputStatusLockedUnconfirmed, false)
-		pendingOn = output(ootle.OutputStatusLockedUnconfirmed, true)
-		offChain  = output(ootle.OutputStatusUnspent, false)
-		invalid   = output(ootle.OutputStatusInvalid, true)
-		burnt     = output(ootle.OutputStatusBurnt, true)
-		spent     = output(ootle.OutputStatusSpent, true)
-		spentPlus = output(ootle.OutputStatusSpent, true, script)
-		frozenOut = output(ootle.OutputStatusUnspent, true, frozen)
-		scriptOut = output(ootle.OutputStatusUnspent, true, script)
+		clean     = output(walletd.OutputUnspent, true)
+		locked    = output(walletd.OutputLockedForSpend, true)
+		pending   = output(walletd.OutputLockedUnconfirmed, false)
+		pendingOn = output(walletd.OutputLockedUnconfirmed, true)
+		offChain  = output(walletd.OutputUnspent, false)
+		invalid   = output(walletd.OutputInvalid, true)
+		burnt     = output(walletd.OutputBurnt, true)
+		spent     = output(walletd.OutputSpent, true)
+		spentPlus = output(walletd.OutputSpent, true, script)
+		frozenOut = output(walletd.OutputUnspent, true, frozen)
+		scriptOut = output(walletd.OutputUnspent, true, script)
 		unknown   = output("SomethingNew", true)
 		empty     = output("", true)
 		unknownSc = output("SomethingNew", true, script)
@@ -78,7 +79,7 @@ func TestDecideOotle(t *testing.T) {
 	skip := "skip"
 	for _, tc := range []struct {
 		name   string
-		o      ootle.Output
+		o      walletd.UTXO
 		row    *invoice.LedgerRow
 		want   string // the ledger status recorded, or skip
 		report string // a substring of the report, or none
@@ -158,36 +159,36 @@ func TestDecideOotle(t *testing.T) {
 // this release does not know. Spent, Invalid and Burnt are statuses it knows.
 func TestSightOotle(t *testing.T) {
 	for _, tc := range []struct {
-		status                 string
-		auth                   ootle.SpendAuth
+		status                 walletd.OutputStatus
+		auth                   ootle.SpendAuthKind
 		spentOnly, unknownOnly bool
 	}{
-		{ootle.OutputStatusUnspent, ootle.SpendAuthKey, false, false},
-		{ootle.OutputStatusLockedForSpend, ootle.SpendAuthKey, false, false},
-		{ootle.OutputStatusLockedUnconfirmed, ootle.SpendAuthKey, false, false},
-		{ootle.OutputStatusSpent, ootle.SpendAuthKey, true, false},
-		{ootle.OutputStatusInvalid, ootle.SpendAuthKey, false, false},
-		{ootle.OutputStatusBurnt, ootle.SpendAuthKey, false, false},
+		{walletd.OutputUnspent, ootle.SpendAuthKey, false, false},
+		{walletd.OutputLockedForSpend, ootle.SpendAuthKey, false, false},
+		{walletd.OutputLockedUnconfirmed, ootle.SpendAuthKey, false, false},
+		{walletd.OutputSpent, ootle.SpendAuthKey, true, false},
+		{walletd.OutputInvalid, ootle.SpendAuthKey, false, false},
+		{walletd.OutputBurnt, ootle.SpendAuthKey, false, false},
 		{"SomethingNew", ootle.SpendAuthKey, false, true},
 		{"", ootle.SpendAuthKey, false, true},
 		{"unspent", ootle.SpendAuthKey, false, true},
-		{ootle.OutputStatusSpent, ootle.SpendAuthScript, false, false},
+		{walletd.OutputSpent, ootle.SpendAuthScript, false, false},
 		{"SomethingNew", ootle.SpendAuthScript, false, false},
 	} {
 		o := out("utxo-1", 1000, "", tc.status, true)
-		o.Auth = tc.auth
+		o.Auth = testAuth(tc.auth)
 		s := sightOotle(o, ootle.NativeTariResourceAddress)
 		if s.spentOnly != tc.spentOnly || s.unknownOnly != tc.unknownOnly {
 			t.Errorf("status %q, auth %s: spentOnly = %t, unknownOnly = %t; want %t, %t", tc.status, tc.auth, s.spentOnly, s.unknownOnly, tc.spentOnly, tc.unknownOnly)
 		}
 		// The status is checked before the spend authorization, and named.
-		wantProblem := map[string]string{
-			ootle.OutputStatusSpent:   "it is Spent: ",
-			ootle.OutputStatusInvalid: "the wallet marked it Invalid: ",
-			ootle.OutputStatusBurnt:   "it is burnt: ",
-			"SomethingNew":            `its status "SomethingNew" is not one`,
-			"":                        `its status "" is not one`,
-			"unspent":                 `its status "unspent" is not one`,
+		wantProblem := map[walletd.OutputStatus]string{
+			walletd.OutputSpent:   "it is Spent: ",
+			walletd.OutputInvalid: "the wallet marked it Invalid: ",
+			walletd.OutputBurnt:   "it is burnt: ",
+			"SomethingNew":        `its status "SomethingNew" is not one`,
+			"":                    `its status "" is not one`,
+			"unspent":             `its status "unspent" is not one`,
 		}[tc.status]
 		if wantProblem == "" && tc.auth != ootle.SpendAuthKey {
 			wantProblem = "its spend authorization is "
@@ -228,14 +229,14 @@ func TestOotlePoll_PayerKeyOutputSpentBackNeverPays(t *testing.T) {
 	logs := captureLog(t)
 	first := ootleInvoice(t, store, "order-payer-key-1", 1000)
 	second := ootleInvoice(t, store, "order-payer-key-2", 1000)
-	wallet := &walletOutputs{outputs: []ootle.Output{
-		out("utxo-payer-1", 1000, first.PaymentID, ootle.OutputStatusInvalid, true),
-		out("utxo-payer-2", 1000, second.PaymentID, ootle.OutputStatusSpent, true),
+	wallet := &walletOutputs{outputs: []walletd.UTXO{
+		out("utxo-payer-1", 1000, first.PaymentID, walletd.OutputInvalid, true),
+		out("utxo-payer-2", 1000, second.PaymentID, walletd.OutputSpent, true),
 	}}
 	p := w.NewOotlePoller(wallet.list).WithResource(ootle.NativeTariResourceAddress)
 
 	mustPoll(t, p, 2)
-	wallet.outputs[0].Status = ootle.OutputStatusSpent
+	wallet.outputs[0].Status = walletd.OutputSpent
 	mustPoll(t, p, 1)
 	mustPoll(t, w.NewOotlePoller(wallet.list).WithResource(ootle.NativeTariResourceAddress), 2)
 
@@ -244,9 +245,9 @@ func TestOotlePoll_PayerKeyOutputSpentBackNeverPays(t *testing.T) {
 			t.Errorf("invoice %s: Status = %q, received = %d; want pending, 0", inv.OrderRef, got.Status, got.AmountReceivedUTari)
 		}
 	}
-	for txID, inv := range map[string]*invoice.Invoice{"utxo-payer-1": first, "utxo-payer-2": second} {
-		if row := mustLedgerRow(t, store, inv, txID); row.Status != invoice.StatusRejected || !strings.HasPrefix(row.WalletStatus, "ootle output Spent, on chain: true, NOT COUNTED: it is Spent: ") {
-			t.Errorf("%s: ledger row %+v, want rejected as Spent", txID, row)
+	for label, inv := range map[string]*invoice.Invoice{"utxo-payer-1": first, "utxo-payer-2": second} {
+		if row := mustLedgerRow(t, store, inv, txID(label)); row.Status != invoice.StatusRejected || !strings.HasPrefix(row.WalletStatus, "ootle output Spent, on chain: true, NOT COUNTED: it is Spent: ") {
+			t.Errorf("%s: ledger row %+v, want rejected as Spent", label, row)
 		}
 	}
 	text := logs.String()
@@ -264,7 +265,7 @@ func TestOotlePoll_BurntOutputNeverPays(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
 	logs := captureLog(t)
 	inv := ootleInvoice(t, store, "order-burnt", 1000)
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-burnt", 1000, inv.PaymentID, ootle.OutputStatusBurnt, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-burnt", 1000, inv.PaymentID, walletd.OutputBurnt, true)}}
 	mustPoll(t, w.NewOotlePoller(wallet.list), 1)
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending || got.AmountReceivedUTari != 0 {
 		t.Errorf("Status = %q, received = %d; want pending, 0", got.Status, got.AmountReceivedUTari)
@@ -272,7 +273,7 @@ func TestOotlePoll_BurntOutputNeverPays(t *testing.T) {
 	if !strings.Contains(logs.String(), "PAYMENT NOT COUNTED: invoice "+inv.ID.String()) || !strings.Contains(logs.String(), "because it is burnt") {
 		t.Errorf("the burnt output was not reported:\n%s", logs.String())
 	}
-	if row := mustLedgerRow(t, store, inv, "utxo-burnt"); row.Status != invoice.StatusRejected || !strings.Contains(row.WalletStatus, "NOT COUNTED: it is burnt") {
+	if row := mustLedgerRow(t, store, inv, txID("utxo-burnt")); row.Status != invoice.StatusRejected || !strings.Contains(row.WalletStatus, "NOT COUNTED: it is burnt") {
 		t.Errorf("ledger row %+v, want rejected as burnt", row)
 	}
 	wantWebhooks()
@@ -283,12 +284,12 @@ func TestOotlePoll_BurntOutputNeverPays(t *testing.T) {
 // its wallet status, and counted once the wallet lists it in a status the gateway
 // knows. Refused, it would stay refused for good, and its invoice expire unpaid.
 func TestOotlePoll_UnknownStatusIsNotCountedUntilKnown(t *testing.T) {
-	for _, status := range []string{"SomethingNew", ""} {
-		t.Run("status "+status, func(t *testing.T) {
+	for _, status := range []walletd.OutputStatus{"SomethingNew", ""} {
+		t.Run("status "+string(status), func(t *testing.T) {
 			store, w, wantWebhooks := ootleStores(t)
 			logs := captureLog(t)
 			inv := ootleInvoice(t, store, "order-unknown-status", 1000)
-			wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-new", 1000, inv.PaymentID, status, true)}}
+			wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-new", 1000, inv.PaymentID, status, true)}}
 			p := w.NewOotlePoller(wallet.list)
 
 			mustPoll(t, p, 1)
@@ -296,14 +297,14 @@ func TestOotlePoll_UnknownStatusIsNotCountedUntilKnown(t *testing.T) {
 			if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusSeen || got.AmountReceivedUTari != 0 {
 				t.Errorf("unknown status: Status = %q, received = %d; want seen, 0", got.Status, got.AmountReceivedUTari)
 			}
-			if row := mustLedgerRow(t, store, inv, "utxo-new"); row.Status != invoice.StatusSeen || !strings.Contains(row.WalletStatus, "NOT COUNTED: its status") {
+			if row := mustLedgerRow(t, store, inv, txID("utxo-new")); row.Status != invoice.StatusSeen || !strings.Contains(row.WalletStatus, "NOT COUNTED: its status") {
 				t.Errorf("ledger row %+v, want seen with the reason", row)
 			}
 			if n := strings.Count(logs.String(), "OOTLE OUTPUT NOT COUNTED YET: invoice "+inv.ID.String()); n != 1 {
 				t.Errorf("reported %d time(s), want once:\n%s", n, logs.String())
 			}
 
-			wallet.outputs[0].Status = ootle.OutputStatusUnspent
+			wallet.outputs[0].Status = walletd.OutputUnspent
 			mustPoll(t, p, 1)
 			if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 1000 {
 				t.Errorf("then Unspent: Status = %q, received = %d; want confirmed, 1000", got.Status, got.AmountReceivedUTari)
@@ -314,12 +315,12 @@ func TestOotlePoll_UnknownStatusIsNotCountedUntilKnown(t *testing.T) {
 	t.Run("then refused", func(t *testing.T) {
 		store, w, _ := ootleStores(t)
 		inv := ootleInvoice(t, store, "order-unknown-then-spent", 1000)
-		wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-new", 1000, inv.PaymentID, "SomethingNew", true)}}
+		wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-new", 1000, inv.PaymentID, "SomethingNew", true)}}
 		p := w.NewOotlePoller(wallet.list)
 		mustPoll(t, p, 1)
-		wallet.outputs[0].Status = ootle.OutputStatusSpent
+		wallet.outputs[0].Status = walletd.OutputSpent
 		mustPoll(t, p, 1)
-		if row := mustLedgerRow(t, store, inv, "utxo-new"); row.Status != invoice.StatusRejected {
+		if row := mustLedgerRow(t, store, inv, txID("utxo-new")); row.Status != invoice.StatusRejected {
 			t.Errorf("ledger row %+v, want rejected", row)
 		}
 		if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending || got.AmountReceivedUTari != 0 {
@@ -334,17 +335,17 @@ func TestOotlePoll_MerchantMovingACountedPaymentIsSilent(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
 	logs := captureLog(t)
 	inv := ootleInvoice(t, store, "order-moved", 1000)
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-moved", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-moved", 1000, inv.PaymentID, walletd.OutputUnspent, true)}}
 	p := w.NewOotlePoller(wallet.list)
 	mustPoll(t, p, 1)
-	wallet.outputs[0].Status = ootle.OutputStatusSpent
+	wallet.outputs[0].Status = walletd.OutputSpent
 	mustPoll(t, p, 1)
 	mustPoll(t, w.NewOotlePoller(wallet.list), 1)
 
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 1000 {
 		t.Errorf("Status = %q, received = %d; want confirmed, 1000", got.Status, got.AmountReceivedUTari)
 	}
-	if row := mustLedgerRow(t, store, inv, "utxo-moved"); row.Status != invoice.StatusConfirmed || row.WalletStatus != "ootle output Unspent, on chain: true" {
+	if row := mustLedgerRow(t, store, inv, txID("utxo-moved")); row.Status != invoice.StatusConfirmed || row.WalletStatus != "ootle output Unspent, on chain: true" {
 		t.Errorf("ledger row %+v, want confirmed as it was counted", row)
 	}
 	for _, wrong := range []string{"PAYMENT COUNTED BEFORE", "NOT COUNTED", "NEEDS MANUAL REVIEW"} {
@@ -362,12 +363,12 @@ func TestOotlePoll_OutputCountedWhileSpentIsReported(t *testing.T) {
 	ctx := context.Background()
 	inv := ootleInvoice(t, store, "order-counted-spent", 1000)
 	// What a release before this rule recorded for an output first seen Spent.
-	if _, err := w.applyChainTransaction(ctx, invoice.ChainOotle, inv.PaymentID, "utxo-old", invoice.StatusConfirmed, "ootle output Spent, on chain: true", 1000, time.Time{}); err != nil {
+	if _, err := w.applyChainTransaction(ctx, invoice.ChainOotle, inv.PaymentID, txID("utxo-old"), invoice.StatusConfirmed, "ootle output Spent, on chain: true", 1000, time.Time{}); err != nil {
 		t.Fatalf("record as an older release did: %v", err)
 	}
 	wantWebhooks(EventPaymentConfirmed)
 	logs := captureLog(t)
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-old", 1000, inv.PaymentID, ootle.OutputStatusSpent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-old", 1000, inv.PaymentID, walletd.OutputSpent, true)}}
 	p := w.NewOotlePoller(wallet.list)
 	mustPoll(t, p, 1)
 	mustPoll(t, p, 0)
@@ -375,7 +376,7 @@ func TestOotlePoll_OutputCountedWhileSpentIsReported(t *testing.T) {
 	if n := strings.Count(logs.String(), "PAYMENT COUNTED BEFORE THIS CHECK: invoice "+inv.ID.String()); n != 1 {
 		t.Errorf("reported %d time(s), want once:\n%s", n, logs.String())
 	}
-	if row := mustLedgerRow(t, store, inv, "utxo-old"); row.Status != invoice.StatusConfirmed {
+	if row := mustLedgerRow(t, store, inv, txID("utxo-old")); row.Status != invoice.StatusConfirmed {
 		t.Errorf("ledger row %+v, want still confirmed", row)
 	}
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 1000 {
@@ -408,22 +409,22 @@ func heldOotleSetup(t *testing.T, orderRef string) (*invoice.Store, *Watcher, *i
 func TestOotlePoll_HeldRefusedOutputStaysRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		edit func(o *ootle.Output)
+		edit func(o *walletd.UTXO)
 	}{
-		{"invalid", func(o *ootle.Output) { o.Status = ootle.OutputStatusInvalid }},
-		{"frozen", func(o *ootle.Output) { o.Frozen = true }},
+		{"invalid", func(o *walletd.UTXO) { o.Status = walletd.OutputInvalid }},
+		{"frozen", func(o *walletd.UTXO) { o.IsFrozen = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, w, inv, wallet, p, wantWebhooks := heldOotleSetup(t, "order-held-refused-"+tc.name)
-			o := out("utxo-late", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)
+			o := out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)
 			tc.edit(&o)
-			wallet.outputs = []ootle.Output{o}
+			wallet.outputs = []walletd.UTXO{o}
 			mustPoll(t, p, 0)
-			if got := p.heldBack["utxo-late"].decision.txStatus; got != invoice.StatusRejected {
+			if got := p.heldBack[txID("utxo-late")].decision.txStatus; got != invoice.StatusRejected {
 				t.Fatalf("held as %q, want rejected", got)
 			}
 
-			wallet.outputs[0] = out("utxo-late", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)
+			wallet.outputs[0] = out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)
 			mustPoll(t, p, 0)
 			answeredFor(p, DefaultOotleListLag)
 			mustPoll(t, p, 0) // counts, and releases the invoice
@@ -432,7 +433,7 @@ func TestOotlePoll_HeldRefusedOutputStaysRefused(t *testing.T) {
 			if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 0 {
 				t.Errorf("Status = %q, received = %d; want expired, 0", got.Status, got.AmountReceivedUTari)
 			}
-			if row := mustLedgerRow(t, store, inv, "utxo-late"); row.Status != invoice.StatusRejected {
+			if row := mustLedgerRow(t, store, inv, txID("utxo-late")); row.Status != invoice.StatusRejected {
 				t.Errorf("ledger row %+v, want rejected", row)
 			}
 			wantWebhooks(EventInvoiceExpired)
@@ -452,9 +453,9 @@ func TestOotlePoll_HeldRefusedOutputStaysRefused(t *testing.T) {
 // before the invoice is decided, is still counted: it was decided when first seen.
 func TestOotlePoll_HeldCountedOutputMovedStaysCounted(t *testing.T) {
 	store, w, inv, wallet, p, wantWebhooks := heldOotleSetup(t, "order-held-moved")
-	wallet.outputs = []ootle.Output{out("utxo-late", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}
+	wallet.outputs = []walletd.UTXO{out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)}
 	mustPoll(t, p, 0)
-	wallet.outputs[0].Status = ootle.OutputStatusSpent
+	wallet.outputs[0].Status = walletd.OutputSpent
 	mustPoll(t, p, 0)
 	answeredFor(p, DefaultOotleListLag)
 	mustPoll(t, p, 0)
@@ -463,7 +464,7 @@ func TestOotlePoll_HeldCountedOutputMovedStaysCounted(t *testing.T) {
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 1000 {
 		t.Errorf("Status = %q, received = %d; want expired, 1000", got.Status, got.AmountReceivedUTari)
 	}
-	if row := mustLedgerRow(t, store, inv, "utxo-late"); row.Status != invoice.StatusConfirmed || row.WalletStatus != "ootle output Unspent, on chain: true" {
+	if row := mustLedgerRow(t, store, inv, txID("utxo-late")); row.Status != invoice.StatusConfirmed || row.WalletStatus != "ootle output Unspent, on chain: true" {
 		t.Errorf("ledger row %+v, want confirmed as first seen", row)
 	}
 	wantWebhooks(EventInvoiceExpired, EventPaymentLate)
@@ -477,29 +478,30 @@ func TestOotlePoll_HeldRefusalSurvivesAnotherPaymentClosingTheInvoice(t *testing
 	store, w, wantWebhooks := ootleStores(t)
 	w.WithSettleGrace(time.Hour)
 	inv := ootleInvoice(t, store, "order-held-refusal-closed", 1000)
-	// Seen in time, not committed yet.
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-on-time", 1000, inv.PaymentID, ootle.OutputStatusUnspent, false)}}
+	// Seen in time, not committed yet (synthetic: see
+	// TestOotlePoll_PartPaymentThenTopUp).
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-on-time", 1000, inv.PaymentID, walletd.OutputLockedUnconfirmed, false)}}
 	p := w.NewOotlePoller(wallet.list)
 	mustPoll(t, p, 1)
 	makeOverdue(t, store, inv)
 
 	// A late output, Invalid: held while the grace lasts.
-	wallet.outputs = append(wallet.outputs, out("utxo-late", 500, inv.PaymentID, ootle.OutputStatusInvalid, true))
+	wallet.outputs = append(wallet.outputs, out("utxo-late", 500, inv.PaymentID, walletd.OutputInvalid, true))
 	mustPoll(t, p, 0)
-	if got := p.heldBack["utxo-late"].decision.txStatus; got != invoice.StatusRejected {
+	if got := p.heldBack[txID("utxo-late")].decision.txStatus; got != invoice.StatusRejected {
 		t.Fatalf("held as %q, want rejected", got)
 	}
 
 	// The on-time output commits and confirms the invoice; the late one now
 	// looks clean.
-	wallet.outputs[0].OnChain = true
-	wallet.outputs[1] = out("utxo-late", 500, inv.PaymentID, ootle.OutputStatusUnspent, true)
+	wallet.outputs[0].Status, wallet.outputs[0].IsOnChain = walletd.OutputUnspent, true
+	wallet.outputs[1] = out("utxo-late", 500, inv.PaymentID, walletd.OutputUnspent, true)
 	mustPoll(t, p, 2)
 
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 1000 {
 		t.Errorf("Status = %q, received = %d; want confirmed, 1000", got.Status, got.AmountReceivedUTari)
 	}
-	if row := mustLedgerRow(t, store, inv, "utxo-late"); row.Status != invoice.StatusRejected {
+	if row := mustLedgerRow(t, store, inv, txID("utxo-late")); row.Status != invoice.StatusRejected {
 		t.Errorf("late output's ledger row %+v, want rejected", row)
 	}
 	if len(p.heldBack) != 0 {

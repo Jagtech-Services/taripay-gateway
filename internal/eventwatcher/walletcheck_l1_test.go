@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/walletd"
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 )
 
 // Tests of when the layer-1 wallet counts as checked for expiry (walletcheck.go).
@@ -418,7 +418,7 @@ func TestExpiryGate_OotlePollThatStartedBeforeTheDeadlineDoesNotCount(t *testing
 	w.WithExpiryGate(nil, margin, 0, 0)
 	inv := ootleInvoice(t, store, "order-ootle-midpoll", 1000)
 	first := true
-	p := w.NewOotlePoller(func(context.Context, func(ootle.Output) bool) ([]ootle.Output, error) {
+	p := w.NewOotlePoller(func(context.Context, func(*walletd.UTXO) bool) ([]walletd.UTXO, error) {
 		if first {
 			first = false
 			time.Sleep(5 * time.Millisecond)

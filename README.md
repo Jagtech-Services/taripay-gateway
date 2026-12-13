@@ -485,7 +485,12 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
   chain is `confirmed` at once; there is no confirmation depth.
 - Only stealth transfers that carry the tag are matched. A payment sent to the
   merchant's address without the tag (or by a wallet that drops it) arrives in the
-  wallet but is not attributed to any invoice.
+  wallet but is not attributed to any invoice. The tag travels in the output's memo. A
+  payer's wallet that puts its own address in the memo (the daemon's
+  `attach_sender_address`) carries the invoice's tag there too, and the payment is
+  matched as usual; a transfer that sets an empty `destination_tag` drops it. Either
+  way the payer chooses the tag, so it only says which invoice a payment is for, never
+  that it may be counted.
 - A payment only counts towards an invoice on its own chain.
 - Only an output the merchant's account alone can spend counts: a **key-path**
   stealth output (`pay_to` a stealth public key, the wallet daemon's default for a

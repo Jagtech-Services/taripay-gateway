@@ -798,10 +798,12 @@ and looks like this. Its shape was checked against the daemon's source code on
 - To replace a key, create a new one, put it in `.env`, run `docker compose up -d`, and
   then revoke the old one in the daemon.
 
-Without a key, the gateway asks the daemon for a read-only session by itself. That only
-works when the daemon's authentication is `none`. A daemon with `webauthn` refuses that
-request; going by the daemon's source code, the gateway's log then shows
-`wallet daemon error 500: No webauthn finish login request present in request!`.
+Without a key, the gateway asks the daemon for a read-only session by itself, once for
+each kind of call, and reuses it until shortly before it expires. That only works when
+the daemon's authentication is `none`. A daemon with `webauthn` refuses that request;
+going by the daemon's source code, the gateway's log then shows
+`walletd: accounts.get_default: anonymous auth: auth.request: daemon error 500: No webauthn finish login request present in request!`
+(`accounts.get` when `TARIPAY_OOTLE_ACCOUNT` is set).
 
 Then set these in `.env`:
 
@@ -823,8 +825,11 @@ TARIPAY_OOTLE_WALLETD_API_KEY=<the key the daemon showed you>
   never counts such an output, nor a burnt one, nor one it first sees already spent:
   it records it as `rejected` and logs `PAYMENT NOT COUNTED`, and the refusal stands
   even if the output looks clean later. See the README for the details. This rule
-  depends on the daemon reporting each output's `auth`, as the tested version does;
-  with a daemon that does not, no Ootle payment counts.
+  depends on the daemon reporting each output's `status`, `auth`, `is_burnt`,
+  `is_frozen` and `is_on_chain`, as the tested version does. An answer that leaves
+  any of them out fails the whole poll: Ootle invoices past their deadline are held
+  open, none are issued, and `GET /health` reports `ootle_connected: false`, until the
+  daemon is upgraded to a version that reports them.
 - Move money out of the receiving account only while the gateway is running and
   `GET /health` reports `ootle_connected: true`. A transfer picks the outputs it spends
   by itself, so it can spend a payment the gateway has not counted yet: one that
@@ -1667,6 +1672,38 @@ so nothing that was paid becomes unpaid. Expect, after the upgrade:
 - `PAYMENT NOT COUNTED` lines for new outputs that earlier versions would have counted:
   outputs the wallet marks `Burnt`, and outputs first seen `Spent` (see
   [Ootle outputs first seen Spent](#ootle-outputs-first-seen-spent)).
+
+### Upgrading to a version that reads the wallet daemon through go-tari-grpc-lib
+
+The gateway now talks to the Ootle wallet daemon through go-tari-grpc-lib's client
+instead of one of its own. The database and the settings are unchanged, and an output
+keeps the `tx_id` an earlier version recorded it under, so nothing is counted twice.
+What changes:
+
+- Errors from the wallet daemon calls start `walletd: <method>:` instead of
+  `ootle: <method>:`, and the daemon's own errors read `daemon error <code>: <message>`
+  instead of `wallet daemon error <code>: <message>`. Update any alert that matches the
+  old texts. The texts the troubleshooting table quotes, such as `HTTP 421`, are
+  still there.
+- Answers are read strictly. A result that comes with an HTTP status other than 200
+  is not trusted (the daemon sends every answer with 200, so something else wrote it),
+  an output that leaves out `status`, `auth`, `is_burnt`, `is_frozen` or
+  `is_on_chain` fails the whole poll, and so does an account whose address does not
+  pay the account's own component. Ootle is reported down until the daemon answers in
+  full; the tested version does.
+- An output the daemon flags `is_burnt` under another status, as rows written before
+  it had a `Burnt` status are, is refused as burnt (`PAYMENT NOT COUNTED`).
+- An output whose value does not fit in 64 bits is logged `can never be recorded and
+  is skipped` with `NEEDS MANUAL REVIEW`, like one above the ledger's limit. Earlier
+  versions failed every poll on it, which held Ootle down.
+- Without an API key, the gateway asks the daemon for a token once for each kind of
+  call and reuses it, instead of before every call. Each request opens a session the
+  daemon keeps (at most 1024, after which it ends the one closest to expiry), so polling
+  could end other sessions, such as your own sign-in.
+- At startup, an answer to the credentials check that is neither a token nor the
+  daemon's refusal, such as a proxy's error, is logged as
+  `could not check whether the Ootle wallet daemon asks for credentials`. Earlier
+  versions took it for a refusal and said nothing.
 
 ### Going back
 

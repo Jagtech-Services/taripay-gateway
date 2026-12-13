@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/walletd"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/db"
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 	"github.com/Jagtech-Services/taripay-gateway/internal/webhook"
 )
 
@@ -57,7 +57,7 @@ func TestOotlePoll_StoredStartAfterNowIsNotTrusted(t *testing.T) {
 	// deadline, a minute ago, and the daemon lists the output only now.
 	inv := ootleInvoice(t, store, "order-ootle-after-clock-fix", 1000)
 	setExpiresAt(t, store, inv, time.Now().Add(-time.Minute))
-	wallet.outputs = []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}
+	wallet.outputs = []walletd.UTXO{out("utxo-1", 1000, inv.PaymentID, walletd.OutputUnspent, true)}
 	mustPoll(t, p, 1)
 	if _, err := w.ExpireDue(ctx); err != nil {
 		t.Fatalf("ExpireDue() error = %v", err)
@@ -88,7 +88,7 @@ func TestOotlePoll_ClockSetBackDuringARunHeals(t *testing.T) {
 
 	inv := ootleInvoice(t, store, "order-ootle-clock-back", 1000)
 	setExpiresAt(t, store, inv, time.Now().Add(-time.Minute))
-	wallet.outputs = []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}
+	wallet.outputs = []walletd.UTXO{out("utxo-1", 1000, inv.PaymentID, walletd.OutputUnspent, true)}
 	mustPoll(t, p, 1) // counts, with the corrected clock
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {
 		t.Fatalf("status %q, want confirmed (dated the list lag before the poll that found it)", got.Status)
@@ -173,7 +173,7 @@ func TestOotlePoll_FirstStartAfterAnUpgradeDatesDowntimePaymentsOnTime(t *testin
 		WithOotleListLag(DefaultOotleListLag)
 	wallet := &walletOutputs{}
 	for _, name := range []string{"open", "expired", "future"} {
-		wallet.outputs = append(wallet.outputs, out("utxo-"+name, 1000, ids[name].String(), ootle.OutputStatusUnspent, true))
+		wallet.outputs = append(wallet.outputs, out("utxo-"+name, 1000, ids[name].String(), walletd.OutputUnspent, true))
 	}
 	p := w.NewOotlePoller(wallet.list)
 	mustPoll(t, p, 3) // dated as the upgrade seeded: every payment is on time
@@ -208,7 +208,7 @@ func TestOotlePoll_WithNothingStoredDatesFromTheOldestOpenOotleInvoice(t *testin
 	if at, err := store.LastCountedOotlePoll(ctx); err != nil || !at.IsZero() {
 		t.Fatalf("LastCountedOotlePoll() = %v, %v; want nothing stored", at, err)
 	}
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-1", 1000, inv.PaymentID, walletd.OutputUnspent, true)}}
 	p := w.NewOotlePoller(wallet.list)
 	logged := captureLog(t)
 	mustPoll(t, p, 1)
@@ -241,10 +241,10 @@ func TestOotlePoll_OutputIsNotDatedBeforeItsInvoice(t *testing.T) {
 	}
 	inv := ootleInvoice(t, store, "order-ootle-created-after-last-poll", 1000)
 	created := mustInvoice(t, store, inv.ID).CreatedAt
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-1", 1000, inv.PaymentID, walletd.OutputUnspent, true)}}
 	p := w.NewOotlePoller(wallet.list)
 	mustPoll(t, p, 1)
-	if got := firstSeenAt(t, store, inv, "utxo-1"); !got.Equal(created) {
+	if got := firstSeenAt(t, store, inv, txID("utxo-1")); !got.Equal(created) {
 		t.Errorf("first_seen_at = %v, want the invoice's created_at %v (the poll dated it %v)", got, created, p.lastComplete.Add(-DefaultOotleListLag))
 	}
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {

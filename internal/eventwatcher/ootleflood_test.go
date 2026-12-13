@@ -7,16 +7,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/walletd"
+
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 )
 
 // flood returns n outputs tagged with made-up payment IDs of the form invoices
 // carry, as anyone can send to the merchant's account.
-func flood(n int) []ootle.Output {
-	outputs := make([]ootle.Output, n)
+func flood(n int) []walletd.UTXO {
+	outputs := make([]walletd.UTXO, n)
 	for i := range outputs {
-		outputs[i] = out(fmt.Sprintf("dust-%06d", i), 1, fmt.Sprintf("0d8f7a0e-6f0b-4c53-9d0e-%012x", i), ootle.OutputStatusUnspent, true)
+		outputs[i] = out(fmt.Sprintf("dust-%06d", i), 1, fmt.Sprintf("0d8f7a0e-6f0b-4c53-9d0e-%012x", i), walletd.OutputUnspent, true)
 	}
 	return outputs
 }
@@ -32,7 +33,7 @@ func TestOotlePoll_FloodOfMadeUpPaymentIDsAfterARestart(t *testing.T) {
 	logs := captureLog(t)
 	inv := ootleInvoice(t, store, "order-ootle-flood", 1000)
 	const n = 50_000
-	wallet := &walletOutputs{outputs: append(flood(n), out("utxo-paid", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true))}
+	wallet := &walletOutputs{outputs: append(flood(n), out("utxo-paid", 1000, inv.PaymentID, walletd.OutputUnspent, true))}
 
 	var firstPoll string
 	for i, p := range []*OotlePoller{w.NewOotlePoller(wallet.list), w.NewOotlePoller(wallet.list)} { // the second: after a restart
@@ -79,13 +80,16 @@ func TestOutputSieve_HoldsAtMostOneBatchOfUnknownOutputs(t *testing.T) {
 	p := w.NewOotlePoller(nil)
 	s := &outputSieve{p: p, ctx: context.Background()}
 	outputs := flood(5 * ootleLookupBatch / 2)
+	paid := map[walletd.UTXOID]bool{}
 	for i, inv := range known {
 		at := (i + 1) * ootleLookupBatch * 2 / 3
-		outputs = append(outputs[:at], append([]ootle.Output{out("paid-"+inv.ID.String(), 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}, outputs[at:]...)...)
+		o := out("paid-"+inv.ID.String(), 1000, inv.PaymentID, walletd.OutputUnspent, true)
+		paid[o.Address.ID] = true
+		outputs = append(outputs[:at], append([]walletd.UTXO{o}, outputs[at:]...)...)
 	}
 	for _, o := range outputs {
-		if s.keep(o) {
-			t.Fatalf("keep(%s) = true: the list function would hold it", o.ID)
+		if s.keep(&o) {
+			t.Fatalf("keep(%s) = true: the list function would hold it", o.Address.ID)
 		}
 		if len(s.batch) >= ootleLookupBatch || len(s.kept) > len(known) {
 			t.Fatalf("the sieve holds %d unchecked and %d kept outputs", len(s.batch), len(s.kept))
@@ -96,8 +100,8 @@ func TestOutputSieve_HoldsAtMostOneBatchOfUnknownOutputs(t *testing.T) {
 		t.Fatalf("after the list: kept %d, batch %d, error %v; want %d, 0, nil", len(s.kept), len(s.batch), s.err, len(known))
 	}
 	for _, o := range s.kept {
-		if !strings.HasPrefix(o.ID, "paid-") {
-			t.Errorf("kept %s, which matches no invoice", o.ID)
+		if !paid[o.Address.ID] {
+			t.Errorf("kept %s, which matches no invoice", o.Address.ID)
 		}
 	}
 	if want := len(outputs) - len(known); len(p.applied) != want {
@@ -110,9 +114,9 @@ func TestOutputSieve_HoldsAtMostOneBatchOfUnknownOutputs(t *testing.T) {
 func TestOotlePoll_FailedPaymentIDLookupFailsThePoll(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
 	inv := ootleInvoice(t, store, "order-ootle-lookup", 1000)
-	wallet := &walletOutputs{outputs: append(flood(10), out("utxo-paid", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true))}
+	wallet := &walletOutputs{outputs: append(flood(10), out("utxo-paid", 1000, inv.PaymentID, walletd.OutputUnspent, true))}
 	var cancelPoll context.CancelFunc
-	p := w.NewOotlePoller(func(ctx context.Context, keep func(ootle.Output) bool) ([]ootle.Output, error) {
+	p := w.NewOotlePoller(func(ctx context.Context, keep func(*walletd.UTXO) bool) ([]walletd.UTXO, error) {
 		if cancelPoll != nil {
 			cancelPoll() // the database goes away while the list is read
 		}

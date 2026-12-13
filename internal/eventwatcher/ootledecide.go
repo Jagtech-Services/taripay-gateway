@@ -2,11 +2,11 @@ package eventwatcher
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/walletd"
+
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 )
 
 // ootleSighting is what one poll knows of a listed output, as decideOotle needs it.
@@ -16,10 +16,10 @@ type ootleSighting struct {
 	id, value string
 	// status is the wallet's status for the output, and onChain its is_on_chain
 	// flag.
-	status  string
+	status  walletd.OutputStatus
 	onChain bool
-	// problem says why the output must not be counted (creditProblem), "" if it
-	// may be.
+	// problem says why the output must not be counted (walletd.UTXO's
+	// CreditProblem), "" if it may be.
 	problem string
 	// spentOnly reports that the output's only problem is that the wallet lists it
 	// Spent: listed Unspent, it would be counted.
@@ -29,22 +29,22 @@ type ootleSighting struct {
 	unknownOnly bool
 }
 
-// sightOotle describes o for decideOotle. resource is the resource invoices are
+// sightOotle describes u for decideOotle. resource is the resource invoices are
 // paid in ("" skips that check).
-func sightOotle(o ootle.Output, resource string) ootleSighting {
+func sightOotle(u walletd.UTXO, resource string) ootleSighting {
 	s := ootleSighting{
-		id:      o.ID,
-		value:   strconv.FormatUint(o.Value, 10),
-		status:  o.Status,
-		onChain: o.OnChain,
-		problem: creditProblem(o, resource),
+		id:      u.Address.ID.String(),
+		value:   u.Value.String(),
+		status:  u.Status,
+		onChain: u.IsOnChain,
+		problem: u.CreditProblem(resource),
 	}
 	if s.problem != "" {
-		asUnspent := o
-		asUnspent.Status = ootle.OutputStatusUnspent
-		clean := creditProblem(asUnspent, resource) == ""
-		s.spentOnly = clean && o.Status == ootle.OutputStatusSpent
-		s.unknownOnly = clean && !listedOutputStatus(o.Status)
+		asUnspent := u
+		asUnspent.Status = walletd.OutputUnspent
+		clean := asUnspent.CreditProblem(resource) == ""
+		s.spentOnly = clean && u.Status == walletd.OutputSpent
+		s.unknownOnly = clean && !listedOutputStatus(u.Status)
 	}
 	return s
 }
@@ -60,35 +60,11 @@ func (s ootleSighting) walletStatus() string {
 	return text
 }
 
-// creditProblem says why o must not be counted as a payment to the merchant, or ""
-// if it may be: it is burnt, the wallet marked it Invalid, it is Spent, its status
-// is not one the wallet gives an output it holds as the account's own, or it fails
-// one of o.CreditProblem's checks (spend authorization, frozen, resource). The
-// checks run in that order and the first failing one is reported, in the words of
-// go-tari-grpc-lib's walletd.UTXO.CreditProblem, which the gateway uses once it
-// reads the wallet through that library.
-//
-// Burnt here is the status only: this client does not decode the is_burnt flag.
-func creditProblem(o ootle.Output, resource string) string {
-	switch o.Status {
-	case ootle.OutputStatusBurnt:
-		return "it is burnt: the resource's issuer destroyed its value"
-	case ootle.OutputStatusInvalid:
-		return "the wallet marked it Invalid: its spend key is not this account's stealth address (the payer may hold it), or a view-only account cannot rule out its conditions"
-	case ootle.OutputStatusSpent:
-		return "it is Spent: the list cannot show that this wallet spent it, as the wallet also marks Spent an output it held as Invalid once its real key holder spends it; count it only if you counted it while it was Unspent"
-	}
-	if !knownOutputStatus(o.Status) {
-		return fmt.Sprintf("its status %q is not one this package knows to be the account's own", o.Status)
-	}
-	return o.CreditProblem(resource)
-}
-
 // knownOutputStatus reports whether status is one the wallet gives an output it
 // holds as the account's own: Unspent, LockedForSpend or LockedUnconfirmed.
-func knownOutputStatus(status string) bool {
+func knownOutputStatus(status walletd.OutputStatus) bool {
 	switch status {
-	case ootle.OutputStatusUnspent, ootle.OutputStatusLockedForSpend, ootle.OutputStatusLockedUnconfirmed:
+	case walletd.OutputUnspent, walletd.OutputLockedForSpend, walletd.OutputLockedUnconfirmed:
 		return true
 	}
 	return false
@@ -98,9 +74,9 @@ func knownOutputStatus(status string) bool {
 // lists an output in (OutputStatus in tari-ootle
 // crates/wallet/sdk/src/models/confidential_output.rs): the three of an output it
 // holds as the account's own (knownOutputStatus), Spent, Invalid and Burnt.
-func listedOutputStatus(status string) bool {
+func listedOutputStatus(status walletd.OutputStatus) bool {
 	switch status {
-	case ootle.OutputStatusSpent, ootle.OutputStatusInvalid, ootle.OutputStatusBurnt:
+	case walletd.OutputSpent, walletd.OutputInvalid, walletd.OutputBurnt:
 		return true
 	}
 	return knownOutputStatus(status)
@@ -112,10 +88,12 @@ func listedOutputStatus(status string) bool {
 // moved it since. It only chooses between staying silent and a NEEDS MANUAL REVIEW
 // line; the row stays confirmed either way.
 func countedWhileHeld(walletStatus string) bool {
-	held := strings.HasPrefix(walletStatus, "ootle output "+ootle.OutputStatusUnspent+", ") ||
-		strings.HasPrefix(walletStatus, "ootle output "+ootle.OutputStatusLockedForSpend+", ") ||
-		strings.HasPrefix(walletStatus, "ootle output "+ootle.OutputStatusLockedUnconfirmed+", ")
-	return held && !strings.Contains(walletStatus, ", NOT COUNTED: ")
+	for _, status := range []walletd.OutputStatus{walletd.OutputUnspent, walletd.OutputLockedForSpend, walletd.OutputLockedUnconfirmed} {
+		if strings.HasPrefix(walletStatus, "ootle output "+string(status)+", ") {
+			return !strings.Contains(walletStatus, ", NOT COUNTED: ")
+		}
+	}
+	return false
 }
 
 // decideOotle decides what the ledger records for a listed output, s, that carries
@@ -166,7 +144,7 @@ func decideOotle(s ootleSighting, inv *invoice.Invoice, row *invoice.LedgerRow) 
 		case s.problem != "":
 			return ledgerDecision{txStatus: invoice.StatusRejected, walletStatus: walletStatus},
 				fmt.Sprintf("eventwatcher: poll ootle: PAYMENT NOT COUNTED: %s carrying its payment ID that is not counted as a payment, because %s. It is recorded as rejected and does not pay the invoice. Do not ship against it — NEEDS MANUAL REVIEW: settle with the customer outside the gateway", output, s.problem)
-		case s.onChain && (s.status == ootle.OutputStatusUnspent || s.status == ootle.OutputStatusLockedForSpend):
+		case s.onChain && (s.status == walletd.OutputUnspent || s.status == walletd.OutputLockedForSpend):
 			return ledgerDecision{txStatus: invoice.StatusConfirmed, walletStatus: walletStatus}, ""
 		default:
 			return ledgerDecision{txStatus: invoice.StatusSeen, walletStatus: walletStatus}, ""

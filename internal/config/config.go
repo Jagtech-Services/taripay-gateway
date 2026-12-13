@@ -30,7 +30,8 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle"
+
 	"github.com/Jagtech-Services/taripay-gateway/internal/safeurl"
 )
 
@@ -80,10 +81,11 @@ const DefaultPaymentSettleGraceMinutes = 60
 
 // DefaultOotleResourceAddress is the Ootle network's native Tari resource
 // (STEALTH_TARI_RESOURCE_ADDRESS in tari-ootle
-// crates/template_lib_types/src/constants.rs), whose smallest unit is the
-// microtari. It is what Ootle invoices are paid in unless
-// TARIPAY_OOTLE_RESOURCE_ADDRESS / ootle_resource_address names another resource.
-const DefaultOotleResourceAddress = "resource_0101010101010101010101010101010101010101010101010101010101010101"
+// crates/template_lib_types/src/constants.rs; go-tari-grpc-lib's
+// ootle.NativeTariResourceAddress), whose smallest unit is the microtari. It is
+// what Ootle invoices are paid in unless TARIPAY_OOTLE_RESOURCE_ADDRESS /
+// ootle_resource_address names another resource.
+const DefaultOotleResourceAddress = ootle.NativeTariResourceAddress
 
 // DefaultOotlePollSeconds is how often the gateway asks the Ootle wallet daemon
 // for received payments. 15 seconds was confirmed by the project owner (Alex) on

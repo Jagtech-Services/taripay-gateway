@@ -2,53 +2,56 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"testing"
 	"time"
+
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle"
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/walletd"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/config"
 	"github.com/Jagtech-Services/taripay-gateway/internal/eventwatcher"
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 	"github.com/Jagtech-Services/taripay-gateway/internal/webhook"
 )
 
-// namingOotleClient is a fakeOotleClient that records the account name every
-// GetAccount call asks for, and applies keep to what it lists as the real client
-// does.
-type namingOotleClient struct {
-	fakeOotleClient
-	names []string
+// testSpendKey is the one-time spend key of the output in go-tari-grpc-lib's golden
+// stealth_utxos.list answer: what an output only its key holder can spend carries.
+var testSpendKey = [32]byte{
+	0x26, 0xc6, 0xca, 0x8d, 0x55, 0x3e, 0xbf, 0x56, 0x33, 0xca, 0xd2, 0xf5, 0xbe, 0xcd, 0x60, 0x8a,
+	0xcb, 0x99, 0xbf, 0xad, 0xe1, 0x00, 0x52, 0x54, 0xaa, 0x59, 0xbc, 0x4f, 0xc3, 0x72, 0x98, 0x5a,
 }
 
-func (c *namingOotleClient) GetAccount(ctx context.Context, name string) (ootle.Account, error) {
-	c.names = append(c.names, name)
-	return c.fakeOotleClient.GetAccount(ctx, name)
-}
-
-func (c *namingOotleClient) ListOutputs(ctx context.Context, resourceAddress, accountComponentAddress string, keep func(ootle.Output) bool) ([]ootle.Output, error) {
-	listed, err := c.fakeOotleClient.ListOutputs(ctx, resourceAddress, accountComponentAddress, nil)
+// testOotleOutput is a payment to an invoice as the wallet daemon lists it: an
+// output in resource, Unspent and on chain, that only the merchant's key can
+// spend, carrying paymentID as its destination tag. The output a test calls label
+// has the ID sha256(label).
+func testOotleOutput(t testing.TB, label string, value uint64, paymentID string, resource ootle.ResourceAddress) walletd.UTXO {
+	t.Helper()
+	memo, err := ootle.NewDestinationTagMemo([]byte(paymentID), nil)
 	if err != nil {
-		return nil, err
+		t.Fatalf("memo for %q: %v", paymentID, err)
 	}
-	var kept []ootle.Output
-	for _, o := range listed {
-		if keep == nil || keep(o) {
-			kept = append(kept, o)
-		}
+	return walletd.UTXO{
+		Address:   walletd.UTXOAddress{ResourceAddress: resource, ID: walletd.UTXOID(sha256.Sum256([]byte(label)))},
+		Value:     ootle.AmountFromUint64(value),
+		Status:    walletd.OutputUnspent,
+		Memo:      &memo,
+		Auth:      ootle.SpendAuthorization{Kind: ootle.SpendAuthKey, SpendKey: testSpendKey},
+		IsOnChain: true,
 	}
-	return kept, nil
 }
 
 // The wallet and poller startOotle builds from the configuration
 // (newOotleWalletFromConfig, newPoller): the daemon is asked for the configured
 // account by name, a poll lists the configured resource in that account's
-// component, only an output in that resource pays the invoice, and the watcher
-// gets the list lag given.
+// component, in every status, only an output in that resource pays the invoice,
+// and the watcher gets the list lag given.
 func TestNewOotleWalletFromConfig_PollsTheConfiguredAccountAndResource(t *testing.T) {
 	store, pool := newTestStore(t)
 	watcher := eventwatcher.NewWatcher(store, webhook.NewStore(pool), nil, "", nil)
 	ctx := context.Background()
-	client := &namingOotleClient{fakeOotleClient: fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}}
+	client := &fakeOotleClient{account: testOotleAccount(t, testOotleAddress)}
 	cfg := &config.Config{Network: testOotleNetwork, OotleAccount: "payments", OotleResourceAddress: testOldOotleResource}
 
 	wallet, err := newOotleWalletFromConfig(cfg, client, store)
@@ -60,10 +63,9 @@ func TestNewOotleWalletFromConfig_PollsTheConfiguredAccountAndResource(t *testin
 	if err != nil {
 		t.Fatalf("create invoice: %v", err)
 	}
-	paid := ootle.Output{ID: "out-configured", Value: 1000, Status: ootle.OutputStatusUnspent, OnChain: true, DestinationTag: []byte(inv.PaymentID), Auth: ootle.SpendAuthKey, Resource: cfg.OotleResourceAddress}
-	other := paid
-	other.ID, other.Resource = "out-other-resource", ootle.NativeTariResourceAddress
-	client.outputs = []ootle.Output{other, paid}
+	paid := testOotleOutput(t, "out-configured", 1000, inv.PaymentID, mustOotleResource(cfg.OotleResourceAddress))
+	other := testOotleOutput(t, "out-other-resource", 1000, inv.PaymentID, testNativeTari)
+	client.outputs = []walletd.UTXO{other, paid}
 
 	const listLag = 90 * time.Second
 	poller := wallet.newPoller(watcher, listLag)
@@ -74,16 +76,16 @@ func TestNewOotleWalletFromConfig_PollsTheConfiguredAccountAndResource(t *testin
 		t.Fatalf("Poll() error = %v", err)
 	}
 
-	if len(client.names) == 0 {
+	if len(client.asked) == 0 {
 		t.Error("the daemon was never asked for the account")
 	}
-	for _, name := range client.names {
-		if name != cfg.OotleAccount {
-			t.Errorf("the daemon was asked for account %q, want %q", name, cfg.OotleAccount)
+	for _, asked := range client.asked {
+		if asked != walletd.AccountByName(cfg.OotleAccount) {
+			t.Errorf("the daemon was asked for account %+v, want the one named %q", asked, cfg.OotleAccount)
 		}
 	}
-	if client.listResource != cfg.OotleResourceAddress || client.listAccount != "component_ab" {
-		t.Errorf("outputs listed in resource %q of %q, want %q of component_ab", client.listResource, client.listAccount, cfg.OotleResourceAddress)
+	if req := client.listReq; req == nil || req.ResourceAddress.String() != cfg.OotleResourceAddress || client.listedAccount() != componentOf(t, testOotleAddress) || req.FilterByStatus != nil {
+		t.Errorf("outputs listed for %+v, want resource %s of %s in every status", req, cfg.OotleResourceAddress, componentOf(t, testOotleAddress))
 	}
 	got, err := store.GetByID(ctx, inv.ID)
 	if err != nil {
@@ -91,5 +93,28 @@ func TestNewOotleWalletFromConfig_PollsTheConfiguredAccountAndResource(t *testin
 	}
 	if got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 1000 {
 		t.Errorf("invoice: status %q, received %d; want %q, 1000 (the output in another resource does not count)", got.Status, got.AmountReceivedUTari, invoice.StatusConfirmed)
+	}
+}
+
+// An account setting that is a component address names that component, as the
+// daemon reads a bare string; an empty one means the daemon's default account.
+func TestNewOotleWallet_AccountSetting(t *testing.T) {
+	component := componentOf(t, testOotleAddress)
+	for _, tc := range []struct {
+		setting string
+		want    walletd.ComponentAddressOrName
+	}{
+		{"", walletd.ComponentAddressOrName{}},
+		{"payments", walletd.AccountByName("payments")},
+		{component, walletd.AccountByAddress(testOotleAccount(t, testOotleAddress).Account.ComponentAddress)},
+	} {
+		client := &fakeOotleClient{account: testOotleAccount(t, testOotleAddress)}
+		w := newOotleWallet(client, testOotleNetwork, tc.setting, testNativeTari)
+		if _, err := w.account(context.Background()); err != nil {
+			t.Fatalf("setting %q: account() error = %v", tc.setting, err)
+		}
+		if len(client.asked) != 1 || client.asked[0] != tc.want {
+			t.Errorf("setting %q: asked for %+v, want %+v", tc.setting, client.asked, tc.want)
+		}
 	}
 }
