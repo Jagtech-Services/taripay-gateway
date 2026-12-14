@@ -1467,11 +1467,11 @@ gateway has counted it:
 - a restart of the gateway while a late payment waited to be recorded: a payment
   that arrives after its invoice's `expires_at` while the invoice is still open (kept
   open by the settle grace, or held for a wallet check) is decided at once but only
-  recorded once the invoice has been decided (the log says it `is left for a later
-  wallet check`). If the merchant's wallet spends it before then, and the gateway
-  restarts after the spend but before the invoice has been decided, the restarted
-  gateway first sees it `Spent`, even if the transfer was made while the gateway was
-  running and connected. No `payment.late` is sent for it.
+  recorded once the invoice has been decided (the log says it
+  `is left for a later wallet check`). If the merchant's wallet spends it before then,
+  and the gateway restarts after the spend but before the invoice has been decided,
+  the restarted gateway first sees it `Spent`, even if the transfer was made while
+  the gateway was running and connected. No `payment.late` is sent for it.
 
 The output does not pay its invoice, which can expire unpaid, and the store may then
 ask the customer to pay again. For each such line:
