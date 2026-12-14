@@ -635,3 +635,180 @@ func TestOotlePoll_HeldRefusalSurvivesAnotherPaymentClosingTheInvoice(t *testing
 	}
 	wantWebhooks(EventPaymentSeen, EventPaymentConfirmed)
 }
+
+// graceOotleSetup is an Ootle invoice past its expires_at that the settle grace
+// keeps open for a payment seen on time and not committed yet (synthetic: see
+// TestOotlePoll_PartPaymentThenTopUp), with no expiry gate, so that an output
+// first seen now is held back until the grace ends.
+func graceOotleSetup(t *testing.T, orderRef string) (*invoice.Store, *Watcher, *invoice.Invoice, *walletOutputs, *OotlePoller, func(...string)) {
+	t.Helper()
+	store, w, wantWebhooks := ootleStores(t)
+	w.WithSettleGrace(time.Hour)
+	inv := ootleInvoice(t, store, orderRef, 1000)
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-on-time", 1000, inv.PaymentID, walletd.OutputLockedUnconfirmed, false)}}
+	p := w.NewOotlePoller(wallet.list)
+	mustPoll(t, p, 1)
+	makeOverdue(t, store, inv)
+	return store, w, inv, wallet, p, wantWebhooks
+}
+
+// heldClosings are the ways an invoice holding a late output back can be closed
+// by something that runs beside the poller: the expiry sweep, once the settle
+// grace ends or once a wallet check has been made, and a cancel. Each closes the
+// invoice with what is held for it (closeInvoiceTx).
+var heldClosings = []struct {
+	name   string
+	ref    string
+	setup  func(t *testing.T, orderRef string) (*invoice.Store, *Watcher, *invoice.Invoice, *walletOutputs, *OotlePoller, func(...string))
+	close  func(ctx context.Context, w *Watcher, inv *invoice.Invoice) error
+	status string
+	events []string // the webhooks queued in all, as the invoice was set up and closed
+}{
+	{
+		name:  "settle grace, then the sweep",
+		ref:   "grace-expired",
+		setup: graceOotleSetup,
+		close: func(ctx context.Context, w *Watcher, _ *invoice.Invoice) error {
+			w.WithSettleGrace(0) // the grace ends now
+			_, err := w.ExpireDue(ctx)
+			return err
+		},
+		status: invoice.StatusExpired,
+		events: []string{EventPaymentSeen, EventInvoiceExpired},
+	},
+	{
+		name:  "held for a wallet check, then the sweep",
+		ref:   "held-expired",
+		setup: heldOotleSetup,
+		close: func(ctx context.Context, w *Watcher, _ *invoice.Invoice) error {
+			now := time.Now()
+			w.noteOotlePoll(now, now, true) // the wallet check is made
+			_, err := w.ExpireDue(ctx)
+			return err
+		},
+		status: invoice.StatusExpired,
+		events: []string{EventInvoiceExpired},
+	},
+	{
+		name:  "held for a wallet check, then a cancel",
+		ref:   "held-cancelled",
+		setup: heldOotleSetup,
+		close: func(ctx context.Context, w *Watcher, inv *invoice.Invoice) error {
+			_, err := w.Cancel(ctx, inv.ID)
+			return err
+		},
+		status: invoice.StatusCancelled,
+		events: []string{EventInvoiceCancelled},
+	},
+}
+
+// A late output held back as seen, then refused (it is frozen), is recorded as
+// rejected at once. The invoice can be closed the moment that refusal commits and
+// releases the invoice's row lock: the close must not record what was held for the
+// output over the refusal. A "seen" row in its place would have the output counted
+// on the closed invoice, and reported as payment.late, once it looks clean.
+func TestOotlePoll_HeldOutputRefusedAsItsInvoiceClosesStaysRefused(t *testing.T) {
+	for _, tc := range heldClosings {
+		t.Run(tc.name, func(t *testing.T) {
+			store, w, inv, wallet, p, wantWebhooks := tc.setup(t, "order-refused-as-closed-"+tc.ref)
+			ctx := context.Background()
+			wallet.outputs = append(wallet.outputs, out("utxo-late", 1000, inv.PaymentID, walletd.OutputLockedUnconfirmed, false))
+			late := len(wallet.outputs) - 1
+			mustPoll(t, p, 0)
+			if held := w.held.list(inv.PaymentID); len(held) != 1 || held[0].txStatus != invoice.StatusSeen {
+				t.Fatalf("held = %+v, want the late output held as seen", held)
+			}
+
+			closed := false
+			w.afterCommit = func() {
+				w.afterCommit = nil
+				closed = true
+				if err := tc.close(ctx, w, inv); err != nil {
+					t.Errorf("closing the invoice right after the refusal committed: %v", err)
+				}
+			}
+			wallet.outputs[late].IsFrozen = true
+			mustPoll(t, p, 1)
+			if !closed {
+				t.Fatal("the refusal was not committed by recordDecidedTx")
+			}
+			if row := mustLedgerRow(t, store, inv, txID("utxo-late")); row.Status != invoice.StatusRejected {
+				t.Errorf("ledger row %+v once the invoice closed, want rejected: the close recorded the held output over its refusal", row)
+			}
+			if held := w.held.list(inv.PaymentID); len(held) != 0 {
+				t.Errorf("held = %+v, want nothing once the invoice closed", held)
+			}
+
+			// The output now looks clean: the refusal stands.
+			wallet.outputs[late] = out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)
+			mustPoll(t, p, 1)
+			if got := mustInvoice(t, store, inv.ID); got.Status != tc.status || got.AmountReceivedUTari != 0 {
+				t.Errorf("Status = %q, received = %d; want %s, 0", got.Status, got.AmountReceivedUTari, tc.status)
+			}
+			if row := mustLedgerRow(t, store, inv, txID("utxo-late")); row.Status != invoice.StatusRejected {
+				t.Errorf("ledger row %+v, want rejected", row)
+			}
+			wantWebhooks(tc.events...)
+		})
+	}
+}
+
+// A late output held back as seen, then refused, whose refusal cannot be recorded:
+// the insert fails, or the commit does. The poll fails and leaves the output to be
+// fed through again. The invoice can be closed before the next poll: the close must
+// not record what was held for the output in the refusal's place, and the next poll
+// must decide the output from the refusal, not from what was held before, although
+// it now looks clean.
+func TestOotlePoll_HeldOutputWhoseRefusalFailsStaysRefused(t *testing.T) {
+	failures := []struct {
+		name string
+		fail func(t *testing.T, store *invoice.Store)
+		err  string
+	}{
+		{"the insert fails", failNextLedgerInsert, "test: transient ledger failure"},
+		{"the commit fails", failNextLedgerCommit, "test: commit failed"},
+	}
+	for _, f := range failures {
+		for _, tc := range heldClosings {
+			t.Run(f.name+", "+tc.name, func(t *testing.T) {
+				store, w, inv, wallet, p, wantWebhooks := tc.setup(t, "order-refusal-failed-"+tc.ref)
+				ctx := context.Background()
+				wallet.outputs = append(wallet.outputs, out("utxo-late", 1000, inv.PaymentID, walletd.OutputLockedUnconfirmed, false))
+				late := len(wallet.outputs) - 1
+				mustPoll(t, p, 0)
+
+				f.fail(t, store)
+				wallet.outputs[late].IsFrozen = true
+				if _, err := p.Poll(ctx); err == nil || !strings.Contains(err.Error(), f.err) {
+					t.Fatalf("Poll() error = %v, want the refusal's failure (%q)", err, f.err)
+				}
+				if row := ledgerRowOf(t, store, inv.ID, txID("utxo-late")); row != nil {
+					t.Fatalf("ledger row %+v, want none: the refusal was not recorded", row)
+				}
+				if _, done := p.applied[txID("utxo-late")]; done {
+					t.Error("the output is marked done although its refusal was not recorded")
+				}
+				if held := w.held.list(inv.PaymentID); len(held) != 0 {
+					t.Errorf("held = %+v, want nothing: the refusal supersedes it", held)
+				}
+				if err := tc.close(ctx, w, inv); err != nil {
+					t.Fatalf("closing the invoice: %v", err)
+				}
+				if row := ledgerRowOf(t, store, inv.ID, txID("utxo-late")); row != nil {
+					t.Errorf("ledger row %+v once the invoice closed, want none: the close recorded what was held in the refusal's place", row)
+				}
+
+				// The output now looks clean: the next poll records the refusal.
+				wallet.outputs[late] = out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)
+				mustPoll(t, p, 1)
+				if got := mustInvoice(t, store, inv.ID); got.Status != tc.status || got.AmountReceivedUTari != 0 {
+					t.Errorf("Status = %q, received = %d; want %s, 0", got.Status, got.AmountReceivedUTari, tc.status)
+				}
+				if row := mustLedgerRow(t, store, inv, txID("utxo-late")); row.Status != invoice.StatusRejected || !strings.Contains(row.WalletStatus, "NOT COUNTED") {
+					t.Errorf("ledger row %+v, want rejected as the failed poll decided", row)
+				}
+				wantWebhooks(tc.events...)
+			})
+		}
+	}
+}

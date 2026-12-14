@@ -25,7 +25,9 @@ type heldTx struct {
 //
 // Entries are noted under the invoice's row lock, replaced when the same
 // transaction is held again, and dropped once it is recorded or its invoice
-// closes. It is only a cache: after a restart the wallet check that releases an
+// closes; dropped also, still under the lock, as soon as the transaction is
+// refused, so that no close records it in the refusal's place (recordDecidedTx).
+// It is only a cache: after a restart the wallet check that releases an
 // invoice (a Reconcile pass, or an Ootle poll) holds its late transactions again,
 // because the invoice is still held while that check runs, and so notes them
 // again before the sweep can expire it. The same holds for the late transactions

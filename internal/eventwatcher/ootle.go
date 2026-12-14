@@ -108,15 +108,17 @@ func (w *Watcher) NewOotlePoller(list ListOotleOutputsFunc) *OotlePoller {
 // been listed before that.
 //
 // decision is what the last poll decided for it (decideOotle), which nothing has
-// recorded yet: the ledger has no row for a held output. It is never a refusal:
-// recordDecidedTx records a rejected output at once, held or not, so a refusal is
-// in the ledger and survives a restart of the gateway. What is held is an output
-// decided confirmed or seen. The next poll decides against it as if it were the
-// output's ledger row, so that an output is decided when it is first seen whether
-// or not its invoice was holding it: one decided confirmed stays counted if the
-// merchant's wallet then spends it, and one decided seen is refused if it then
-// shows a problem. The watcher remembers the same decision to record it when the
-// invoice closes (Watcher.held), but it forgets it when another payment closes the
+// recorded yet: the ledger has no row for a held output. recordDecidedTx records a
+// rejected output at once, held or not, so a refusal is in the ledger and survives
+// a restart of the gateway: decision is a refusal only when a poll refused a held
+// output and could not record that (the poll fails, and a later one records the
+// refusal). Otherwise what is held is an output decided confirmed or seen. The
+// next poll decides against it as if it were the output's ledger row, so that an
+// output is decided when it is first seen whether or not its invoice was holding
+// it: one decided confirmed stays counted if the merchant's wallet then spends it,
+// and one decided seen is refused if it then shows a problem. The watcher
+// remembers the same decision to record it when the invoice closes (Watcher.held),
+// but it forgets it when the output is refused or another payment closes the
 // invoice; the poller keeps it until the output is recorded. Neither survives a
 // restart of the gateway: after one, a held output is decided again from what the
 // wallet then lists, so one decided confirmed that the merchant's wallet has spent
@@ -308,6 +310,15 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 			continue
 		}
 		if err != nil {
+			if isHeld && decision.txStatus == invoice.StatusRejected {
+				// This poll refused a held output but could not record the
+				// refusal (recordDecidedTx dropped what the watcher held for it
+				// first). The next poll decides it from the refusal, not from
+				// what was held before, which would have it counted if it
+				// looked clean by then: a refusal is never reversed.
+				held.decision = decision
+				p.heldBack[txID] = held
+			}
 			failed++
 			if firstFailure == nil {
 				firstFailure = fmt.Errorf("output %s (payment_id=%q): %w", txID, paymentID, err)

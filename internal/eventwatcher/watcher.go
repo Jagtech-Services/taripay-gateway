@@ -95,6 +95,12 @@ type Watcher struct {
 	// running on its own goroutine instead.
 	worker *webhook.Worker
 	async  bool
+
+	// afterCommit is a seam for tests, nil otherwise: recordDecidedTx calls it
+	// right after its database transaction has committed, and so released the
+	// invoice's row lock, so that a test can close the invoice in that moment,
+	// as the expiry sweep or a cancel running then would.
+	afterCommit func()
 }
 
 // NewWatcher builds a Watcher. callbackURL is the merchant's configured webhook
@@ -590,6 +596,24 @@ func (w *Watcher) recordDecidedTx(ctx context.Context, tx pgx.Tx, inv *invoice.I
 		w.held.note(paymentID, heldTx{txID: txID, txStatus: txStatus, walletStatus: status, amount: amount})
 		return nil, errHeldForWallet
 	}
+	if txStatus == invoice.StatusRejected {
+		// A refusal supersedes whatever was held for the transaction (a
+		// payment seen before, say), and from here on it is never held: it is
+		// recorded whatever the invoice's state, unless the ledger already
+		// counts the transaction. What was held is dropped now, under the
+		// invoice's row lock and before anything is written, not once the
+		// commit has succeeded as for other transactions (commit). The expiry
+		// sweep and Cancel read what is held only once they hold that lock
+		// (expireOne, cancelOne): one that closed the invoice right after this
+		// commit, or after this attempt failed, would otherwise record the
+		// stale entry in the refusal's place (closeInvoiceTx), and an Ootle
+		// output that looked clean by then would be counted from it. A
+		// refusal that is not recorded is decided again: the Ootle poller
+		// keeps it held back and does not mark the output done
+		// (OotlePoller.Poll), and the next layer-1 wallet check reads the
+		// wallet's record again.
+		w.held.forget(paymentID, txID)
+	}
 
 	total, alreadyConfirmed, err := w.invoiceStore.RecordTransactionTx(ctx, tx, inv.ID, txID, amount, txStatus, status, observedAt)
 	if err != nil {
@@ -619,9 +643,24 @@ func (w *Watcher) recordDecidedTx(ctx context.Context, tx pgx.Tx, inv *invoice.I
 	}
 	// commit commits, leaving the invoice in status final. The transaction is no
 	// longer held, and once the invoice is closed nothing is held for it.
+	//
+	// Except for a refusal's (dropped above), what was held is forgotten only
+	// once the commit has succeeded: a commit that fails leaves the invoice and
+	// what is held for it as they were, for whatever closes the invoice to
+	// record. A close can take the row lock between the commit and the forget
+	// only if the invoice stays open, and a held transaction is recorded on an
+	// open invoice only once a wallet check has dated on time a layer-1
+	// transaction that a live event left undated (a held Ootle output stays
+	// late). With the confirmation depth the gateway sets, what such an event
+	// left is seen or rejected: recorded by the close over what was just
+	// committed, it pays nothing (a confirmed row is never overwritten), and
+	// ConfirmDue and ReconcileClosed replace it from the wallet's record.
 	commit := func(final string) ([]*webhook.Delivery, error) {
 		if err := tx.Commit(ctx); err != nil {
 			return nil, fmt.Errorf("commit tx: %w", err)
+		}
+		if w.afterCommit != nil {
+			w.afterCommit()
 		}
 		w.held.forget(paymentID, txID)
 		if isTerminalStatus(final) {
@@ -651,7 +690,8 @@ func (w *Watcher) recordDecidedTx(ctx context.Context, tx pgx.Tx, inv *invoice.I
 			// restart of the gateway before the invoice was decided, an
 			// Ootle output refused when it was first seen would be decided
 			// again from what the wallet then lists, and counted if it looked
-			// clean by then. Recorded, it stays refused (decideOotle).
+			// clean by then. Recorded, it stays refused (decideOotle). What was
+			// held for it before has already been dropped (above).
 			return commit(currentStatus)
 		}
 		held := heldTx{txID: txID, txStatus: txStatus, walletStatus: status, amount: amount, observedAt: observedAt}

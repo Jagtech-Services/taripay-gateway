@@ -1101,6 +1101,38 @@ func failNextLedgerInsert(t *testing.T, store *invoice.Store) {
 	})
 }
 
+// failNextLedgerCommit makes the next commit of a database transaction that wrote
+// to the ledger fail once, after everything in it succeeded, as a database fault at
+// that moment would: a deferred constraint trigger raises at commit. The count is
+// kept in a sequence, which the failed transaction's rollback does not undo.
+func failNextLedgerCommit(t *testing.T, store *invoice.Store) {
+	t.Helper()
+	ctx := context.Background()
+	pool := store.Pool()
+	for _, q := range []string{
+		`DROP SEQUENCE IF EXISTS test_fail_commit_seq`,
+		`CREATE SEQUENCE test_fail_commit_seq`,
+		`CREATE OR REPLACE FUNCTION test_fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+		 BEGIN
+		   IF nextval('test_fail_commit_seq') = 1 THEN
+		     RAISE EXCEPTION 'test: commit failed';
+		   END IF;
+		   RETURN NULL;
+		 END $$`,
+		`CREATE CONSTRAINT TRIGGER test_fail_commit AFTER INSERT OR UPDATE ON invoice_transactions DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_fail_commit()`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = pool.Exec(ctx, `DROP TRIGGER IF EXISTS test_fail_commit ON invoice_transactions`)
+		_, _ = pool.Exec(ctx, `DROP FUNCTION IF EXISTS test_fail_commit()`)
+		_, _ = pool.Exec(ctx, `DROP SEQUENCE IF EXISTS test_fail_commit_seq`)
+	})
+}
+
 // firstSeenAt returns the ledger's first_seen_at for one of inv's transactions.
 func firstSeenAt(t *testing.T, store *invoice.Store, inv *invoice.Invoice, txID string) time.Time {
 	t.Helper()
