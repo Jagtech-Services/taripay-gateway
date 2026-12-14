@@ -864,7 +864,15 @@ ship.
   arrived while the gateway was stopped or not connected, or in the seconds since its
   last poll. The gateway then first sees that payment as spent, cannot tell that the
   merchant's own wallet spent it, and does not count it, so its invoice can expire
-  unpaid although the money arrived. After a transfer, look for such lines: see
+  unpaid although the money arrived. A restart of the gateway can do the same to a
+  late payment, even one made while the gateway was running and connected: a payment
+  that arrives after its invoice's `expires_at` while the invoice is still open (kept
+  open by the settle grace, or held for a wallet check) is only recorded once the
+  invoice has been decided (the log says it `is left for a later wallet check`). If
+  the merchant's wallet spends it before then, and the gateway restarts after the
+  spend but before the invoice has been decided, the restarted gateway first sees it
+  spent and refuses it, and no `payment.late` is sent for it. After a transfer, look
+  for such lines: see
   [Ootle outputs first seen Spent](#ootle-outputs-first-seen-spent).
 
 ### Step 5: start it and check
@@ -1411,7 +1419,7 @@ Log lines worth an alert:
 | `WRONG CHAIN` | A payment on one network quoted the payment ID of an invoice on the other. It was not counted. |
 | `possible reorg` | The wallet now reports a payment the gateway already confirmed as not confirmed. The gateway keeps it as confirmed. Check it by hand. |
 | `NEEDS MANUAL REVIEW` | A payment could not be recorded and was skipped, or an invoice was closed without one of its transactions. Check it by hand. |
-| `PAYMENT NOT COUNTED` | An Ootle output carries an invoice's payment ID but is not counted as a payment: the merchant's account cannot spend it alone (it is locked by a condition tree, so the payer may be able to spend it back; it is frozen; it is in another resource; or the daemon did not say how it may be spent), the wallet marked it `Invalid` (its spend key may be the payer's) or `Burnt`, or the gateway first saw it already `Spent` (see [Ootle outputs first seen Spent](#ootle-outputs-first-seen-spent)). It is recorded as `rejected` and does not pay the invoice. The refusal stands even if the output looks clean later: the line then says the gateway `refused when it first saw it`. Do not ship against it; settle with the customer. The gateway has no way to accept it afterwards. Logged once per output and state per run of the gateway. |
+| `PAYMENT NOT COUNTED` | An Ootle output carries an invoice's payment ID but is not counted as a payment: the merchant's account cannot spend it alone (it is locked by a condition tree, so the payer may be able to spend it back; it is frozen; it is in another resource; or the daemon did not say how it may be spent), the wallet marked it `Invalid` (its spend key may be the payer's) or `Burnt`, or the gateway first saw it already `Spent` (see [Ootle outputs first seen Spent](#ootle-outputs-first-seen-spent); that includes a late payment the gateway had decided but not recorded yet, as it waited for the invoice to be decided, if the merchant's wallet spent it and the gateway then restarted before the invoice was decided: no `payment.late` is sent for it). It is recorded as `rejected` and does not pay the invoice. The refusal stands even if the output looks clean later: the line then says the gateway `refused when it first saw it`. Do not ship against it; settle with the customer. The gateway has no way to accept it afterwards. Logged once per output and state per run of the gateway. |
 | `PAYMENT COUNTED BEFORE THIS CHECK` | An Ootle output the gateway counted as `confirmed` now fails one of the checks above in a way that is not the merchant spending it: it was frozen, burnt or invalidated after it was counted, or a release before these checks counted it although the wallet already listed it `Spent` or `Burnt`, or although the merchant's account could not spend it alone. The ledger never takes back a confirmed payment, so it stays counted and still pays its invoice; the order may have shipped against funds the merchant cannot rely on. Check the order and settle with the customer. Expect these after upgrading: see [Upgrading to a version that refuses spent, burnt and invalid Ootle outputs](#upgrading-to-a-version-that-refuses-spent-burnt-and-invalid-ootle-outputs). Logged once per output and state per run of the gateway, so after each restart. |
 | `OOTLE OUTPUT NOT COUNTED YET` | An Ootle output carries an invoice's payment ID, but the wallet lists it in a status this release does not know, probably because the wallet daemon is newer than the gateway. It is recorded as `seen`, which does not pay the invoice. It counts once the wallet lists it as `Unspent` or `LockedForSpend` on chain, and is refused if the wallet lists it as `Spent`, `Invalid` or `Burnt`. If the line keeps coming back, the gateway needs an update for that daemon. Logged once per output and state per run of the gateway. |
 | `no invoice found for` | The wallet holds payments whose payment ID has the form this gateway issues for invoices, but no invoice in this database has it (payments without such a payment ID are not logged here). Expect it after a database restore (payments to invoices created after the backup) or with a database other than the one that issued them. On Ootle, every poll goes through all of the wallet's outputs, so the first poll after a restore logs the payments to invoices the restore lost. On layer 1 the periodic wallet checks only look up the payment IDs of invoices in the database, so the line comes only from a live wallet event received while the gateway and its database are up: a payment that reached the wallet before the restart, while the gateway was stopped or while the database was down is not logged unless the wallet sends a new event for it. Each poll or live event that met such payment IDs for the first time since the gateway started logs how many, on which chain, and every one of them, each with a transaction ID (`tx_id`, layer 1) or output ID (`output`, Ootle) and amount. A line names at most 20 (a provisional limit); more take more lines, each marked with the ones it names, such as `(21-40 of 57)`. Each payment ID is logged once per run of the gateway (it remembers the last 10,000, a provisional limit), so a restart logs them again. One poll or wallet pass names at most 10,000 (the same provisional limit) and ends with a `WARNING: no invoice found for N more payment ID(s)` line counting the rest: that many is unlikely to come from a restore, and more likely someone sending the wallet dust tagged with made-up payment IDs, which pays no invoice. Check each against the store's orders; to check an order whose invoice is missing, look its payment ID up in the wallet. |
@@ -1450,7 +1458,15 @@ gateway has counted it:
   spends by itself);
 - a database restore: payments to invoices in the backup that the wallet has spent
   since the backup are first seen `Spent` by the restored gateway (see
-  [Backups](#backups)).
+  [Backups](#backups));
+- a restart of the gateway while a late payment waited to be recorded: a payment
+  that arrives after its invoice's `expires_at` while the invoice is still open (kept
+  open by the settle grace, or held for a wallet check) is decided at once but only
+  recorded once the invoice has been decided (the log says it `is left for a later
+  wallet check`). If the merchant's wallet spends it before then, and the gateway
+  restarts after the spend but before the invoice has been decided, the restarted
+  gateway first sees it `Spent`, even if the transfer was made while the gateway was
+  running and connected. No `payment.late` is sent for it.
 
 The output does not pay its invoice, which can expire unpaid, and the store may then
 ask the customer to pay again. For each such line:
@@ -1468,9 +1484,13 @@ ask the customer to pay again. For each such line:
 
 The gateway has no way to accept such an output afterwards. It stays `rejected` in the
 ledger, its invoice does not count it, and the line is logged again after each restart
-of the gateway. The way to avoid it is to move money out of the receiving account only
-while the gateway is running and connected (see
-[What payers and you should expect](#what-payers-and-you-should-expect)).
+of the gateway. Moving money out of the receiving account only while the gateway is
+running and connected avoids the first case (see
+[What payers and you should expect](#what-payers-and-you-should-expect)), but not the
+restart case. If a transfer may have spent a late payment left for a later wallet
+check, wait until the gateway has recorded it (it then logs
+`PAYMENT ON CLOSED INVOICE` with the same `tx_id`, the output) before you restart the
+gateway, or check its invoice by hand after the restart.
 
 ## Webhooks
 
