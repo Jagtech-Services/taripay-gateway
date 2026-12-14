@@ -440,8 +440,19 @@ func (s *outputSieve) flush() {
 
 // outputState is what the poller remembers of an output it has fed through the
 // ledger (OotlePoller.applied): a change in any part is fed through again.
+//
+// problem is only the first problem CreditProblem finds, so the frozen flag is
+// kept as well. Freezing or unfreezing an output listed Spent, Invalid or in a
+// status this release does not know leaves that problem as it was, but for one
+// listed Spent or in an unknown status it changes what decideOotle decides
+// (sightOotle also checks the output as if it were Unspent). Without the flag, a
+// counted payment the wallet listed Spent before it listed it frozen (a wallet
+// daemon with indexer_trust "trust" can mark a frozen output Spent first) would
+// only be reported (PAYMENT COUNTED BEFORE THIS CHECK) after a restart of the
+// gateway, and an output in an unknown status that is then frozen would stay
+// seen until then instead of being refused.
 func outputState(u walletd.UTXO, problem string) string {
-	return fmt.Sprintf("%s/%t/%s", u.Status, u.IsOnChain, problem)
+	return fmt.Sprintf("%s/%t/%t/%s", u.Status, u.IsOnChain, u.IsFrozen, problem)
 }
 
 // datedByText names the poll new outputs are dated by, for the log.

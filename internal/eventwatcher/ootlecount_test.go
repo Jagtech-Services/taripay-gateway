@@ -386,6 +386,69 @@ func TestOotlePoll_OutputCountedWhileSpentIsReported(t *testing.T) {
 	wantWebhooks(EventPaymentConfirmed)
 }
 
+// The poller feeds an output through the ledger again when it is frozen or
+// unfrozen, whatever its status. The problem CreditProblem names first does not
+// change when an output listed Spent, Invalid or in a status this release does not
+// know is frozen, but decideOotle's decision can: a counted payment listed Spent
+// is the merchant's to move, one listed Spent and frozen is reported.
+func TestOotlePoller_FreezingAnOutputIsAChange(t *testing.T) {
+	p := NewWatcher(nil, nil, nil, "", nil).NewOotlePoller(nil).WithResource(ootle.NativeTariResourceAddress)
+	const tag = "6f1c2a4e-9b7d-4c3a-8e2f-1a2b3c4d5e6f"
+	for _, status := range []walletd.OutputStatus{walletd.OutputUnspent, walletd.OutputSpent, walletd.OutputInvalid, "SomethingNew"} {
+		o := out("utxo-"+string(status), 1000, tag, status, true)
+		remember := func() {
+			p.applied[o.Address.ID.String()] = outputState(o, sightOotle(o, p.resource).problem)
+		}
+		remember()
+		if p.wanted(&o) {
+			t.Errorf("%s, as it was fed through: wanted again", status)
+		}
+		o.IsFrozen = true
+		if !p.wanted(&o) {
+			t.Errorf("%s, then frozen: not wanted, want it fed through again", status)
+		}
+		remember()
+		o.IsFrozen = false
+		if !p.wanted(&o) {
+			t.Errorf("%s, frozen, then unfrozen: not wanted, want it fed through again", status)
+		}
+	}
+}
+
+// A counted payment the wallet lists Spent and then frozen (a wallet daemon with
+// indexer_trust "trust" can mark a frozen output Spent first, and set its frozen
+// flag after) is reported once the wallet lists it frozen, in the same run of the
+// gateway, and stays counted. Listed Spent alone, it is the merchant's to move,
+// and nothing is logged.
+func TestOotlePoll_CountedPaymentFrozenAfterSpentIsReported(t *testing.T) {
+	store, w, wantWebhooks := ootleStores(t)
+	logs := captureLog(t)
+	inv := ootleInvoice(t, store, "order-spent-then-frozen", 1000)
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-spent-frozen", 1000, inv.PaymentID, walletd.OutputUnspent, true)}}
+	p := w.NewOotlePoller(wallet.list)
+	mustPoll(t, p, 1)
+	wallet.outputs[0].Status = walletd.OutputSpent
+	mustPoll(t, p, 1)
+	if strings.Contains(logs.String(), "NEEDS MANUAL REVIEW") {
+		t.Errorf("listed Spent: the log says NEEDS MANUAL REVIEW, want nothing logged:\n%s", logs.String())
+	}
+
+	wallet.outputs[0].IsFrozen = true
+	mustPoll(t, p, 1)
+	mustPoll(t, p, 0)
+
+	if n := strings.Count(logs.String(), "PAYMENT COUNTED BEFORE THIS CHECK: invoice "+inv.ID.String()); n != 1 {
+		t.Errorf("reported %d time(s), want once:\n%s", n, logs.String())
+	}
+	if row := mustLedgerRow(t, store, inv, txID("utxo-spent-frozen")); row.Status != invoice.StatusConfirmed || row.WalletStatus != "ootle output Unspent, on chain: true" {
+		t.Errorf("ledger row %+v, want confirmed as it was counted", row)
+	}
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed || got.AmountReceivedUTari != 1000 {
+		t.Errorf("Status = %q, received = %d; want confirmed, 1000", got.Status, got.AmountReceivedUTari)
+	}
+	wantWebhooks(EventPaymentConfirmed)
+}
+
 // heldOotleSetup is an overdue Ootle invoice that expiry holds for a wallet check,
 // and a poller whose polls do not count until answeredFor (right after a restart),
 // so that an output first seen now is held back poll after poll.
