@@ -760,13 +760,13 @@ and can be paid again).
   settle grace period. A payment made after the deadline
   does not close a held invoice either (nor one the settle grace period keeps open): it
   is recorded, and reported as late or as an overpayment, only once the invoice has
-  been decided. A payment the gateway refuses (a layer-1 transaction the wallet
-  reports rejected, or an Ootle output it does not count) is recorded as `rejected`
-  at once instead, which neither pays the invoice nor keeps it open. If the invoice
-  is then expired
+  been decided. If the invoice is then expired
   (or cancelled), the payment is recorded in the same step, so `invoice.expired`
   carries any confirmed amount and the closed invoice shows the payment in
-  `amount_seen_utari` or `amount_received_utari` from the moment it closes. The one-minute margin, the two-minute
+  `amount_seen_utari` or `amount_received_utari` from the moment it closes. A
+  payment the gateway refuses (a layer-1 transaction the wallet reports rejected,
+  or an Ootle output it does not count) is not held: it is recorded as `rejected`
+  at once, which neither pays the invoice nor keeps it open. The one-minute margin, the two-minute
   settle time, the 20-minute stuck limit, the 10-block catch-up allowance and the
   40-minute health limit are provisional. An invoice that is held keeps its status
   (usually `pending`; it can also be `seen` or `underpaid`) with an `expires_at` in the
