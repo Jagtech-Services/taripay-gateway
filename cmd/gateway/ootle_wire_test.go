@@ -115,7 +115,8 @@ func TestOotlePoll_ResultWithAnErrorStatusIsNotTrusted(t *testing.T) {
 // are trusted with any 2xx status and refused with any other, as
 // docs/DEPLOYMENT.md says: go-tari-grpc-lib reads a 2xx status as a success, and
 // a result with another status as an *jsonrpc.HTTPError. The daemon itself
-// answers with 200; a proxy may answer with another 2xx status, such as 203.
+// answers with 200; a proxy may answer with another 2xx status, such as 203. The
+// refusal does not name the daemon's URL, which can carry a password.
 // Needs no database.
 func TestOotleWallet_ListTrustsOnly2xx(t *testing.T) {
 	for _, tc := range []struct {
@@ -157,6 +158,9 @@ func TestOotleWallet_ListTrustsOnly2xx(t *testing.T) {
 			var httpErr *jsonrpc.HTTPError
 			if !errors.As(err, &httpErr) || httpErr.StatusCode != tc.status || !strings.Contains(err.Error(), "not trusted") {
 				t.Fatalf("pollOutputs() error = %v, want an *jsonrpc.HTTPError for HTTP %d saying the result is not trusted", err, tc.status)
+			}
+			if host := strings.TrimPrefix(daemon.srv.URL, "http://"); strings.Contains(err.Error(), daemon.srv.URL) || strings.Contains(err.Error(), host) {
+				t.Errorf("pollOutputs() error = %q, want no URL in it (the daemon is at %s)", err, daemon.srv.URL)
 			}
 			if len(outs) != 0 {
 				t.Errorf("pollOutputs() = %d output(s) with the error, want none", len(outs))
