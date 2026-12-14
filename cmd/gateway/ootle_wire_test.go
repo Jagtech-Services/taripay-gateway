@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle"
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/jsonrpc"
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/walletd"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/config"
 	"github.com/Jagtech-Services/taripay-gateway/internal/eventwatcher"
@@ -79,20 +82,87 @@ func TestOotlePoll_LegacyBurntFlagNeverPays(t *testing.T) {
 }
 
 // The daemon answers every JSON-RPC call with HTTP 200, so a result that comes
-// with another status was written by something else (a proxy, a cache): it is not
-// trusted, even when it would pay an invoice. The poll fails and nothing changes.
+// with a status outside 2xx was written by something else (a proxy, a cache): it
+// is not trusted, even when it would pay an invoice. The poll fails and nothing
+// changes. (A result with another 2xx status is read like the daemon's own: see
+// TestOotleWallet_ListTrustsOnly2xx.)
 func TestOotlePoll_ResultWithAnErrorStatusIsNotTrusted(t *testing.T) {
-	rig := newOotleWireRig(t, "tw_key")
-	inv := rig.invoice(t, "order-502", 1000)
-	rig.daemon.answer("stealth_utxos.list", ootleAnswer{
-		status: http.StatusBadGateway,
-		result: map[string]any{"utxos": []any{ootleOutputJSON(ootleOutputID("502"), "1000", inv.PaymentID)}},
-	})
+	for _, status := range []int{
+		http.StatusFound,
+		http.StatusBadRequest,
+		http.StatusNotFound,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+	} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			rig := newOotleWireRig(t, "tw_key")
+			inv := rig.invoice(t, fmt.Sprintf("order-%d", status), 1000)
+			rig.daemon.answer("stealth_utxos.list", ootleAnswer{
+				status: status,
+				result: map[string]any{"utxos": []any{ootleOutputJSON(ootleOutputID(fmt.Sprint(status)), "1000", inv.PaymentID)}},
+			})
 
-	if _, err := rig.poller.Poll(context.Background()); err == nil {
-		t.Fatal("Poll() error = nil, want the list refused")
+			if _, err := rig.poller.Poll(context.Background()); err == nil {
+				t.Fatal("Poll() error = nil, want the list refused")
+			}
+			rig.wantUnpaid(t, inv)
+		})
 	}
-	rig.wantUnpaid(t, inv)
+}
+
+// The outputs the gateway's wallet lists (pollOutputs, through the real client)
+// are trusted with any 2xx status and refused with any other, as
+// docs/DEPLOYMENT.md says: go-tari-grpc-lib reads a 2xx status as a success, and
+// a result with another status as an *jsonrpc.HTTPError. The daemon itself
+// answers with 200; a proxy may answer with another 2xx status, such as 203.
+// Needs no database.
+func TestOotleWallet_ListTrustsOnly2xx(t *testing.T) {
+	for _, tc := range []struct {
+		status  int
+		trusted bool
+	}{
+		{http.StatusOK, true},
+		{http.StatusCreated, true},
+		{http.StatusAccepted, true},
+		{http.StatusNonAuthoritativeInfo, true},
+		{http.StatusPartialContent, true},
+		{http.StatusMultipleChoices, false},
+		{http.StatusFound, false},
+		{http.StatusBadRequest, false},
+		{http.StatusNotFound, false},
+		{http.StatusInternalServerError, false},
+		{http.StatusBadGateway, false},
+		{http.StatusServiceUnavailable, false},
+	} {
+		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
+			daemon := newOotleDaemon(t, "tw_key")
+			daemon.answer("stealth_utxos.list", ootleAnswer{
+				status: tc.status,
+				result: map[string]any{"utxos": []any{ootleOutputJSON(ootleOutputID("status"), "1000", "6f1c2a4e-9b7d-4c3a-8e2f-1a2b3c4d5e6f")}},
+			})
+			client, err := newOotleClient(&config.Config{OotleWalletdURL: daemon.srv.URL, OotleWalletdAPIKey: "tw_key"})
+			if err != nil {
+				t.Fatalf("newOotleClient() error = %v", err)
+			}
+			wallet := newOotleWallet(client, testOotleNetwork, "", testNativeTari)
+
+			outs, err := wallet.pollOutputs(context.Background(), func(*walletd.UTXO) bool { return true })
+			if tc.trusted {
+				if err != nil || len(outs) != 1 {
+					t.Fatalf("pollOutputs() = %d output(s), error %v; want the one output", len(outs), err)
+				}
+				return
+			}
+			var httpErr *jsonrpc.HTTPError
+			if !errors.As(err, &httpErr) || httpErr.StatusCode != tc.status || !strings.Contains(err.Error(), "not trusted") {
+				t.Fatalf("pollOutputs() error = %v, want an *jsonrpc.HTTPError for HTTP %d saying the result is not trusted", err, tc.status)
+			}
+			if len(outs) != 0 {
+				t.Errorf("pollOutputs() = %d output(s) with the error, want none", len(outs))
+			}
+		})
+	}
 }
 
 // An output missing a member the gateway decides on is not read as false or
