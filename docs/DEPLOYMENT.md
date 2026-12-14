@@ -1740,9 +1740,10 @@ What changes:
   instead of `wallet daemon error <code>: <message>`. Update any alert that matches the
   old texts. The texts the troubleshooting table quotes, such as `HTTP 421`, are
   still there.
-- Answers are read strictly. A result that comes with an HTTP status other than 200
-  is not trusted (the daemon sends every answer with 200, so something else wrote it),
-  an output that leaves out `status`, `auth`, `is_burnt`, `is_frozen` or
+- Answers are read strictly. A result that comes with an HTTP status outside 2xx is
+  not trusted (the daemon sends every answer with 200, so something else wrote it; a
+  result with another 2xx status, such as a proxy's `203`, is read like the daemon's
+  own), an output that leaves out `status`, `auth`, `is_burnt`, `is_frozen` or
   `is_on_chain` fails the whole poll, and so does an account whose address does not
   pay the account's own component. Ootle is reported down until the daemon answers in
   full; the tested version does.
