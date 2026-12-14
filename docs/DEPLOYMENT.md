@@ -870,14 +870,14 @@ hand before you ship.
   last poll. The gateway then first sees that payment as spent, cannot tell that the
   merchant's own wallet spent it, and does not count it, so its invoice can expire
   unpaid although the money arrived. A restart of the gateway can do the same to a
-  late payment, even one made while the gateway was running and connected: a payment
-  that arrives after its invoice's `expires_at` while the invoice is still open (kept
-  open by the settle grace, or held for a wallet check) is only recorded once the
-  invoice has been decided (the log says it `is left for a later wallet check`). If
-  the merchant's wallet spends it before then, and the gateway restarts after the
-  spend but before the invoice has been decided, the restarted gateway first sees it
-  spent and refuses it, and no `payment.late` is sent for it. After a transfer, look
-  for such lines: see
+  late payment, even after a transfer made while the gateway was running and
+  connected: a payment that arrives after its invoice's `expires_at` while the
+  invoice is still open (kept open by the settle grace, or held for a wallet check)
+  is only recorded once the invoice has been decided (the log says it
+  `is left for a later wallet check`). If the merchant's wallet spends it before then,
+  and the gateway restarts after the spend but before the invoice has been decided,
+  the restarted gateway first sees it spent and refuses it, and no `payment.late` is
+  sent for it. After a transfer, look for such lines: see
   [Ootle outputs first seen Spent](#ootle-outputs-first-seen-spent).
 
 ### Step 5: start it and check
