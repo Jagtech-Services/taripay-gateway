@@ -6,8 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/walletd"
+
 	"github.com/Jagtech-Services/taripay-gateway/internal/eventwatcher"
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 )
 
 func TestOotlePollHealth(t *testing.T) {
@@ -22,9 +23,9 @@ func TestOotlePollHealth(t *testing.T) {
 	watcher := eventwatcher.NewWatcher(nil, nil, nil, "", nil)
 	var listErr error
 	const pollTakes = 100 * time.Millisecond
-	poller := watcher.NewOotlePoller(func(context.Context, func(ootle.Output) bool) ([]ootle.Output, error) {
+	poller := watcher.NewOotlePoller(func(context.Context, func(*walletd.UTXO) bool) ([]walletd.UTXO, error) {
 		time.Sleep(pollTakes)
-		return []ootle.Output{}, listErr
+		return []walletd.UTXO{}, listErr
 	})
 	now := time.Now()
 	health := ootlePollHealth(watcher, interval, func() time.Time { return now })

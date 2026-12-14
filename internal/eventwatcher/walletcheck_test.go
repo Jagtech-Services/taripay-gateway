@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/walletd"
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 )
 
 // fakeWallet is the layer-1 wallet as the expiry gate sees it: its sync state, and
@@ -587,7 +587,7 @@ func TestOotlePoll_DatesNewPaymentsFromTheLastCompletePoll(t *testing.T) {
 		t.Fatalf("Poll() with a failing list: error = nil")
 	}
 	wallet.err = nil
-	wallet.outputs = []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}
+	wallet.outputs = []walletd.UTXO{out("utxo-1", 1000, inv.PaymentID, walletd.OutputUnspent, true)}
 	mustPoll(t, p, 1)
 
 	// The payment cannot have arrived before the last complete poll, and may have
@@ -606,9 +606,9 @@ func TestOotlePoll_DatesNewPaymentsFromTheLastCompletePoll(t *testing.T) {
 func TestOotlePoll_DatesFromTheStartNotTheEndOfTheLastCompletePoll(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
 	inv := ootleInvoice(t, store, "order-ootle-dating-start", 1000)
-	var outputs []ootle.Output
+	var outputs []walletd.UTXO
 	first := true
-	p := w.NewOotlePoller(func(context.Context, func(ootle.Output) bool) ([]ootle.Output, error) {
+	p := w.NewOotlePoller(func(context.Context, func(*walletd.UTXO) bool) ([]walletd.UTXO, error) {
 		if first {
 			first = false
 			time.Sleep(20 * time.Millisecond)
@@ -620,7 +620,7 @@ func TestOotlePoll_DatesFromTheStartNotTheEndOfTheLastCompletePoll(t *testing.T)
 	})
 
 	mustPoll(t, p, 0) // complete; the deadline passed while it was running
-	outputs = []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}
+	outputs = []walletd.UTXO{out("utxo-1", 1000, inv.PaymentID, walletd.OutputUnspent, true)}
 	mustPoll(t, p, 1)
 
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {
@@ -653,7 +653,7 @@ func TestOotlePoll_AllowsForTheDaemonsListLag(t *testing.T) {
 	mustPoll(t, p, 0) // still not listed
 	mustExpire(t, w, 0)
 
-	wallet.outputs = []ootle.Output{out("utxo-1", 1000, paid.PaymentID, ootle.OutputStatusUnspent, true)}
+	wallet.outputs = []walletd.UTXO{out("utxo-1", 1000, paid.PaymentID, walletd.OutputUnspent, true)}
 	mustPoll(t, p, 1)
 	if got := mustInvoice(t, store, paid.ID); got.Status != invoice.StatusConfirmed {
 		t.Fatalf("status %q, want confirmed (the payment may have committed before the deadline)", got.Status)
@@ -708,7 +708,7 @@ func TestOotlePoll_DaemonStillScanningAfterAnOutage(t *testing.T) {
 	}
 
 	// Its scan finds the payment made before the deadline.
-	wallet.outputs = []ootle.Output{out("utxo-1", 1000, paid.PaymentID, ootle.OutputStatusUnspent, true)}
+	wallet.outputs = []walletd.UTXO{out("utxo-1", 1000, paid.PaymentID, walletd.OutputUnspent, true)}
 	mustPoll(t, p, 1)
 	if got := mustInvoice(t, store, paid.ID); got.Status != invoice.StatusConfirmed {
 		t.Fatalf("status %q, want confirmed (the payment was made before the deadline)", got.Status)
@@ -811,7 +811,7 @@ func TestOotlePoll_AfterTheGatewayStartsPollsCountOnceTheDaemonHasAnsweredForThe
 
 	// The daemon's scan finds a payment made before the deadline: it is dated the
 	// list lag before the first poll, so it is on time.
-	wallet.outputs = []ootle.Output{out("utxo-1", 1000, paid.PaymentID, ootle.OutputStatusUnspent, true)}
+	wallet.outputs = []walletd.UTXO{out("utxo-1", 1000, paid.PaymentID, walletd.OutputUnspent, true)}
 	mustPoll(t, p, 1)
 	if got := mustInvoice(t, store, paid.ID); got.Status != invoice.StatusConfirmed {
 		t.Fatalf("status %q, want confirmed (the payment may have been made before the deadline)", got.Status)
@@ -861,7 +861,7 @@ func TestOotlePoll_FirstPassAfterStartDatesByThatPass(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
 	inv := ootleInvoice(t, store, "order-ootle-first", 1000)
 	makeOverdue(t, store, inv)
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-1", 1000, inv.PaymentID, walletd.OutputUnspent, true)}}
 	mustPoll(t, w.NewOotlePoller(wallet.list), 1)
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired {
 		t.Fatalf("status %q, want expired (nothing says the payment was on time)", got.Status)
@@ -883,18 +883,18 @@ func TestOotlePoll_FirstPassAfterStartDoesNotDateAnEarlierPaymentLater(t *testin
 	deadline := time.Now().Add(-30 * time.Second)
 	setExpiresAt(t, store, a, deadline)
 	setExpiresAt(t, store, b, deadline)
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-a", 1000, a.PaymentID, ootle.OutputStatusUnspent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-a", 1000, a.PaymentID, walletd.OutputUnspent, true)}}
 	p := w.NewOotlePoller(wallet.list) // the gateway has just started
 
 	mustPoll(t, p, 1)
-	wallet.outputs = append(wallet.outputs, out("utxo-b", 1000, b.PaymentID, ootle.OutputStatusUnspent, true))
+	wallet.outputs = append(wallet.outputs, out("utxo-b", 1000, b.PaymentID, walletd.OutputUnspent, true))
 	mustPoll(t, p, 1)
 	for _, inv := range []*invoice.Invoice{a, b} {
 		if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {
 			t.Errorf("invoice %s (%s): status %q, want confirmed", inv.OrderRef, inv.PaymentID, got.Status)
 		}
 	}
-	if fa, fb := firstSeenAt(t, store, a, "utxo-a"), firstSeenAt(t, store, b, "utxo-b"); fa.After(fb) {
+	if fa, fb := firstSeenAt(t, store, a, txID("utxo-a")), firstSeenAt(t, store, b, txID("utxo-b")); fa.After(fb) {
 		t.Errorf("A, listed first, is dated %v, after B (%v)", fa, fb)
 	}
 	wantWebhooks(EventPaymentConfirmed, EventPaymentConfirmed)
@@ -934,11 +934,11 @@ func TestOotlePoll_DatesFromTheLastCountedPollBeforeARestart(t *testing.T) {
 
 	// The restart: a new watcher and poller. The first poll lists A, the next B.
 	after := NewWatcher(store, w.webhookStore, &spySender{}, testCallbackURL, nil).WithExpiryGate(nil, 0, 0, 0).WithOotleListLag(lag)
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-a", 1000, a.PaymentID, ootle.OutputStatusUnspent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-a", 1000, a.PaymentID, walletd.OutputUnspent, true)}}
 	p := after.NewOotlePoller(wallet.list)
 	logBuf := captureLog(t)
 	mustPoll(t, p, 1)
-	wallet.outputs = append(wallet.outputs, out("utxo-b", 1000, b.PaymentID, ootle.OutputStatusUnspent, true))
+	wallet.outputs = append(wallet.outputs, out("utxo-b", 1000, b.PaymentID, walletd.OutputUnspent, true))
 	mustPoll(t, p, 1)
 	for _, inv := range []*invoice.Invoice{a, b} {
 		if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {
@@ -1022,7 +1022,7 @@ func TestExpiryGate_OotleInvoiceWithNoPollerIsHeld(t *testing.T) {
 	// The next run has Ootle on again.
 	again := NewWatcher(store, w.webhookStore, &spySender{}, testCallbackURL, nil).
 		WithExpiryGate(nil, DefaultWalletCheckMargin, 0, 0).WithOotleListLag(DefaultOotleListLag)
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-1", 1000, inv.PaymentID, walletd.OutputUnspent, true)}}
 	mustPoll(t, again.NewOotlePoller(wallet.list), 1)
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusConfirmed {
 		t.Errorf("status %q, want confirmed (paid on time while Ootle was off)", got.Status)
@@ -1098,6 +1098,38 @@ func failNextLedgerInsert(t *testing.T, store *invoice.Store) {
 		_, _ = pool.Exec(ctx, `DROP TRIGGER IF EXISTS test_fail_once ON invoice_transactions`)
 		_, _ = pool.Exec(ctx, `DROP FUNCTION IF EXISTS test_fail_once()`)
 		_, _ = pool.Exec(ctx, `DROP SEQUENCE IF EXISTS test_fail_once_seq`)
+	})
+}
+
+// failNextLedgerCommit makes the next commit of a database transaction that wrote
+// to the ledger fail once, after everything in it succeeded, as a database fault at
+// that moment would: a deferred constraint trigger raises at commit. The count is
+// kept in a sequence, which the failed transaction's rollback does not undo.
+func failNextLedgerCommit(t *testing.T, store *invoice.Store) {
+	t.Helper()
+	ctx := context.Background()
+	pool := store.Pool()
+	for _, q := range []string{
+		`DROP SEQUENCE IF EXISTS test_fail_commit_seq`,
+		`CREATE SEQUENCE test_fail_commit_seq`,
+		`CREATE OR REPLACE FUNCTION test_fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+		 BEGIN
+		   IF nextval('test_fail_commit_seq') = 1 THEN
+		     RAISE EXCEPTION 'test: commit failed';
+		   END IF;
+		   RETURN NULL;
+		 END $$`,
+		`CREATE CONSTRAINT TRIGGER test_fail_commit AFTER INSERT OR UPDATE ON invoice_transactions DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION test_fail_commit()`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = pool.Exec(ctx, `DROP TRIGGER IF EXISTS test_fail_commit ON invoice_transactions`)
+		_, _ = pool.Exec(ctx, `DROP FUNCTION IF EXISTS test_fail_commit()`)
+		_, _ = pool.Exec(ctx, `DROP SEQUENCE IF EXISTS test_fail_commit_seq`)
 	})
 }
 
@@ -1430,7 +1462,7 @@ func TestOotlePoll_LateOutputLeavesAHeldInvoiceOpen(t *testing.T) {
 	makeOverdue(t, store, inv)
 	// The first poll since the gateway started has no earlier poll to date from,
 	// so the output is dated now: after the deadline.
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-late", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)}}
 	p := w.NewOotlePoller(wallet.list)
 
 	mustPoll(t, p, 0)
@@ -1457,7 +1489,7 @@ func TestOotlePoll_HeldBackOutputKeepsTheDateOfThePollThatFirstSawIt(t *testing.
 	inv := ootleInvoice(t, store, "order-ootle-held-back", 1000)
 	// The deadline passed more than the list lag before the gateway started.
 	setExpiresAt(t, store, inv, time.Now().Add(-2*lag))
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-1", 1000, inv.PaymentID, walletd.OutputUnspent, true)}}
 	p := w.NewOotlePoller(wallet.list)
 
 	mustPoll(t, p, 0) // dated the list lag before this poll, after the deadline: held back
@@ -1477,7 +1509,7 @@ func TestOotlePoll_HeldBackOutputKeepsTheDateOfThePollThatFirstSawIt(t *testing.
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 1000 {
 		t.Fatalf("status %q received %d, want expired / 1000", got.Status, got.AmountReceivedUTari)
 	}
-	if got := firstSeenAt(t, store, inv, "utxo-1"); !got.Equal(dated.Truncate(time.Microsecond)) {
+	if got := firstSeenAt(t, store, inv, txID("utxo-1")); !got.Equal(dated.Truncate(time.Microsecond)) {
 		t.Errorf("first_seen_at = %v, want %v, the date the poll that first saw it gave it", got, dated)
 	}
 	if len(p.heldBack) != 0 {

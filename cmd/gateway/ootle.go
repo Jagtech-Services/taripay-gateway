@@ -10,21 +10,30 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle"
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/walletd"
+
 	"github.com/Jagtech-Services/taripay-gateway/internal/config"
 	"github.com/Jagtech-Services/taripay-gateway/internal/eventwatcher"
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 )
 
 // ootleCallTimeout bounds one request to the Ootle wallet daemon made while
 // creating an invoice. Listing outputs during a poll gets twice as long.
 const ootleCallTimeout = 30 * time.Second
 
-// ootleWalletClient is the part of ootle.Client the gateway uses.
+// ootleWalletClient is the part of go-tari-grpc-lib's walletd.Client the gateway
+// uses: read methods only. A method that submits a transaction would need the
+// handling of an outcome it cannot know (ootle.ErrAmbiguousSubmit) and an
+// operator's decision first.
 type ootleWalletClient interface {
-	GetAccount(ctx context.Context, name string) (ootle.Account, error)
-	ListOutputs(ctx context.Context, resourceAddress, accountComponentAddress string, keep func(ootle.Output) bool) ([]ootle.Output, error)
+	GetAccount(ctx context.Context, nameOrAddress walletd.ComponentAddressOrName) (walletd.AccountGetResponse, error)
+	GetDefaultAccount(ctx context.Context) (walletd.AccountGetResponse, error)
+	ListStealthUTXOs(ctx context.Context, req walletd.StealthUTXOsListRequest, keep func(*walletd.UTXO) bool) ([]walletd.UTXO, error)
 }
+
+// The client main builds is the one the gateway uses.
+var _ ootleWalletClient = (*walletd.Client)(nil)
 
 // ootleWallet binds the Ootle wallet daemon client to the configured account and
 // resource. The account (its address and component) is looked up from the wallet
@@ -34,23 +43,73 @@ type ootleWallet struct {
 	client ootleWalletClient
 	// network is the configured Tari network (config.Config.Network); the
 	// account's address must belong to it.
-	network         string
-	accountName     string
+	network string
+	// accountRef names the receiving account; zero means the daemon's default
+	// account.
+	accountRef walletd.ComponentAddressOrName
+	// resource is the resource Ootle invoices are paid in, and resourceAddress
+	// its text ("resource_" and 64 lower-case hex digits).
+	resource        ootle.ResourceAddress
 	resourceAddress string
 	// openInvoices lists the invoices that are still open (invoice.Store's
 	// ListNonTerminal); nil skips the check it feeds (see account).
 	openInvoices func(ctx context.Context) ([]*invoice.Invoice, error)
 
-	mu      sync.Mutex
-	cached  *ootle.Account
-	address ootle.Address
+	mu     sync.Mutex
+	cached *walletd.AccountGetResponse
 }
 
 // newOotleWallet binds client to the account and resource. network is the Tari
 // network the account must be on; an empty network matches no account, so a wallet
-// built without one never hands out an address.
-func newOotleWallet(client ootleWalletClient, network, accountName, resourceAddress string) *ootleWallet {
-	return &ootleWallet{client: client, network: network, accountName: accountName, resourceAddress: resourceAddress}
+// built without one never hands out an address. accountName is read as the daemon
+// reads a bare string (walletd.ParseComponentAddressOrName): a component address
+// if it is one, otherwise an account name; an empty one means the daemon's default
+// account.
+func newOotleWallet(client ootleWalletClient, network, accountName string, resource ootle.ResourceAddress) *ootleWallet {
+	o := &ootleWallet{client: client, network: network, resource: resource, resourceAddress: resource.String()}
+	if accountName != "" {
+		o.accountRef = walletd.ParseComponentAddressOrName(accountName)
+	}
+	return o
+}
+
+// newOotleClient builds the client for the Ootle wallet daemon at
+// cfg.OotleWalletdURL, sending cfg.OotleWalletdAPIKey as its key (with none, the
+// client asks the daemon for an anonymous token, and reuses it until it expires).
+// The client posts to the URL's /json_rpc, as the daemon serves JSON-RPC there,
+// whatever path the URL has (the gateway appends it, and walletd.New leaves a URL
+// that has a path as it is). main builds the gateway's client with it, so that a
+// test can build the same client from a configuration and point it at a stand-in
+// daemon. config.Load has checked the URL, so the error (which never quotes it)
+// is not expected.
+func newOotleClient(cfg *config.Config) (*walletd.Client, error) {
+	endpoint := strings.TrimRight(cfg.OotleWalletdURL, "/") + "/json_rpc"
+	client, err := walletd.New(endpoint, walletd.WithAPIKey(cfg.OotleWalletdAPIKey))
+	if err != nil {
+		return nil, fmt.Errorf("ootle wallet daemon client (TARIPAY_OOTLE_WALLETD_URL): %w", err)
+	}
+	return client, nil
+}
+
+// newOotleWalletFromConfig binds client to the account and resource cfg configures,
+// on cfg's network (newOotleWallet), and checks the account against the open
+// invoices store lists (withOpenInvoices). startOotle builds the gateway's Ootle
+// wallet with it, so that a test can build the same wallet from a configuration.
+// config.Load has checked the resource, so an error is not expected.
+func newOotleWalletFromConfig(cfg *config.Config, client ootleWalletClient, store *invoice.Store) (*ootleWallet, error) {
+	resource, err := ootle.ParseResourceAddress(cfg.OotleResourceAddress)
+	if err != nil {
+		return nil, fmt.Errorf("TARIPAY_OOTLE_RESOURCE_ADDRESS: %w", err)
+	}
+	return newOotleWallet(client, cfg.Network, cfg.OotleAccount, resource).withOpenInvoices(store.ListNonTerminal), nil
+}
+
+// newPoller builds the poller startOotle runs: it records the outputs the wallet
+// lists (pollOutputs) against watcher's invoices and counts only those in the
+// wallet's resource. It sets watcher's list lag to listLag
+// (eventwatcher.Watcher.WithOotleListLag).
+func (o *ootleWallet) newPoller(watcher *eventwatcher.Watcher, listLag time.Duration) *eventwatcher.OotlePoller {
+	return watcher.WithOotleListLag(listLag).NewOotlePoller(o.pollOutputs).WithResource(o.resourceAddress)
 }
 
 // withOpenInvoices makes the account lookup check the open Ootle invoices listed by
@@ -87,42 +146,51 @@ var errOotleResourceChanged = errors.New("ootle: open Ootle invoices were issued
 // the gateway was down), since polls list the configured resource only. check
 // repeats these checks before every poll, so a change while the gateway runs is
 // treated the same way.
-func (o *ootleWallet) account(ctx context.Context) (ootle.Account, error) {
-	acct, _, err := o.lookup(ctx)
-	return acct, err
-}
-
-// lookup is account, also returning the account's parsed address.
-func (o *ootleWallet) lookup(ctx context.Context) (ootle.Account, ootle.Address, error) {
+func (o *ootleWallet) account(ctx context.Context) (walletd.AccountGetResponse, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.cached != nil {
-		return *o.cached, o.address, nil
+		return *o.cached, nil
 	}
-	acct, err := o.client.GetAccount(ctx, o.accountName)
+	acct, err := o.getAccount(ctx)
 	if err != nil {
-		return ootle.Account{}, ootle.Address{}, err
+		return walletd.AccountGetResponse{}, err
 	}
 	return o.validate(ctx, acct)
 }
 
+// getAccount asks the daemon for the receiving account: the one o.accountRef
+// names, or the default account. The client checks that the account's address carries
+// its owner public key, and that its component is the one that key derives.
+func (o *ootleWallet) getAccount(ctx context.Context) (walletd.AccountGetResponse, error) {
+	if o.accountRef.IsZero() {
+		return o.client.GetDefaultAccount(ctx)
+	}
+	return o.client.GetAccount(ctx, o.accountRef)
+}
+
 // validate checks the account acct the daemon serves (see account) and keeps it
-// for account and lookup to return; an account it refuses replaces whatever was
-// kept, so nothing is kept. o.mu must be held.
-func (o *ootleWallet) validate(ctx context.Context, acct ootle.Account) (ootle.Account, ootle.Address, error) {
-	o.cached, o.address = nil, ootle.Address{}
-	address, err := ootle.ParseAddress(acct.Address)
-	if err != nil {
-		return ootle.Account{}, ootle.Address{}, fmt.Errorf("ootle: wallet daemon returned account address %q: %w", acct.Address, err)
+// for account to return; an account it refuses replaces whatever was kept, so
+// nothing is kept. o.mu must be held.
+func (o *ootleWallet) validate(ctx context.Context, acct walletd.AccountGetResponse) (walletd.AccountGetResponse, error) {
+	o.cached = nil
+	// The client checks these on every answer; o.client may be another
+	// implementation, and an account whose payments would be listed under
+	// another component than the one its address pays is never used.
+	if acct.Address.IsZero() {
+		return walletd.AccountGetResponse{}, errors.New("ootle: the wallet daemon returned an account without an address")
 	}
-	if err := config.CheckNetwork("Ootle wallet daemon's account", address.Network(), o.network); err != nil {
-		return ootle.Account{}, ootle.Address{}, fmt.Errorf("ootle: %w", err)
+	if derived := acct.Address.AccountComponentAddress(); acct.Account.ComponentAddress != derived {
+		return walletd.AccountGetResponse{}, fmt.Errorf("ootle: the wallet daemon returned account %s, whose address %s pays account %s", acct.Account.ComponentAddress, acct.Address, derived)
 	}
-	if err := o.checkOpenInvoices(ctx, acct, address); err != nil {
-		return ootle.Account{}, ootle.Address{}, err
+	if err := config.CheckNetwork("Ootle wallet daemon's account", acct.Address.Network().String(), o.network); err != nil {
+		return walletd.AccountGetResponse{}, fmt.Errorf("ootle: %w", err)
 	}
-	o.cached, o.address = &acct, address
-	return acct, address, nil
+	if err := o.checkOpenInvoices(ctx, acct); err != nil {
+		return walletd.AccountGetResponse{}, err
+	}
+	o.cached = &acct
+	return acct, nil
 }
 
 // checkOpenInvoices fails if an open Ootle invoice's address is not an address of
@@ -136,7 +204,7 @@ func (o *ootleWallet) validate(ctx context.Context, acct ootle.Account) (ootle.A
 // while the setting spelled the resource another way (without the "resource_"
 // prefix, or in upper-case hex, which config.Load now rewrites) is in the same
 // one.
-func (o *ootleWallet) checkOpenInvoices(ctx context.Context, acct ootle.Account, address ootle.Address) error {
+func (o *ootleWallet) checkOpenInvoices(ctx context.Context, acct walletd.AccountGetResponse) error {
 	if o.openInvoices == nil {
 		return nil
 	}
@@ -149,7 +217,7 @@ func (o *ootleWallet) checkOpenInvoices(ctx context.Context, acct ootle.Account,
 		if inv.Chain != invoice.ChainOotle {
 			continue
 		}
-		if invAddress, err := ootle.ParseAddress(inv.Address); err != nil || !invAddress.SameAccount(address) {
+		if invAddress, err := ootle.ParseAddress(inv.Address); err != nil || !invAddress.SameAccount(acct.Address) {
 			stray = append(stray, inv)
 		} else if inv.OotleResource != "" && !ootle.SameResource(inv.OotleResource, o.resourceAddress) {
 			otherResource = append(otherResource, inv)
@@ -164,7 +232,7 @@ func (o *ootleWallet) checkOpenInvoices(ctx context.Context, acct ootle.Account,
 		return nil
 	}
 	return fmt.Errorf("%w: it serves account %s (address %s), but %d open Ootle invoice(s) were issued for another account (%s; invoice %s pays to %s); payments to them would go to an account this gateway does not watch, so they are held open, not expired, and no Ootle invoices are issued until the daemon serves that account again (check TARIPAY_OOTLE_ACCOUNT and the daemon's default account), when their payments are found and the invoices decided as usual. %s",
-		errOotleAccountChanged, acct.ComponentAddress, acct.Address, len(stray), invoiceIDs(stray), stray[0].ID, stray[0].Address,
+		errOotleAccountChanged, acct.Account.ComponentAddress, acct.Address, len(stray), invoiceIDs(stray), stray[0].ID, stray[0].Address,
 		ootleHeldCancelCaveat("of the account the invoice pays to (its address)"))
 }
 
@@ -274,19 +342,22 @@ func ootleOffError(open []*invoice.Invoice) error {
 // whose check cannot read the open invoices fails as one whose daemon does not
 // answer: Ootle invoices wait longer to be expired, never less.
 func (o *ootleWallet) check(ctx context.Context) error {
-	acct, err := o.client.GetAccount(ctx, o.accountName)
+	acct, err := o.getAccount(ctx)
 	if err != nil {
 		return err
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.cached != nil && *o.cached != acct {
+	// Compared as accounts: the answer's other members (the account's name and
+	// key IDs, held as pointers, whether it is the default) say nothing about
+	// where payments go.
+	if o.cached != nil && !o.cached.SameAccount(acct) {
 		// A WARNING: nobody should be changing the receiving account under a
 		// running gateway, and if somebody did, new Ootle invoices will be
 		// addressed to an account the merchant may not control.
-		log.Printf("gateway: WARNING: the Ootle wallet daemon now serves account %s (address %s) under the configured name, not %s (address %s): it is used once no open Ootle invoice was issued for another account, and new Ootle invoices are then addressed to it. If you did not change the account, stop the gateway and check the wallet daemon", acct.ComponentAddress, acct.Address, o.cached.ComponentAddress, o.cached.Address)
+		log.Printf("gateway: WARNING: the Ootle wallet daemon now serves account %s (address %s) under the configured name, not %s (address %s): it is used once no open Ootle invoice was issued for another account, and new Ootle invoices are then addressed to it. If you did not change the account, stop the gateway and check the wallet daemon", acct.Account.ComponentAddress, acct.Address, o.cached.Account.ComponentAddress, o.cached.Address)
 	}
-	_, _, err = o.validate(ctx, acct)
+	_, err = o.validate(ctx, acct)
 	return err
 }
 
@@ -295,11 +366,11 @@ func (o *ootleWallet) check(ctx context.Context) error {
 func (o *ootleWallet) invoiceAddress(paymentID string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), ootleCallTimeout)
 	defer cancel()
-	_, base, err := o.lookup(ctx)
+	acct, err := o.account(ctx)
 	if err != nil {
 		return "", err
 	}
-	tagged, err := base.WithDestinationTag([]byte(paymentID))
+	tagged, err := acct.Address.WithDestinationTag([]byte(paymentID))
 	if err != nil {
 		return "", err
 	}
@@ -307,13 +378,15 @@ func (o *ootleWallet) invoiceAddress(paymentID string) (string, error) {
 }
 
 // listOutputs returns what the account has received in the configured resource,
-// the outputs keep accepts (see eventwatcher.ListOotleOutputsFunc).
-func (o *ootleWallet) listOutputs(ctx context.Context, keep func(ootle.Output) bool) ([]ootle.Output, error) {
+// the outputs keep accepts (see eventwatcher.ListOotleOutputsFunc), in every
+// status: the poller must see Spent and Invalid outputs too.
+func (o *ootleWallet) listOutputs(ctx context.Context, keep func(*walletd.UTXO) bool) ([]walletd.UTXO, error) {
 	acct, err := o.account(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return o.client.ListOutputs(ctx, o.resourceAddress, acct.ComponentAddress, keep)
+	component := acct.Account.ComponentAddress
+	return o.client.ListStealthUTXOs(ctx, walletd.StealthUTXOsListRequest{ResourceAddress: o.resource, AccountAddress: &component}, keep)
 }
 
 // pollOutputs is the eventwatcher.ListOotleOutputsFunc the poller runs: check, then
@@ -321,7 +394,7 @@ func (o *ootleWallet) listOutputs(ctx context.Context, keep func(ootle.Output) b
 // look at the wallet (the expiry sweep holds Ootle invoices, GET /health and
 // invoice creation see the poller go stale) and the poller knows the daemon did
 // not answer.
-func (o *ootleWallet) pollOutputs(ctx context.Context, keep func(ootle.Output) bool) ([]ootle.Output, error) {
+func (o *ootleWallet) pollOutputs(ctx context.Context, keep func(*walletd.UTXO) bool) ([]walletd.UTXO, error) {
 	if err := o.check(ctx); err != nil {
 		return nil, fmt.Errorf("ootle wallet daemon check: %w", err)
 	}
@@ -340,14 +413,15 @@ func guardOotleResolver(health ootleHealthFunc, resolve invoice.ResolveAddressFu
 	}
 }
 
-// ootleAuthProber is implemented by ootle.Client: it asks the daemon whether it
-// hands out tokens without credentials.
+// ootleAuthProber is implemented by walletd.Client: it asks the daemon whether it
+// hands out tokens without credentials. Only the daemon's own refusal is a "no";
+// an answer the client cannot read as one is an error.
 type ootleAuthProber interface {
 	AnonymousAuthAccepted(ctx context.Context) (bool, error)
 }
 
 // The client main builds is always asked.
-var _ ootleAuthProber = (*ootle.Client)(nil)
+var _ ootleAuthProber = (*walletd.Client)(nil)
 
 // warnIfOotleAuthIsOpen logs an INSECURE line when the wallet daemon hands a token
 // to a caller with no credentials (authentication "none"): it then gives anyone who
@@ -380,7 +454,10 @@ func warnIfOotleAuthIsOpen(ctx context.Context, prober ootleAuthProber) {
 // issue Ootle invoices only while polls are completing, and returns the check GET
 // /health reports as ootle_connected.
 func startOotle(ctx context.Context, client ootleWalletClient, cfg *config.Config, pollInterval, listLag time.Duration, store *invoice.Store, watcher *eventwatcher.Watcher) (ootleHealthFunc, error) {
-	wallet := newOotleWallet(client, cfg.Network, cfg.OotleAccount, cfg.OotleResourceAddress).withOpenInvoices(store.ListNonTerminal)
+	wallet, err := newOotleWalletFromConfig(cfg, client, store)
+	if err != nil {
+		return nil, err
+	}
 	checkCtx, cancel := context.WithTimeout(ctx, ootleCallTimeout)
 	acct, err := wallet.account(checkCtx)
 	cancel()
@@ -392,7 +469,7 @@ func startOotle(ctx context.Context, client ootleWalletClient, cfg *config.Confi
 	case err != nil:
 		log.Printf("gateway: WARNING: ootle wallet daemon not reachable yet, ootle invoices will fail until it is: %v", err)
 	default:
-		log.Printf("gateway: ootle invoices enabled: network %s, account %s, address %s, resource %s", cfg.Network, acct.ComponentAddress, acct.Address, cfg.OotleResourceAddress)
+		log.Printf("gateway: ootle invoices enabled: network %s, account %s, address %s, resource %s", cfg.Network, acct.Account.ComponentAddress, acct.Address, wallet.resourceAddress)
 	}
 	if prober, ok := client.(ootleAuthProber); ok {
 		probeCtx, cancel := context.WithTimeout(ctx, ootleCallTimeout)
@@ -400,8 +477,8 @@ func startOotle(ctx context.Context, client ootleWalletClient, cfg *config.Confi
 		cancel()
 	}
 
-	store.WithOotleResource(cfg.OotleResourceAddress)
-	poller := watcher.WithOotleListLag(listLag).NewOotlePoller(wallet.pollOutputs).WithResource(cfg.OotleResourceAddress)
+	store.WithOotleResource(wallet.resourceAddress)
+	poller := wallet.newPoller(watcher, listLag)
 	go runOotlePollLoop(ctx, poller.Poll, pollInterval)
 	health := ootlePollHealth(watcher, pollInterval, time.Now)
 	store.WithChainResolver(invoice.ChainOotle, guardOotleResolver(health, wallet.invoiceAddress))

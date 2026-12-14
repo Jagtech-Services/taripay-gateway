@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle"
+
 	"github.com/Jagtech-Services/taripay-gateway/internal/safeurl"
 )
 
@@ -238,6 +240,25 @@ func (c *Config) webhookCallbackWarnings() []string {
 //     can intercept it can read the key and use it. A single-label name such as
 //     "walletd" is taken to be a container on the gateway's own Docker network, as
 //     the deployment guide sets it up, and is not warned about.
+//   - Ootle invoices paid in a resource other than native Tari. Native Tari has
+//     no owner, and its rules let nobody mint, burn, recall or freeze it
+//     (tari-ootle applications/tari_ootle_app_utilities/src/genesis_resources.rs,
+//     get_stealth_tari_resource). Another resource's owner can freeze its outputs
+//     whatever its rules say (they bind the owner only for recall:
+//     crates/engine/src/runtime/tracker_auth.rs, check_resource_access_rules),
+//     and can burn them if it also holds the resource's secret view key (a burn
+//     needs that key or the output's own spend key:
+//     crates/engine/src/runtime/impl.rs, ResourceAction::StealthUtxoBurn); its
+//     rules may let others do the same. Recall takes funds out of vaults only
+//     (ResourceAction::Recall), so a payment, a stealth output, cannot be
+//     recalled. A payment frozen or burnt after the gateway counted it stays
+//     counted, and is logged as PAYMENT COUNTED BEFORE THIS CHECK once the wallet
+//     lists it frozen or burnt (a wallet daemon with indexer_trust "trust" can
+//     list a frozen output Spent first, and nothing is logged until it lists it
+//     frozen). And a wallet daemon with indexer_trust "verify" takes an output
+//     back after a freeze or unfreeze without checking it again, so whoever can
+//     freeze an output can make one the gateway must refuse (a payer's own spend
+//     key) look like an ordinary payment before the gateway sees it.
 //
 // Only the host is named: the rest of the URL may hold credentials.
 func (c *Config) ootleWalletdWarnings() []string {
@@ -254,6 +275,11 @@ func (c *Config) ootleWalletdWarnings() []string {
 		warnings = append(warnings, fmt.Sprintf(
 			"INSECURE: the Ootle wallet daemon URL (%s / ootle_walletd_url) is http:// to %q, which is another machine: the daemon serves plain HTTP only, so its API key and everything it answers cross the network in clear, and anyone who can intercept them can use the key. Run the daemon on the gateway's own host or Docker network, or reach it through a VPN or a TLS proxy (https://)",
 			envOotleWalletdURL, u.Hostname()))
+	}
+	if c.OotleResourceAddress != "" && !ootle.SameResource(c.OotleResourceAddress, ootle.NativeTariResourceAddress) {
+		warnings = append(warnings, fmt.Sprintf(
+			"Ootle invoices are paid in resource %s (%s / ootle_resource_address), not native Tari. Nobody can freeze or burn native Tari; this resource's owner can freeze its outputs and may be able to burn them, and its rules may let others do the same. A payment frozen or burnt after it was counted stays counted, although the order may have shipped; the gateway logs it as PAYMENT COUNTED BEFORE THIS CHECK once the wallet lists it frozen or burnt. And if the wallet daemon runs with indexer_trust \"verify\", whoever can freeze an output can make one the gateway must refuse look like an ordinary payment, and it is counted. Accept Ootle payments only in a resource nobody can freeze or burn, or check each Ootle payment by hand (docs/DEPLOYMENT.md, \"Wallet daemon indexer trust\")",
+			c.OotleResourceAddress, envOotleResourceAddress))
 	}
 	return warnings
 }

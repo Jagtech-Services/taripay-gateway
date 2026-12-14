@@ -42,7 +42,10 @@ const maxUnknownPaymentsPerPass = maxUnknownPaymentIDsRemembered
 type unknownPayment struct {
 	paymentID string
 	txID      string // the wallet's transaction ID, or the Ootle output's ID
-	amount    uint64
+	// amount is the payment's amount in decimal, as the wallet reports it: text,
+	// because an Ootle output's value is a 128-bit amount (tari-ootle
+	// crates/template_lib_types/src/amount/amount.rs:71) and need not fit a uint64.
+	amount string
 }
 
 // unknownPayments keeps the log of payments whose payment ID matches no invoice in
@@ -99,9 +102,9 @@ type unknownPayments struct {
 	perLine int
 }
 
-// note records a payment on chain whose payment ID matches no invoice. A payment
-// ID already collected in this run is ignored.
-func (u *unknownPayments) note(chain, paymentID, txID string, amount uint64) {
+// note records a payment on chain whose payment ID matches no invoice, with its
+// amount in decimal. A payment ID already collected in this run is ignored.
+func (u *unknownPayments) note(chain, paymentID, txID, amount string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if _, seen := u.logged[paymentID]; seen {
@@ -173,7 +176,7 @@ func (u *unknownPayments) flush(chain string) {
 		last := min(first+perLine, total)
 		names := make([]string, 0, last-first)
 		for _, e := range batch[first:last] {
-			names = append(names, fmt.Sprintf("payment_id=%s (%s=%s, %s=%d)", e.paymentID, idLabel, e.txID, amountLabel, e.amount))
+			names = append(names, fmt.Sprintf("payment_id=%s (%s=%s, %s=%s)", e.paymentID, idLabel, e.txID, amountLabel, e.amount))
 		}
 		part := ""
 		if total > perLine {

@@ -719,6 +719,78 @@ func TestRecordTransactionTx_FirstSeenIsNeverBeforeTheInvoice(t *testing.T) {
 	}
 }
 
+// TestLedgerRowTx: what is recorded for a transaction can be decided from its
+// ledger row, read with LedgerRowTx. A transaction the ledger has not seen has no
+// row (nil, nil); one it has gives the status and wallet status last recorded for
+// it, which a confirmed row keeps whatever is recorded later. A read that fails is
+// an error, never taken for a transaction the ledger has not seen.
+func TestLedgerRowTx(t *testing.T) {
+	s := setupStore(t, nil)
+	ctx := context.Background()
+	inv, err := s.Create(ctx, "order-ledger-row", 5000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	other, err := s.Create(ctx, "order-ledger-row-other", 5000, time.Hour)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	tx, err := s.Pool().Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin() error = %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	row := func(invoiceID uuid.UUID, txID string) *LedgerRow {
+		t.Helper()
+		got, err := s.LedgerRowTx(ctx, tx, invoiceID, txID)
+		if err != nil {
+			t.Fatalf("LedgerRowTx(%s) error = %v", txID, err)
+		}
+		return got
+	}
+
+	if got := row(inv.ID, "tx-1"); got != nil {
+		t.Errorf("a transaction the ledger has not seen: row = %+v, want nil", *got)
+	}
+	for _, step := range []struct {
+		status, walletStatus string
+		want                 LedgerRow
+	}{
+		{StatusSeen, "wallet says seen", LedgerRow{StatusSeen, "wallet says seen"}},
+		{StatusRejected, "wallet says rejected", LedgerRow{StatusRejected, "wallet says rejected"}},
+		{StatusConfirmed, "wallet says confirmed", LedgerRow{StatusConfirmed, "wallet says confirmed"}},
+		// A confirmed row is never changed (RecordTransactionTx).
+		{StatusRejected, "wallet now says rejected", LedgerRow{StatusConfirmed, "wallet says confirmed"}},
+	} {
+		if _, _, err := s.RecordTransactionTx(ctx, tx, inv.ID, "tx-1", 1000, step.status, step.walletStatus, time.Time{}); err != nil {
+			t.Fatalf("RecordTransactionTx(%s, %q) error = %v", step.status, step.walletStatus, err)
+		}
+		if got := row(inv.ID, "tx-1"); got == nil || *got != step.want {
+			t.Errorf("after recording %s (%q): row = %+v, want %+v", step.status, step.walletStatus, got, step.want)
+		}
+	}
+	// The ledger is keyed on invoice and tx_id: another invoice has no row for
+	// this invoice's transaction.
+	if got := row(other.ID, "tx-1"); got != nil {
+		t.Errorf("another invoice's row for tx-1 = %+v, want nil", *got)
+	}
+
+	// A read that fails gives an error and no row, here for a transaction the
+	// ledger has not seen: in a database transaction a failed statement has
+	// aborted, and in one that has ended.
+	if _, err := tx.Exec(ctx, `SELECT 1/0`); err == nil {
+		t.Fatal("SELECT 1/0 succeeded; it was meant to abort the database transaction")
+	}
+	if got, err := s.LedgerRowTx(ctx, tx, inv.ID, "tx-2"); err == nil || got != nil {
+		t.Errorf("in an aborted database transaction: LedgerRowTx() = %+v, %v; want no row and an error", got, err)
+	}
+	_ = tx.Rollback(ctx)
+	if got, err := s.LedgerRowTx(ctx, tx, inv.ID, "tx-2"); err == nil || got != nil {
+		t.Errorf("in an ended database transaction: LedgerRowTx() = %+v, %v; want no row and an error", got, err)
+	}
+}
+
 func TestCreateOrGet(t *testing.T) {
 	s := setupStore(t, nil)
 	ctx := context.Background()

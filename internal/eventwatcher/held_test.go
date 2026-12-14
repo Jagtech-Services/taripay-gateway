@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/walletd"
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 	"github.com/Jagtech-Services/taripay-gateway/internal/webhook"
 )
 
@@ -142,7 +142,7 @@ func TestOotlePoll_HeldOutputIsRecordedWithInvoiceExpired(t *testing.T) {
 	w.WithExpiryGate(nil, 0, 0, 0)
 	inv := ootleInvoice(t, store, "order-ootle-held-expired", 1000)
 	makeOverdue(t, store, inv)
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-late", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)}}
 	p := w.NewOotlePoller(wallet.list)
 
 	mustPoll(t, p, 0) // held, and the poll releases the invoice
@@ -212,6 +212,49 @@ func TestExpiryGate_HeldTransactionThatCannotBeRecordedDoesNotBlockExpiry(t *tes
 	}
 }
 
+// A late layer-1 payment held for a wallet check as seen, which the next wallet
+// check finds rejected but cannot record: what was held for it is dropped all the
+// same, so a cancel before the next check does not record it as seen and the
+// cancelled invoice shows nothing in flight. The closed-invoice look-back then
+// records the refusal.
+func TestCancel_DoesNotRecordAHeldPaymentWhoseRefusalFailed(t *testing.T) {
+	wallet := newFakeWallet(100)
+	store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	inv := heldOverdueInvoice(t, store, w, wallet, "order-held-refusal-failed")
+	late := minedTxn(oneSidedUnconfirmed, 12, 1000, 98)
+	late.Timestamp = uint64(time.Now().Add(-30 * time.Second).Unix())
+	wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{late}
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Unconfirmed", "12", 1000))
+	if held := w.held.list(inv.PaymentID); len(held) != 1 || held[0].txStatus != invoice.StatusSeen {
+		t.Fatalf("held = %+v, want the payment held as seen", held)
+	}
+
+	// The wallet now reports it rejected, and recording that fails.
+	late.Status = tari_generated.TransactionStatus_TRANSACTION_STATUS_REJECTED
+	failNextLedgerInsert(t, store)
+	if _, err := w.Reconcile(ctx, wallet.lookup); err == nil || !strings.Contains(err.Error(), "test: transient ledger failure") {
+		t.Fatalf("Reconcile() error = %v, want the refusal's failure", err)
+	}
+	if held := w.held.list(inv.PaymentID); len(held) != 0 {
+		t.Errorf("held = %+v, want nothing: the refusal supersedes it", held)
+	}
+	if _, err := w.Cancel(ctx, inv.ID); err != nil {
+		t.Fatalf("Cancel() error = %v", err)
+	}
+	if snap := mustSnapshot(t, store, inv); snap.Invoice.Status != invoice.StatusCancelled || snap.AmountSeenUTari != 0 {
+		t.Errorf("after cancel: status %q seen %d, want cancelled / 0: the cancel recorded the payment as seen", snap.Invoice.Status, snap.AmountSeenUTari)
+	}
+
+	if _, err := w.ReconcileClosed(ctx, wallet.lookup, time.Now().Add(-24*time.Hour)); err != nil {
+		t.Fatalf("ReconcileClosed() error = %v", err)
+	}
+	if row := ledgerRowOf(t, store, inv.ID, "12"); row == nil || row.Status != invoice.StatusRejected {
+		t.Errorf("ledger row %+v after the look-back, want rejected", row)
+	}
+	wantWebhooks(EventInvoiceCancelled)
+}
+
 // A transient failure recording a held transaction leaves the invoice for the next
 // sweep, rather than expiring it without the payment.
 func TestExpiryGate_HeldTransactionRecordFailureIsRetried(t *testing.T) {
@@ -268,6 +311,100 @@ func TestHeldTransactionsAreForgottenOnceRecorded(t *testing.T) {
 	}
 	if n := len(w.held.list(inv.PaymentID)); n != 0 {
 		t.Errorf("%d held transaction(s) still remembered, want 0", n)
+	}
+}
+
+// A late layer-1 payment the wallet reports rejected, on an invoice that expiry
+// holds for a wallet check or that the settle grace keeps open, is recorded as
+// rejected as soon as the gateway has a date for it, although any other late
+// payment is held there: at once when a wallet check finds it, and at the next
+// wallet check when a live event, which carries no date, reports it first. It pays
+// nothing and changes nothing on the invoice: its status stays, no webhook is
+// queued, and nothing stays held for it.
+func TestLateRejectedLayer1PaymentIsRecordedOnceDated(t *testing.T) {
+	type setup struct {
+		store        *invoice.Store
+		w            *Watcher
+		wallet       *fakeWallet
+		inv          *invoice.Invoice
+		status       string   // the invoice's status before the rejected payment
+		events       []string // the webhooks queued before it
+		wantWebhooks func(...string)
+	}
+	held := func(t *testing.T) setup {
+		wallet := newFakeWallet(100)
+		store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+		inv := heldOverdueInvoice(t, store, w, wallet, "order-late-rejected-held")
+		return setup{store, w, wallet, inv, invoice.StatusPending, nil, wantWebhooks}
+	}
+	// grace has no expiry gate, so that only the settle grace holds a late
+	// payment back.
+	grace := func(t *testing.T) setup {
+		ctx := context.Background()
+		wallet := newFakeWallet(100)
+		store, webhookStore := setupStores(t)
+		w := NewWatcher(store, webhookStore, &spySender{}, testCallbackURL, nil).
+			WithSettleGrace(time.Hour).
+			WithConfirmationDepth(10, wallet.tipHeight, wallet.lookup)
+		inv, err := store.Create(ctx, "order-late-rejected-grace", 1000, 30*time.Minute)
+		if err != nil {
+			t.Fatalf("create invoice: %v", err)
+		}
+		setExpiresAt(t, store, inv, time.Now().Add(-5*time.Minute))
+		backdateCreatedAt(t, store, inv, 40*time.Minute)
+		inv = mustInvoice(t, store, inv.ID)
+		onTime := minedTxn(oneSidedUnconfirmed, 11, 1000, 98) // in flight
+		onTime.Timestamp = uint64(inv.ExpiresAt.Add(-2 * time.Minute).Unix())
+		wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{onTime}
+		if _, err := w.Reconcile(ctx, wallet.lookup); err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+		mustExpire(t, w, 0) // the grace keeps it open
+		return setup{store, w, wallet, inv, invoice.StatusSeen, []string{EventPaymentSeen}, func(want ...string) {
+			t.Helper()
+			wantEvents(t, webhookStore, want...)
+		}}
+	}
+	for _, tc := range []struct {
+		name      string
+		setup     func(t *testing.T) setup
+		liveEvent bool
+	}{
+		{"held for a wallet check, found by a wallet check", held, false},
+		{"held for a wallet check, reported by a live event first", held, true},
+		{"settle grace, found by a wallet check", grace, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := tc.setup(t)
+			ctx := context.Background()
+			rejected := inboundCompletedTxn(tari_generated.TransactionStatus_TRANSACTION_STATUS_REJECTED, 12, 1000)
+			rejected.Timestamp = uint64(time.Now().Add(-30 * time.Second).Unix()) // after the expires_at
+			s.wallet.txns[s.inv.PaymentID] = append(s.wallet.txns[s.inv.PaymentID], rejected)
+
+			if tc.liveEvent {
+				s.w.handleEvent(ctx, inboundEventWithAmount(s.inv.PaymentID, "Rejected", "12", 1000))
+				if row := ledgerRowOf(t, s.store, s.inv.ID, "12"); row != nil {
+					t.Fatalf("ledger row %+v after the live event, want none: the gateway has no date for it yet", row)
+				}
+				if held := s.w.held.list(s.inv.PaymentID); len(held) != 1 || held[0].txStatus != invoice.StatusRejected {
+					t.Fatalf("held = %+v after the live event, want the rejection held for the next wallet check", held)
+				}
+			}
+			if _, err := s.w.Reconcile(ctx, s.wallet.lookup); err != nil {
+				t.Fatalf("Reconcile() error = %v", err)
+			}
+
+			if row := ledgerRowOf(t, s.store, s.inv.ID, "12"); row == nil || row.Status != invoice.StatusRejected {
+				t.Fatalf("ledger row %+v, want rejected at once", row)
+			}
+			if got := mustInvoice(t, s.store, s.inv.ID); got.Status != s.status || got.AmountReceivedUTari != 0 {
+				t.Errorf("Status = %q, received = %d; want %s, 0: a refusal changes nothing on the invoice", got.Status, got.AmountReceivedUTari, s.status)
+			}
+			if held := s.w.held.list(s.inv.PaymentID); len(held) != 0 {
+				t.Errorf("held = %+v, want nothing held for the refused payment", held)
+			}
+			s.wantWebhooks(s.events...)
+		})
 	}
 }
 
@@ -329,7 +466,7 @@ func TestCancel_PaymentSentJustBeforeACancelIsReportedLate(t *testing.T) {
 		if replacement.ID == inv.ID {
 			t.Fatal("no replacement invoice was created")
 		}
-		wallet.outputs = []ootle.Output{out("utxo-1", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}
+		wallet.outputs = []walletd.UTXO{out("utxo-1", 1000, inv.PaymentID, walletd.OutputUnspent, true)}
 		mustPoll(t, p, 1)
 		check(t, store, inv, replacement, wantWebhooks)
 	})
@@ -438,7 +575,7 @@ func TestOotlePoll_HeldLateOutputIsLoggedOnce(t *testing.T) {
 	if err := store.SetLastCountedOotlePoll(ctx, time.Now().Add(-30*time.Second)); err != nil {
 		t.Fatalf("SetLastCountedOotlePoll() error = %v", err)
 	}
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-late", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true)}}
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)}}
 	p := w.NewOotlePoller(wallet.list)
 	logged := captureLog(t)
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -94,6 +95,12 @@ type Watcher struct {
 	// running on its own goroutine instead.
 	worker *webhook.Worker
 	async  bool
+
+	// afterCommit is a seam for tests, nil otherwise: recordDecidedTx calls it
+	// right after its database transaction has committed, and so released the
+	// invoice's row lock, so that a test can close the invoice in that moment,
+	// as the expiry sweep or a cancel running then would.
+	afterCommit func()
 }
 
 // NewWatcher builds a Watcher. callbackURL is the merchant's configured webhook
@@ -193,6 +200,16 @@ func mapStatus(status string) string {
 // records and reports confirmed money that arrives on one.
 func isTerminalStatus(status string) bool {
 	return invoice.TerminalStatuses[status]
+}
+
+// isLedgerStatus reports whether status is one the ledger records a transaction in:
+// invoice.StatusSeen, StatusConfirmed or StatusRejected.
+func isLedgerStatus(status string) bool {
+	switch status {
+	case invoice.StatusSeen, invoice.StatusConfirmed, invoice.StatusRejected:
+		return true
+	}
+	return false
 }
 
 // Run opens the wallet's transaction-event stream and processes events until the
@@ -425,7 +442,9 @@ var mergeableEvents = map[string]bool{
 //     on-time payment, it is not recorded yet (errHeldForWallet): the grace is for
 //     on-time payments only. Past the deadline, if the sweep has not closed the
 //     invoice yet, it is closed here first, unless expiry is still waiting for a
-//     wallet check: then the transaction is not recorded yet either.
+//     wallet check: then the transaction is not recorded yet either. A rejected
+//     one is not held in either case: it is recorded at once, as it can neither
+//     pay the invoice nor keep it open, and the invoice is left open.
 //   - A newly confirmed transaction on a closed invoice is still recorded in the
 //     received total and reported: "payment.overpaid" on a confirmed invoice,
 //     "payment.late" on an expired/cancelled/rejected one. The invoice's status is
@@ -458,6 +477,10 @@ func (w *Watcher) applyTransaction(ctx context.Context, paymentID, txID, status 
 //     keeps open for an on-time payment. The grace is for that payment: recorded,
 //     a late payment would count towards the invoice.
 //
+// A rejected transaction in the first or the last case is not held: it is recorded
+// at once (recordDecidedTx), with the invoice left open, so that the refusal is in
+// the ledger, and survives a restart of the gateway, before the invoice is decided.
+//
 // It is not a failure: callers leave the transaction for a later wallet check (a
 // Reconcile pass while the invoice is open, ReconcileClosed or a live event once it
 // is closed, the next Ootle poll) and do not count it against the completeness of
@@ -482,9 +505,44 @@ var errHeldForWallet = errors.New("eventwatcher: invoice is waiting for a wallet
 // for the wallet) is an undated layer-1 transaction on an open invoice past its
 // expires_at: it returns errHeldForWallet.
 func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, txID, txStatus, status string, amount uint64, observedAt time.Time) ([]*webhook.Delivery, error) {
+	deliveries, _, err := w.applyDecided(ctx, chain, paymentID, txID, amount, observedAt, ledgerDecision{txStatus: txStatus, walletStatus: status}, nil)
+	return deliveries, err
+}
+
+// ledgerDecision is what applyDecided records for one transaction.
+type ledgerDecision struct {
+	// skip leaves the ledger as it is: nothing is recorded or held for the
+	// transaction, nothing else changes, and applyDecided succeeds.
+	skip bool
+	// txStatus is the ledger status recorded for the transaction (confirmed, seen
+	// or rejected), and walletStatus the wallet's status text recorded beside it.
+	txStatus     string
+	walletStatus string
+}
+
+// decideFunc decides what applyDecided records for a transaction, once inv, the
+// invoice it pays, is locked: row is the transaction's ledger row, nil when the
+// ledger has none (invoice.Store.LedgerRowTx). It must not change inv.
+type decideFunc func(inv *invoice.Invoice, row *invoice.LedgerRow) ledgerDecision
+
+// applyDecided is applyChainTransaction with what is recorded for the transaction
+// decided under the invoice's row lock, so that a chain can decide each
+// transaction against what the ledger already holds for it. With decide nil it
+// records given and reads no ledger row: that is applyChainTransaction, which
+// records the status the wallet reports. Otherwise decide decides, after the
+// invoice is locked and found to be on chain. A failure to read the transaction's
+// ledger row fails the call, and so does a decision that names no ledger status
+// (invoice_transactions.status has no CHECK constraint, so the ledger would take
+// any text), both with nothing recorded. A decision to skip returns before
+// anything is recorded or held, and leaves the ledger as it was. Whatever is
+// decided then goes through the same ledger and lifecycle rules (recordDecidedTx).
+//
+// It returns the decision it applied, or the zero ledgerDecision when it decided
+// nothing: the payment ID matches no invoice, or the invoice is on another chain.
+func (w *Watcher) applyDecided(ctx context.Context, chain, paymentID, txID string, amount uint64, observedAt time.Time, given ledgerDecision, decide decideFunc) ([]*webhook.Delivery, ledgerDecision, error) {
 	tx, err := w.invoiceStore.Pool().Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("begin tx: %w", err)
+		return nil, ledgerDecision{}, fmt.Errorf("begin tx: %w", err)
 	}
 	// Rollback after a successful Commit is a harmless no-op (pgx.ErrTxClosed).
 	defer func() { _ = tx.Rollback(ctx) }()
@@ -495,15 +553,39 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 			// Not for an invoice in this database. Logged once per payment ID
 			// per run, together with the others the pass met, not on a line
 			// per payment (unknown.go).
-			w.unknown.note(chain, paymentID, txID, amount)
-			return nil, nil
+			w.unknown.note(chain, paymentID, txID, strconv.FormatUint(amount, 10))
+			return nil, ledgerDecision{}, nil
 		}
-		return nil, fmt.Errorf("lookup invoice: %w", err)
+		return nil, ledgerDecision{}, fmt.Errorf("lookup invoice: %w", err)
 	}
 	if inv.Chain != chain {
 		log.Printf("eventwatcher: WRONG CHAIN: a payment on chain %q (tx_id=%s, amount=%d) quotes payment_id %q, which belongs to invoice %s on chain %q — not counted", chain, txID, amount, paymentID, inv.ID, inv.Chain)
-		return nil, nil
+		return nil, ledgerDecision{}, nil
 	}
+	decision := given
+	if decide != nil {
+		row, err := w.invoiceStore.LedgerRowTx(ctx, tx, inv.ID, txID)
+		if err != nil {
+			return nil, ledgerDecision{}, fmt.Errorf("ledger row for invoice %s: %w", inv.ID, err)
+		}
+		decision = decide(inv, row)
+		if !decision.skip && !isLedgerStatus(decision.txStatus) {
+			return nil, ledgerDecision{}, fmt.Errorf("invoice %s: no ledger status decided for tx_id=%s (got %q)", inv.ID, txID, decision.txStatus)
+		}
+	}
+	if decision.skip {
+		return nil, decision, nil
+	}
+	deliveries, err := w.recordDecidedTx(ctx, tx, inv, chain, paymentID, txID, decision.txStatus, decision.walletStatus, amount, observedAt)
+	return deliveries, decision, err
+}
+
+// recordDecidedTx is the rest of applyDecided, in its database transaction tx with
+// inv, the invoice paymentID belongs to, locked and on chain: it records the
+// transaction as txStatus, with the wallet's status text beside it, and applies
+// the lifecycle rules (see applyTransaction), committing tx unless it fails or the
+// transaction is held (errHeldForWallet).
+func (w *Watcher) recordDecidedTx(ctx context.Context, tx pgx.Tx, inv *invoice.Invoice, chain, paymentID, txID, txStatus, status string, amount uint64, observedAt time.Time) ([]*webhook.Delivery, error) {
 	if observedAt.IsZero() && chain == invoice.ChainL1 && w.gate.enabled && !isTerminalStatus(inv.Status) && time.Now().After(inv.ExpiresAt) {
 		// Dated now, this transaction would be late for good, whether or not
 		// expiry is holding the invoice (it may be open for the settle grace),
@@ -513,6 +595,24 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 		log.Printf("eventwatcher: invoice %s is past its expires_at and tx_id=%s has no date from the wallet's records yet; it is left for the next wallet check, which dates it by its block", inv.ID, txID)
 		w.held.note(paymentID, heldTx{txID: txID, txStatus: txStatus, walletStatus: status, amount: amount})
 		return nil, errHeldForWallet
+	}
+	if txStatus == invoice.StatusRejected {
+		// A refusal supersedes whatever was held for the transaction (a
+		// payment seen before, say), and from here on it is never held: it is
+		// recorded whatever the invoice's state, unless the ledger already
+		// counts the transaction. What was held is dropped now, under the
+		// invoice's row lock and before anything is written, not once the
+		// commit has succeeded as for other transactions (commit). The expiry
+		// sweep and Cancel read what is held only once they hold that lock
+		// (expireOne, cancelOne): one that closed the invoice right after this
+		// commit, or after this attempt failed, would otherwise record the
+		// stale entry in the refusal's place (closeInvoiceTx), and an Ootle
+		// output that looked clean by then would be counted from it. A
+		// refusal that is not recorded is decided again: the Ootle poller
+		// keeps it held back and does not mark the output done
+		// (OotlePoller.Poll), and the next layer-1 wallet check reads the
+		// wallet's record again.
+		w.held.forget(paymentID, txID)
 	}
 
 	total, alreadyConfirmed, err := w.invoiceStore.RecordTransactionTx(ctx, tx, inv.ID, txID, amount, txStatus, status, observedAt)
@@ -543,9 +643,24 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 	}
 	// commit commits, leaving the invoice in status final. The transaction is no
 	// longer held, and once the invoice is closed nothing is held for it.
+	//
+	// Except for a refusal's (dropped above), what was held is forgotten only
+	// once the commit has succeeded: a commit that fails leaves the invoice and
+	// what is held for it as they were, for whatever closes the invoice to
+	// record. A close can take the row lock between the commit and the forget
+	// only if the invoice stays open, and a held transaction is recorded on an
+	// open invoice only once a wallet check has dated on time a layer-1
+	// transaction that a live event left undated (a held Ootle output stays
+	// late). With the confirmation depth the gateway sets, what such an event
+	// left is seen or rejected: recorded by the close over what was just
+	// committed, it pays nothing (a confirmed row is never overwritten), and
+	// ConfirmDue and ReconcileClosed replace it from the wallet's record.
 	commit := func(final string) ([]*webhook.Delivery, error) {
 		if err := tx.Commit(ctx); err != nil {
 			return nil, fmt.Errorf("commit tx: %w", err)
+		}
+		if w.afterCommit != nil {
+			w.afterCommit()
 		}
 		w.held.forget(paymentID, txID)
 		if isTerminalStatus(final) {
@@ -561,8 +676,26 @@ func (w *Watcher) applyChainTransaction(ctx context.Context, chain, paymentID, t
 	// still open. It never pays the invoice or changes its status.
 	txIsLate := summary.TxFirstSeenAt.After(inv.ExpiresAt)
 	if deadline := w.deadline(inv, summary); !isTerminalStatus(currentStatus) && txIsLate {
+		inGrace := !now.After(deadline)
+		if txStatus == invoice.StatusRejected && (inGrace || w.heldForWallet(chain, deadline)) {
+			// A refusal is recorded at once, although any other late
+			// transaction is left for a later wallet check here (below). A
+			// rejected row cannot decide the invoice: it adds nothing to
+			// amount_received_utari (only confirmed rows do), and it is
+			// neither seen nor on time in flight (LedgerSummaryTx counts seen
+			// rows only), so it neither pays the invoice nor keeps it open.
+			// The invoice's status is left as it is, and nothing is queued.
+			// Held instead, the refusal would live only in memory
+			// (Watcher.held, and the Ootle poller's heldBack): after a
+			// restart of the gateway before the invoice was decided, an
+			// Ootle output refused when it was first seen would be decided
+			// again from what the wallet then lists, and counted if it looked
+			// clean by then. Recorded, it stays refused (decideOotle). What was
+			// held for it before has already been dropped (above).
+			return commit(currentStatus)
+		}
 		held := heldTx{txID: txID, txStatus: txStatus, walletStatus: status, amount: amount, observedAt: observedAt}
-		if !now.After(deadline) {
+		if inGrace {
 			// The settle grace keeps the invoice open for an on-time payment
 			// still waiting to confirm. The grace is for that payment only:
 			// recorded now, a confirmed late payment would count towards the

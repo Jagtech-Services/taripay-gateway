@@ -36,7 +36,6 @@ import (
 	"github.com/Jagtech-Services/taripay-gateway/internal/httpauth"
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
 	"github.com/Jagtech-Services/taripay-gateway/internal/logline"
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 	"github.com/Jagtech-Services/taripay-gateway/internal/walletconn"
 	"github.com/Jagtech-Services/taripay-gateway/internal/webhook"
 )
@@ -461,7 +460,10 @@ func main() {
 	if cfg.OotleWalletdURL == "" {
 		ootleHealth = ootleOff(ctx, invoiceStore.ListNonTerminal)
 	} else {
-		client := ootle.NewClient(cfg.OotleWalletdURL, cfg.OotleWalletdAPIKey)
+		client, err := newOotleClient(cfg)
+		if err != nil {
+			log.Fatalf("gateway: %v", err)
+		}
 		ootleHealth, err = startOotle(ctx, client, cfg, time.Duration(cfg.OotlePollSeconds)*time.Second, eventwatcher.DefaultOotleListLag, invoiceStore, watcher)
 		if err != nil {
 			log.Fatalf("gateway: %v", err)

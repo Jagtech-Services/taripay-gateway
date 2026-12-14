@@ -3,9 +3,11 @@ package config
 import (
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle"
 	"github.com/Jagtech-Services/go-tari-lib/v3/address"
 )
 
@@ -132,6 +134,24 @@ func TestLoad_Network(t *testing.T) {
 	for _, bad := range []string{"testnet", "main", "esme", "otl_esm_"} {
 		if _, err := Load(Flags{Network: bad}); err == nil || !strings.Contains(err.Error(), "mainnet, esmeralda") {
 			t.Errorf("network %q: error = %v, want an error listing the valid names", bad, err)
+		}
+	}
+}
+
+// The network setting also checks the Ootle wallet daemon's account, by the
+// network its address belongs to (ootle.Address.Network). So every name the
+// setting accepts must be a network go-tari-grpc-lib's ootle package knows, under
+// the same name, and every network that package knows must be accepted.
+func TestNetworks_MatchTheOotleLibrary(t *testing.T) {
+	for _, name := range Networks {
+		n, err := ootle.ParseNetwork(name)
+		if err != nil || n.String() != name {
+			t.Errorf("ootle.ParseNetwork(%q) = %v, %v; want the network named %q", name, n, err, name)
+		}
+	}
+	for _, n := range ootle.Networks() {
+		if !slices.Contains(Networks, n.String()) {
+			t.Errorf("Ootle network %q (address prefix %s) is not accepted by the network setting", n, n.HRP())
 		}
 	}
 }

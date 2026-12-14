@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle"
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/walletd"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -22,7 +24,6 @@ import (
 	"github.com/Jagtech-Services/taripay-gateway/internal/db"
 	"github.com/Jagtech-Services/taripay-gateway/internal/eventwatcher"
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 	"github.com/Jagtech-Services/taripay-gateway/internal/webhook"
 )
 
@@ -30,23 +31,29 @@ import (
 // test can share.
 type syncOotleClient struct {
 	mu           sync.Mutex
-	account      ootle.Account
+	account      walletd.AccountGetResponse
 	listErr      error
 	accountCalls int
 	listCalls    int
 }
 
-func (f *syncOotleClient) GetAccount(ctx context.Context, _ string) (ootle.Account, error) {
+var _ ootleWalletClient = (*syncOotleClient)(nil)
+
+func (f *syncOotleClient) GetAccount(ctx context.Context, _ walletd.ComponentAddressOrName) (walletd.AccountGetResponse, error) {
+	return f.GetDefaultAccount(ctx)
+}
+
+func (f *syncOotleClient) GetDefaultAccount(ctx context.Context) (walletd.AccountGetResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.accountCalls++
 	if err := ctx.Err(); err != nil {
-		return ootle.Account{}, err
+		return walletd.AccountGetResponse{}, err
 	}
 	return f.account, nil
 }
 
-func (f *syncOotleClient) ListOutputs(ctx context.Context, _, _ string, _ func(ootle.Output) bool) ([]ootle.Output, error) {
+func (f *syncOotleClient) ListStealthUTXOs(ctx context.Context, _ walletd.StealthUTXOsListRequest, _ func(*walletd.UTXO) bool) ([]walletd.UTXO, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.listCalls++
@@ -128,7 +135,7 @@ func TestStartOotle(t *testing.T) {
 	store, pool := newTestStore(t)
 	watcher := eventwatcher.NewWatcher(store, webhook.NewStore(pool), nil, "", nil)
 	client := &syncOotleClient{
-		account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress},
+		account: testOotleAccount(t, testOotleAddress),
 		listErr: errors.New("daemon still starting"),
 	}
 	cfg := &config.Config{Network: testOotleNetwork, OotleResourceAddress: ootle.NativeTariResourceAddress}
@@ -227,9 +234,8 @@ func TestStartOotle(t *testing.T) {
 	// The daemon now serves another account under the configured name while an
 	// invoice issued for the old one is open: every poll stops at the account
 	// check, lists nothing and does not count.
-	client.set(func(f *syncOotleClient) {
-		f.account = ootle.Account{ComponentAddress: "component_cd", Address: testOtherOotleAddress}
-	})
+	other := testOotleAccount(t, testOtherOotleAddress)
+	client.set(func(f *syncOotleClient) { f.account = other })
 	daemonCalls := func() int { a, l := client.calls(); return a + l }
 	base := daemonCalls()
 	waitFor(t, "a poll after the switch", func() bool { return daemonCalls() >= base+2 })
@@ -258,12 +264,11 @@ func TestStartOotle(t *testing.T) {
 	if status != http.StatusCreated {
 		t.Fatalf("POST /invoice (ootle) on the new account: status = %d, want 201", status)
 	}
-	other, _ := ootle.ParseAddress(testOtherOotleAddress)
-	if addr, err := ootle.ParseAddress(moved.Address); err != nil || !addr.SameAccount(other) {
+	if addr, err := ootle.ParseAddress(moved.Address); err != nil || !addr.SameAccount(other.Address) {
 		t.Errorf("invoice address %q (%v) is not the new account's", moved.Address, err)
 	}
 	stop()
-	if logs := logBuf.String(); !strings.Contains(logs, "ootle wallet daemon check") || !strings.Contains(logs, "component_cd") {
+	if logs := logBuf.String(); !strings.Contains(logs, "ootle wallet daemon check") || !strings.Contains(logs, other.Account.ComponentAddress.String()) {
 		t.Errorf("poll loop log does not report the account change:\n%s", logs)
 	}
 }
@@ -278,8 +283,8 @@ func TestStartOotle_AccountChangedAcrossARestart(t *testing.T) {
 	watcher := eventwatcher.NewWatcher(store, webhook.NewStore(pool), nil, "", nil).WithExpiryGate(nil, 0, 0, 0)
 	ctx := context.Background()
 
-	// Before the restart: an invoice on account component_ab, now overdue.
-	before := newOotleWallet(&fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}, testOotleNetwork, "", ootle.NativeTariResourceAddress)
+	// Before the restart: an invoice on one account, now overdue.
+	before := newOotleWallet(&fakeOotleClient{account: testOotleAccount(t, testOotleAddress)}, testOotleNetwork, "", testNativeTari)
 	store.WithChainResolver(invoice.ChainOotle, before.invoiceAddress)
 	inv, _, err := store.CreateOrGetOn(ctx, invoice.ChainOotle, "order-old-account", 1000, time.Hour)
 	if err != nil {
@@ -289,8 +294,8 @@ func TestStartOotle_AccountChangedAcrossARestart(t *testing.T) {
 		t.Fatalf("backdate expires_at: %v", err)
 	}
 
-	// After it: the daemon serves component_yy.
-	client := &syncOotleClient{account: ootle.Account{ComponentAddress: "component_yy", Address: testOtherOotleAddress}}
+	// After it: the daemon serves another.
+	client := &syncOotleClient{account: testOotleAccount(t, testOtherOotleAddress)}
 	logBuf := &syncBuffer{}
 	prevLog := log.Writer()
 	log.SetOutput(logBuf)
@@ -327,9 +332,8 @@ func TestStartOotle_AccountChangedAcrossARestart(t *testing.T) {
 	}
 
 	// The daemon serves the invoice's account again.
-	client.set(func(f *syncOotleClient) {
-		f.account = ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}
-	})
+	original := testOotleAccount(t, testOotleAddress)
+	client.set(func(f *syncOotleClient) { f.account = original })
 	waitFor(t, "a poll that counts", func() bool { return !watcher.WalletCheckedAt(invoice.ChainOotle).IsZero() })
 	if err := health(ctx); err != nil {
 		t.Errorf("health once the invoice's account is served = %v, want nil", err)
@@ -349,10 +353,10 @@ func TestStartOotle_ResourceChangedAcrossARestart(t *testing.T) {
 	store, pool := newTestStore(t)
 	watcher := eventwatcher.NewWatcher(store, webhook.NewStore(pool), nil, "", nil).WithExpiryGate(nil, 0, 0, 0)
 	ctx := context.Background()
-	account := ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}
+	account := testOotleAccount(t, testOotleAddress)
 
 	// Before the restart: an invoice in the old resource, now overdue.
-	before := newOotleWallet(&fakeOotleClient{account: account}, testOotleNetwork, "", testOldOotleResource)
+	before := newOotleWallet(&fakeOotleClient{account: account}, testOotleNetwork, "", mustOotleResource(testOldOotleResource))
 	store.WithChainResolver(invoice.ChainOotle, before.invoiceAddress).WithOotleResource(testOldOotleResource)
 	inv, _, err := store.CreateOrGetOn(ctx, invoice.ChainOotle, "order-old-resource", 1000, time.Hour)
 	if err != nil {
@@ -475,8 +479,8 @@ func TestOotleOff_ReportsOpenOotleInvoices(t *testing.T) {
 
 // A wallet daemon on another network stops the gateway before anything is wired.
 func TestStartOotle_WrongNetworkIsFatal(t *testing.T) {
-	client := &syncOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}
-	_, err := startOotle(context.Background(), client, &config.Config{Network: "mainnet"}, time.Second, time.Second, nil, nil)
+	client := &syncOotleClient{account: testOotleAccount(t, testOotleAddress)}
+	_, err := startOotle(context.Background(), client, &config.Config{Network: "mainnet", OotleResourceAddress: ootle.NativeTariResourceAddress}, time.Second, time.Second, nil, nil)
 	if !errors.Is(err, config.ErrWrongNetwork) {
 		t.Fatalf("startOotle() error = %v, want ErrWrongNetwork", err)
 	}
@@ -487,7 +491,7 @@ func TestStartOotle_WrongNetworkIsFatal(t *testing.T) {
 func TestGuardOotleResolver(t *testing.T) {
 	watcher := eventwatcher.NewWatcher(nil, nil, nil, "", nil)
 	var listErr error
-	poller := watcher.NewOotlePoller(func(context.Context, func(ootle.Output) bool) ([]ootle.Output, error) { return nil, listErr })
+	poller := watcher.NewOotlePoller(func(context.Context, func(*walletd.UTXO) bool) ([]walletd.UTXO, error) { return nil, listErr })
 	interval := 15 * time.Second
 	now := time.Now()
 	health := ootlePollHealth(watcher, interval, func() time.Time { return now })
@@ -519,9 +523,9 @@ func TestGuardOotleResolver(t *testing.T) {
 // A poll checks the daemon's account before listing: if the check fails nothing is
 // listed and the poll does not count as a look at the wallet.
 func TestOotleWallet_PollOutputsChecksFirst(t *testing.T) {
-	client := &fakeOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}}
+	client := &fakeOotleClient{account: testOotleAccount(t, testOotleAddress)}
 	var open []*invoice.Invoice
-	w := newOotleWallet(client, testOotleNetwork, "merchant", ootle.NativeTariResourceAddress).
+	w := newOotleWallet(client, testOotleNetwork, "merchant", testNativeTari).
 		withOpenInvoices(func(context.Context) ([]*invoice.Invoice, error) { return open, nil })
 	watcher := eventwatcher.NewWatcher(nil, nil, nil, "", nil)
 	poller := watcher.NewOotlePoller(w.pollOutputs)
@@ -530,8 +534,8 @@ func TestOotleWallet_PollOutputsChecksFirst(t *testing.T) {
 		t.Fatalf("Poll() error = %v", err)
 	}
 	checked := watcher.WalletCheckedAt(invoice.ChainOotle)
-	if checked.IsZero() || client.listAccount != "component_ab" {
-		t.Fatalf("first poll: checked at %v, listed account %q", checked, client.listAccount)
+	if checked.IsZero() || client.listedAccount() != componentOf(t, testOotleAddress) {
+		t.Fatalf("first poll: checked at %v, listed account %q", checked, client.listedAccount())
 	}
 	issued, err := w.invoiceAddress("payment-1")
 	if err != nil {
@@ -540,13 +544,13 @@ func TestOotleWallet_PollOutputsChecksFirst(t *testing.T) {
 	open = []*invoice.Invoice{{ID: uuid.New(), Chain: invoice.ChainOotle, Address: issued}}
 
 	// The daemon now serves another account, and an invoice for the old one is open.
-	client.listAccount = ""
-	client.account = ootle.Account{ComponentAddress: "component_cd", Address: testOtherOotleAddress}
-	if _, err := poller.Poll(context.Background()); err == nil || !strings.Contains(err.Error(), "component_cd") {
+	client.listReq = nil
+	client.account = testOotleAccount(t, testOtherOotleAddress)
+	if _, err := poller.Poll(context.Background()); err == nil || !strings.Contains(err.Error(), componentOf(t, testOtherOotleAddress)) {
 		t.Errorf("Poll() after the account changed: error = %v, want the account check's", err)
 	}
-	if client.listAccount != "" {
-		t.Errorf("the poll listed account %q after the check failed", client.listAccount)
+	if client.listReq != nil {
+		t.Errorf("the poll listed account %q after the check failed", client.listedAccount())
 	}
 	if got := watcher.WalletCheckedAt(invoice.ChainOotle); !got.Equal(checked) {
 		t.Errorf("WalletCheckedAt = %v after a failed check, want %v", got, checked)
@@ -603,7 +607,7 @@ func TestRunOotlePollLoop_LogsARepeatedFailureOnce(t *testing.T) {
 }
 
 // probingOotleClient is a syncOotleClient whose daemon answers the gateway's
-// anonymous-auth probe (ootle.Client.AnonymousAuthAccepted).
+// anonymous-auth probe (walletd.Client.AnonymousAuthAccepted).
 type probingOotleClient struct {
 	*syncOotleClient
 	open   bool
@@ -639,7 +643,7 @@ func TestStartOotle_WarnsWhenTheDaemonAsksForNoCredentials(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			watcher := eventwatcher.NewWatcher(store, webhook.NewStore(pool), nil, "", nil)
 			client := &probingOotleClient{
-				syncOotleClient: &syncOotleClient{account: ootle.Account{ComponentAddress: "component_ab", Address: testOotleAddress}},
+				syncOotleClient: &syncOotleClient{account: testOotleAccount(t, testOotleAddress)},
 				open:            tc.open,
 				err:             tc.err,
 			}

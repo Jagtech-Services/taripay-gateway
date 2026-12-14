@@ -21,8 +21,9 @@ const DefaultNetwork = "mainnet"
 // Networks lists the network names the network setting accepts. They are the key
 // strings of tari_common's Network type (tari-project/tari
 // common/src/configuration/network.rs), as go-tari-lib's address.Network.String
-// returns them for layer-1 addresses, and the same names internal/ootle gives the
-// Ootle address prefixes (tari-ootle crates/ootle_address/src/hrp.rs).
+// returns them for layer-1 addresses, and the same names go-tari-grpc-lib's
+// ootle.Networks gives the Ootle address prefixes (tari-ootle
+// crates/ootle_address/src/hrp.rs).
 var Networks = []string{"mainnet", "esmeralda", "nextnet", "stagenet", "igor", "localnet"}
 
 // ErrWrongNetwork is returned (wrapped) when a wallet's address belongs to a

@@ -11,14 +11,18 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/walletd"
+
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
+	"github.com/Jagtech-Services/taripay-gateway/internal/webhook"
 )
 
 // ListOotleOutputsFunc returns the outputs the merchant's Ootle wallet has received
-// in the resource invoices are paid in (ootle.Client.ListOutputs bound to the
-// configured resource and account) for which keep returns true, calling keep once
-// for each output in the order it reads them. A nil keep keeps every output.
+// in the resource invoices are paid in (go-tari-grpc-lib's
+// walletd.Client.ListStealthUTXOs bound to the configured resource and account)
+// for which keep returns true, calling keep once for each output in the order it
+// reads them. A nil keep keeps every output. keep must not retain the pointer it
+// is given.
 //
 // Anyone can add outputs to the wallet's list, so what a poll holds must not grow
 // with it. The poller's keep (outputSieve) drops, as the list is read, every output
@@ -28,7 +32,7 @@ import (
 // the database in one query, and only outputs whose payment ID belongs to an
 // invoice are kept. So the list function returns nothing to the poller, and holds
 // nothing for it.
-type ListOotleOutputsFunc func(ctx context.Context, keep func(ootle.Output) bool) ([]ootle.Output, error)
+type ListOotleOutputsFunc func(ctx context.Context, keep func(*walletd.UTXO) bool) ([]walletd.UTXO, error)
 
 // ootleLookupBatch is how many listed outputs the poller collects before it asks
 // the database, in one query, which of their payment IDs belong to an invoice
@@ -40,10 +44,12 @@ const ootleLookupBatch = 1000
 // OotlePoller finds payments to Ootle invoices. The Ootle wallet daemon has no
 // per-payment lookup, so each pass lists the wallet's received outputs and feeds
 // every one that carries an invoice's payment ID as its destination tag through
-// the same ledger and lifecycle rules as a layer-1 payment (applyChainTransaction):
-// part payments, top-ups, overpayments and late payments all behave the same on
-// both chains. The output's ID is its ledger transaction ID, so an output is
-// counted once however often it is listed.
+// the same ledger and lifecycle rules as a layer-1 payment (applyDecided): part
+// payments, top-ups, overpayments and late payments all behave the same on both
+// chains. What is recorded for an output is decided against its ledger row
+// (decideOotle), so an output is decided when it is first seen. The output's ID is
+// its ledger transaction ID, so an output is counted once however often it is
+// listed.
 //
 // An OotlePoller is not safe for concurrent use; run one Poll at a time.
 type OotlePoller struct {
@@ -57,12 +63,10 @@ type OotlePoller struct {
 	// cache: after a restart every output is fed through again, which the ledger
 	// makes harmless.
 	applied map[string]string
-	// heldBack remembers, per output ID, the date the poll that first saw an output
-	// gave it, for an output held back because its invoice was waiting for a wallet
-	// check (errHeldForWallet). Later polls date it the same way, not as an output
-	// they have just found: the poll that counts and releases the invoice moves the
-	// date new outputs get later, and the output had been listed before that.
-	heldBack map[string]time.Time
+	// heldBack remembers, per output ID, an output held back because its invoice
+	// was waiting for a wallet check (errHeldForWallet): the date the poll that
+	// first saw it gave it, and what was last decided for it (see heldOutput).
+	heldBack map[string]heldOutput
 	// lastComplete is when the pass new outputs are dated by started (see Poll): the
 	// last pass that listed and recorded every output and counted, in this run of
 	// the gateway or (stored in the database) an earlier one; until one has, the
@@ -92,7 +96,37 @@ func (w *Watcher) NewOotlePoller(list ListOotleOutputsFunc) *OotlePoller {
 	w.ootleView.mu.Lock()
 	w.ootleView.polled = true
 	w.ootleView.mu.Unlock()
-	return &OotlePoller{watcher: w, list: list, applied: map[string]string{}, heldBack: map[string]time.Time{}}
+	return &OotlePoller{watcher: w, list: list, applied: map[string]string{}, heldBack: map[string]heldOutput{}}
+}
+
+// heldOutput is what the poller remembers of an output held back because its
+// invoice was waiting for a wallet check (errHeldForWallet).
+//
+// dated is the date the poll that first saw it gave it. Later polls date it the
+// same way, not as an output they have just found: the poll that counts and
+// releases the invoice moves the date new outputs get later, and the output had
+// been listed before that.
+//
+// decision is what the last poll decided for it (decideOotle), which nothing has
+// recorded yet: the ledger has no row for a held output. recordDecidedTx records a
+// rejected output at once, held or not, so a refusal is in the ledger and survives
+// a restart of the gateway: decision is a refusal only when a poll refused a held
+// output and could not record that (the poll fails, and a later one records the
+// refusal). Otherwise what is held is an output decided confirmed or seen. The
+// next poll decides against it as if it were the output's ledger row, so that an
+// output is decided when it is first seen whether or not its invoice was holding
+// it: one decided confirmed stays counted if the merchant's wallet then spends it,
+// and one decided seen is refused if it then shows a problem. The watcher
+// remembers the same decision to record it when the invoice closes (Watcher.held),
+// but it forgets it when the output is refused or another payment closes the
+// invoice; the poller keeps it until the output is recorded. Neither survives a
+// restart of the gateway: after one, a held output is decided again from what the
+// wallet then lists, so one decided confirmed that the merchant's wallet has spent
+// since is refused as first seen Spent, and no payment.late is sent for it
+// (docs/DEPLOYMENT.md, "Ootle outputs first seen Spent").
+type heldOutput struct {
+	dated    time.Time
+	decision ledgerDecision
 }
 
 // WithResource makes the poller count only outputs the daemon lists in resource,
@@ -101,34 +135,6 @@ func (w *Watcher) NewOotlePoller(list ListOotleOutputsFunc) *OotlePoller {
 func (p *OotlePoller) WithResource(resource string) *OotlePoller {
 	p.resource = resource
 	return p
-}
-
-// ootleOutputStatus maps a wallet output to the ledger's transaction status.
-//
-// Ootle finalises a transaction when it commits; there is no confirmation depth
-// to wait for, so an output the wallet reports on chain is confirmed. A spent or
-// burnt output was necessarily on chain first (the merchant has since moved it),
-// so it stays confirmed. "Invalid" is the wallet's word for an output that will
-// never be spendable, treated like a rejected layer-1 transaction. Anything else
-// is known to the wallet but not yet on chain.
-//
-// That holds only for an output the merchant alone can spend. One that is not
-// (ootle.Output.CreditProblem: a condition-tree output whose conditions the payer
-// can meet, a frozen one, one in another resource) is rejected whatever its status:
-// the payer could take it back once the store has shipped, and the wallet would
-// then list it as Spent, which must not read as the merchant having moved it.
-// resource is the resource invoices are paid in ("" skips that check).
-func ootleOutputStatus(o ootle.Output, resource string) string {
-	switch {
-	case o.CreditProblem(resource) != "":
-		return invoice.StatusRejected
-	case o.Status == ootle.OutputStatusInvalid:
-		return invoice.StatusRejected
-	case o.OnChain, o.Status == ootle.OutputStatusSpent, o.Status == ootle.OutputStatusBurnt:
-		return invoice.StatusConfirmed
-	default:
-		return invoice.StatusSeen
-	}
 }
 
 // Poll runs one pass. It returns how many outputs it fed through the ledger (new
@@ -141,9 +147,10 @@ func ootleOutputStatus(o ootle.Output, resource string) string {
 // (neverRecordable) is the exception: it is logged for manual review and skipped,
 // and does not stop the pass counting. An output first seen after the deadline of
 // an invoice the expiry sweep is holding, or after the expires_at of one the settle
-// grace keeps open for an on-time payment, is not a failure either: it is left for
-// a pass after the invoice has been decided (errHeldForWallet), and keeps the date
-// the pass that first saw it gave it. Nor is an output whose payment ID matches no
+// grace keeps open for an on-time payment, is not a failure either: unless it is
+// refused, which is recorded at once, it is left for a pass after the invoice has
+// been decided (errHeldForWallet), and keeps the date the pass that first saw it
+// gave it (see heldOutput). Nor is an output whose payment ID matches no
 // invoice in this database: it is set aside as the list is read (outputSieve,
 // which looks payment IDs up a batch at a time), and its payment ID is logged once
 // per run of the gateway, together with the others the pass met (unknownPayments).
@@ -233,37 +240,62 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 	observedAt := p.lastComplete.Add(-lag)
 	applied, failed := 0, 0
 	var firstFailure error
-	for _, o := range outputs {
+	for _, u := range outputs {
 		if ctx.Err() != nil {
 			return applied, ctx.Err()
 		}
-		if !p.wanted(o) {
+		if !p.wanted(&u) {
 			// The list function is asked to drop these as it reads them; a
 			// second check costs nothing.
 			continue
 		}
-		paymentID := string(o.DestinationTag)
-		problem := o.CreditProblem(p.resource)
-		state := outputState(o, problem)
-		walletStatus := fmt.Sprintf("ootle output %s, on chain: %t", o.Status, o.OnChain)
-		if problem != "" {
-			// Recorded as rejected (ootleOutputStatus), so the ledger and the
-			// admin UI show it, and reported for review once it is recorded.
-			walletStatus += ", NOT COUNTED: " + problem
+		paymentID := string(u.DestinationTag())
+		sighting := sightOotle(u, p.resource)
+		txID := sighting.id
+		state := outputState(u, sighting.problem)
+		held, isHeld := p.heldBack[txID]
+		if !isHeld {
+			held.dated = observedAt
 		}
-		dated, heldBack := p.heldBack[o.ID]
-		if !heldBack {
-			dated = observedAt
+		// report is the line decideOotle asks to be logged once its decision
+		// stands: once it is recorded, or the ledger is left as it was.
+		var report string
+		decide := func(inv *invoice.Invoice, row *invoice.LedgerRow) ledgerDecision {
+			fromHeld := row == nil && isHeld
+			if fromHeld {
+				row = &invoice.LedgerRow{Status: held.decision.txStatus, WalletStatus: held.decision.walletStatus}
+			}
+			decision, line := decideOotle(sighting, inv, row)
+			report = line
+			if decision.skip && fromHeld {
+				// Nothing has been recorded for a held output: what was decided
+				// for it stands, and is recorded once its invoice has been
+				// decided.
+				decision = held.decision
+			}
+			return decision
 		}
-		deliveries, err := p.watcher.applyChainTransaction(ctx, invoice.ChainOotle, paymentID, o.ID, ootleOutputStatus(o, p.resource), walletStatus, o.Value, dated)
+		var deliveries []*webhook.Delivery
+		var decision ledgerDecision
+		var err error
+		if amount, fits := u.Value.Uint64(); fits {
+			deliveries, decision, err = p.watcher.applyDecided(ctx, invoice.ChainOotle, paymentID, txID, amount, held.dated, ledgerDecision{}, decide)
+		} else {
+			// An Ootle amount is 128 bits; the ledger's is 64 (and holds at
+			// most math.MaxInt64, which RecordTransactionTx enforces for the
+			// rest). Never read as some other value.
+			err = fmt.Errorf("%w: amount %s exceeds BIGINT range", invoice.ErrInvalidTransaction, sighting.value)
+		}
 		if errors.Is(err, errHeldForWallet) {
 			// Late on an invoice expiry is holding, or that the settle grace
-			// keeps open: left (uncached) for a poll after the invoice has
-			// been decided. Not a failure, or the poll that decides it could
-			// never complete. It keeps the date this poll gave it.
-			if !heldBack {
-				p.heldBack[o.ID] = dated
-			}
+			// keeps open, and not refused (a refusal is recorded at once):
+			// left (uncached) for a poll after the invoice has been decided.
+			// Not a failure, or the poll that decides it could never
+			// complete. It keeps the date this poll gave it, and what this
+			// poll decided for it; what decideOotle reports is logged once
+			// that is recorded.
+			held.decision = decision
+			p.heldBack[txID] = held
 			continue
 		}
 		if err != nil && neverRecordable(err) {
@@ -272,23 +304,34 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 			// none would be issued, and Ootle would be reported down for good. It
 			// is reported once per run of the gateway (and again if its state
 			// changes) and otherwise left alone.
-			log.Printf("eventwatcher: poll ootle: output %s (payment_id=%q, value %d, %s) can never be recorded and is skipped: %v — NEEDS MANUAL REVIEW", o.ID, paymentID, o.Value, walletStatus, err)
-			p.applied[o.ID] = state
-			delete(p.heldBack, o.ID)
+			log.Printf("eventwatcher: poll ootle: output %s (payment_id=%q, value %s, %s) can never be recorded and is skipped: %v — NEEDS MANUAL REVIEW", txID, paymentID, sighting.value, sighting.walletStatus(), err)
+			p.applied[txID] = state
+			delete(p.heldBack, txID)
 			continue
 		}
 		if err != nil {
+			if isHeld && decision.txStatus == invoice.StatusRejected {
+				// This poll refused a held output but could not record the
+				// refusal (recordDecidedTx dropped what the watcher held for it
+				// first). The next poll decides it from the refusal, not from
+				// what was held before, which would have it counted if it
+				// looked clean by then: a refusal is never reversed.
+				held.decision = decision
+				p.heldBack[txID] = held
+			}
 			failed++
 			if firstFailure == nil {
-				firstFailure = fmt.Errorf("output %s (payment_id=%q): %w", o.ID, paymentID, err)
+				firstFailure = fmt.Errorf("output %s (payment_id=%q): %w", txID, paymentID, err)
 			}
 			continue
 		}
-		p.applied[o.ID] = state
-		delete(p.heldBack, o.ID)
+		// Recorded, or the ledger was left as it was: either way the output's
+		// state has been fed through the ledger.
+		p.applied[txID] = state
+		delete(p.heldBack, txID)
 		applied++
-		if problem != "" {
-			p.reportNotCounted(ctx, o, paymentID, problem)
+		if report != "" {
+			log.Print(report)
 		}
 		p.watcher.attemptAll(ctx, deliveries)
 	}
@@ -321,16 +364,17 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 	return applied, nil
 }
 
-// wanted reports whether a pass has anything to do with o: it carries an invoice's
+// wanted reports whether a pass has anything to do with u: it carries an invoice's
 // payment ID and a value, and it is new or its state has changed since the poller
 // last fed it through the ledger. Every payment ID the gateway issues is a
 // canonical UUID string, so anything else is skipped before it costs a database
-// call. It is the keep function Poll passes to the list function.
-func (p *OotlePoller) wanted(o ootle.Output) bool {
-	if !isInvoicePaymentID(string(o.DestinationTag)) || o.Value == 0 {
+// call. The list function is asked to keep only the outputs it accepts
+// (outputSieve).
+func (p *OotlePoller) wanted(u *walletd.UTXO) bool {
+	if u.Value.IsZero() || !isInvoicePaymentID(string(u.DestinationTag())) {
 		return false
 	}
-	return p.applied[o.ID] != outputState(o, o.CreditProblem(p.resource))
+	return p.applied[u.Address.ID.String()] != outputState(*u, u.CreditProblem(p.resource))
 }
 
 // outputSieve is the keep function of one poll (see ListOotleOutputsFunc). It
@@ -354,18 +398,18 @@ func (p *OotlePoller) wanted(o ootle.Output) bool {
 type outputSieve struct {
 	p     *OotlePoller
 	ctx   context.Context
-	batch []ootle.Output
-	kept  []ootle.Output
+	batch []walletd.UTXO
+	kept  []walletd.UTXO
 	err   error
 }
 
-// keep takes o if the poll wants it, and always returns false: the sieve holds
-// what it keeps itself.
-func (s *outputSieve) keep(o ootle.Output) bool {
-	if s.err != nil || !s.p.wanted(o) {
+// keep takes a copy of u if the poll wants it, and always returns false: the sieve
+// holds what it keeps itself.
+func (s *outputSieve) keep(u *walletd.UTXO) bool {
+	if s.err != nil || !s.p.wanted(u) {
 		return false
 	}
-	s.batch = append(s.batch, o)
+	s.batch = append(s.batch, *u)
 	if len(s.batch) >= ootleLookupBatch {
 		s.flush()
 	}
@@ -384,30 +428,42 @@ func (s *outputSieve) flush() {
 		return
 	}
 	ids := make([]string, 0, len(s.batch))
-	for _, o := range s.batch {
-		ids = append(ids, string(o.DestinationTag))
+	for _, u := range s.batch {
+		ids = append(ids, string(u.DestinationTag()))
 	}
 	known, err := store.KnownPaymentIDs(s.ctx, ids)
 	if err != nil {
 		s.err = err
 		return
 	}
-	for _, o := range s.batch {
-		paymentID := string(o.DestinationTag)
+	for i, u := range s.batch {
+		paymentID := ids[i]
 		if known[paymentID] {
-			s.kept = append(s.kept, o)
+			s.kept = append(s.kept, u)
 			continue
 		}
-		s.p.watcher.unknown.note(invoice.ChainOotle, paymentID, o.ID, o.Value)
-		s.p.applied[o.ID] = outputState(o, o.CreditProblem(s.p.resource))
-		delete(s.p.heldBack, o.ID)
+		txID := u.Address.ID.String()
+		s.p.watcher.unknown.note(invoice.ChainOotle, paymentID, txID, u.Value.String())
+		s.p.applied[txID] = outputState(u, u.CreditProblem(s.p.resource))
+		delete(s.p.heldBack, txID)
 	}
 }
 
 // outputState is what the poller remembers of an output it has fed through the
 // ledger (OotlePoller.applied): a change in any part is fed through again.
-func outputState(o ootle.Output, problem string) string {
-	return fmt.Sprintf("%s/%t/%s", o.Status, o.OnChain, problem)
+//
+// problem is only the first problem CreditProblem finds, so the frozen flag is
+// kept as well. Freezing or unfreezing an output listed Spent, Invalid or in a
+// status this release does not know leaves that problem as it was, but for one
+// listed Spent or in an unknown status it changes what decideOotle decides
+// (sightOotle also checks the output as if it were Unspent). Without the flag, a
+// counted payment the wallet listed Spent before it listed it frozen (a wallet
+// daemon with indexer_trust "trust" can mark a frozen output Spent first) would
+// only be reported (PAYMENT COUNTED BEFORE THIS CHECK) after a restart of the
+// gateway, and an output in an unknown status that is then frozen would stay
+// seen until then instead of being refused.
+func outputState(u walletd.UTXO, problem string) string {
+	return fmt.Sprintf("%s/%t/%t/%s", u.Status, u.IsOnChain, u.IsFrozen, problem)
 }
 
 // datedByText names the poll new outputs are dated by, for the log.
@@ -419,43 +475,6 @@ func (p *OotlePoller) datedByText() string {
 		return "the last poll that counted"
 	}
 	return "the first poll since the gateway started"
-}
-
-// reportNotCounted logs an output that carries an Ootle invoice's payment ID but is
-// not counted as a payment (problem, from ootle.Output.CreditProblem), once per
-// state of the output per run of the gateway (the caller's applied cache). An output
-// whose payment ID matches no Ootle invoice is left to the unknown-payment log
-// (unknown.go), so a flood of such outputs is not a line each.
-//
-// The ledger never takes back a confirmed transaction (invoice.RecordTransactionTx),
-// so an output a release before these checks (8ad504e) had already counted as
-// confirmed stays counted and keeps paying its invoice although it is now recorded
-// as rejected. That is reported as what it is, PAYMENT COUNTED BEFORE THIS CHECK,
-// rather than as not paying the invoice: the order may have shipped against it.
-func (p *OotlePoller) reportNotCounted(ctx context.Context, o ootle.Output, paymentID, problem string) {
-	store := p.watcher.invoiceStore
-	if store == nil {
-		return
-	}
-	inv, err := store.GetByPaymentID(ctx, paymentID)
-	switch {
-	case errors.Is(err, invoice.ErrNotFound):
-		return
-	case err != nil:
-		log.Printf("eventwatcher: poll ootle: PAYMENT NOT COUNTED: output %s (payment_id=%q, value %d, status %s) is not counted as a payment, because %s; it is recorded as rejected (the invoice could not be read: %v) — NEEDS MANUAL REVIEW", o.ID, paymentID, o.Value, o.Status, problem, err)
-		return
-	case inv.Chain != invoice.ChainOotle:
-		return
-	}
-	ledger, err := store.TransactionStatus(ctx, inv.ID, o.ID)
-	switch {
-	case err == nil && ledger == invoice.StatusConfirmed:
-		log.Printf("eventwatcher: poll ootle: PAYMENT COUNTED BEFORE THIS CHECK: invoice %s (order_ref=%q, status %q) has an output %s (value %d, status %s) carrying its payment ID that this release would not count as a payment, because %s. An earlier release of the gateway already counted it as confirmed, and it stays counted: it is part of the invoice's amount received, and paid it if that covered the amount. If the order was shipped against it, the merchant may not be able to keep these funds — NEEDS MANUAL REVIEW: check the order, and settle with the customer outside the gateway", inv.ID, inv.OrderRef, inv.Status, o.ID, o.Value, o.Status, problem)
-	case err != nil && !errors.Is(err, invoice.ErrNotFound):
-		log.Printf("eventwatcher: poll ootle: PAYMENT NOT COUNTED: invoice %s (order_ref=%q, status %q) has an output %s (value %d, status %s) carrying its payment ID that is not counted as a payment, because %s. It is recorded as rejected, unless an earlier release already counted it as confirmed, which then stays counted (the ledger could not be read to tell: %v). Do not ship against it — NEEDS MANUAL REVIEW: check the invoice's ledger in the admin UI, and settle with the customer outside the gateway", inv.ID, inv.OrderRef, inv.Status, o.ID, o.Value, o.Status, problem, err)
-	default:
-		log.Printf("eventwatcher: poll ootle: PAYMENT NOT COUNTED: invoice %s (order_ref=%q, status %q) has an output %s (value %d, status %s) carrying its payment ID that is not counted as a payment, because %s. It is recorded as rejected and does not pay the invoice. Do not ship against it — NEEDS MANUAL REVIEW: settle with the customer outside the gateway", inv.ID, inv.OrderRef, inv.Status, o.ID, o.Value, o.Status, problem)
-	}
 }
 
 // loadLastCounted reads the start of the last pass that counted in an earlier run

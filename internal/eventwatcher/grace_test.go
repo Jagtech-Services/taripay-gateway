@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/ootle/walletd"
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 
 	"github.com/Jagtech-Services/taripay-gateway/internal/invoice"
-	"github.com/Jagtech-Services/taripay-gateway/internal/ootle"
 )
 
 // The settle grace keeps an invoice open past its expires_at for an on-time
@@ -260,20 +260,21 @@ func TestSettleGrace_LateOotleOutputDoesNotPay(t *testing.T) {
 	store, w, wantWebhooks := ootleStores(t)
 	w.WithSettleGrace(time.Hour)
 	inv := ootleInvoice(t, store, "order-ootle-grace", 1000)
-	// Seen in time, not committed yet.
-	wallet := &walletOutputs{outputs: []ootle.Output{out("utxo-on-time", 1, inv.PaymentID, ootle.OutputStatusUnspent, false)}}
+	// Seen in time, not committed yet (synthetic: see
+	// TestOotlePoll_PartPaymentThenTopUp).
+	wallet := &walletOutputs{outputs: []walletd.UTXO{out("utxo-on-time", 1, inv.PaymentID, walletd.OutputLockedUnconfirmed, false)}}
 	p := w.NewOotlePoller(wallet.list)
 	mustPoll(t, p, 1)
 	makeOverdue(t, store, inv)
 
 	// The full amount arrives after the deadline, inside the grace.
-	wallet.outputs = append(wallet.outputs, out("utxo-late", 1000, inv.PaymentID, ootle.OutputStatusUnspent, true))
+	wallet.outputs = append(wallet.outputs, out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true))
 	mustPoll(t, p, 0)
 	mustExpire(t, w, 0)
 	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusSeen || got.AmountReceivedUTari != 0 {
 		t.Fatalf("in the grace: status %q received %d, want seen / 0", got.Status, got.AmountReceivedUTari)
 	}
-	if _, ok := p.heldBack["utxo-late"]; !ok {
+	if _, ok := p.heldBack[txID("utxo-late")]; !ok {
 		t.Errorf("the late output is not held back: %v", p.heldBack)
 	}
 

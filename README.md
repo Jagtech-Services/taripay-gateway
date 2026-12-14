@@ -475,7 +475,7 @@ Go (no cgo, no Tari SDK).
 | `TARIPAY_OOTLE_WALLETD_URL` / `ootle_walletd_url` (flag `-ootle-walletd-url`) | none: Ootle off | The wallet daemon's JSON-RPC address, e.g. `http://127.0.0.1:5100`: an absolute `http://` or `https://` URL with a host and no `?` query, `#` or `@` after the host, or the gateway does not start. The daemon serves plain HTTP: an `http://` URL to an IP address other than loopback, or to a name with a dot in it, is logged as `INSECURE` (use the same host or Docker network, or a VPN or TLS proxy). Redirects are not followed. |
 | `TARIPAY_OOTLE_WALLETD_API_KEY` / `ootle_walletd_api_key` | none | A wallet daemon API key, sent as a bearer token. Without one the gateway requests short-lived read-only tokens, which only works when the daemon runs with authentication `none`, and logs `INSECURE`: such a daemon gives anyone who can reach it any permission, spending included. The gateway also asks the daemon at every start whether it hands out tokens without credentials, and logs `INSECURE` if it does, key or not. |
 | `TARIPAY_OOTLE_ACCOUNT` / `ootle_account` | the wallet's default account | Name of the account that receives payments. |
-| `TARIPAY_OOTLE_RESOURCE_ADDRESS` / `ootle_resource_address` | native Tari | The one resource Ootle invoices are paid in. `amount_utari` is in that resource's smallest unit (microtari for native Tari). Written `resource_` and 64 hex digits; the prefix may be left out and the digits may be upper case, as the wallet daemon accepts, and the gateway uses the daemon's own form (`resource_` and lower-case hex). Anything else stops the gateway at startup. |
+| `TARIPAY_OOTLE_RESOURCE_ADDRESS` / `ootle_resource_address` | native Tari | The one resource Ootle invoices are paid in. `amount_utari` is in that resource's smallest unit (microtari for native Tari). Written `resource_` and 64 hex digits; the prefix may be left out and the digits may be upper case, as the wallet daemon accepts, and the gateway uses the daemon's own form (`resource_` and lower-case hex). Anything else stops the gateway at startup. The owner of a resource other than native Tari can freeze payments in it after they were counted, and may be able to burn them, and its rules may let others do the same, so the gateway warns at startup (docs/DEPLOYMENT.md, "Wallet daemon indexer trust"). Such a payment stays counted, and is logged with `PAYMENT COUNTED BEFORE THIS CHECK` once the wallet lists it frozen or burnt. |
 | `TARIPAY_OOTLE_POLL_SECONDS` / `ootle_poll_seconds` | `15` | How often received outputs are checked. |
 
 Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 ones
@@ -485,23 +485,59 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
   chain is `confirmed` at once; there is no confirmation depth.
 - Only stealth transfers that carry the tag are matched. A payment sent to the
   merchant's address without the tag (or by a wallet that drops it) arrives in the
-  wallet but is not attributed to any invoice.
+  wallet but is not attributed to any invoice. The tag travels in the output's memo. A
+  payer's wallet that puts its own address in the memo (the daemon's
+  `attach_sender_address`) carries the invoice's tag there too, and the payment is
+  matched as usual; a transfer that sets an empty `destination_tag` drops it. Either
+  way the payer chooses the tag, so it only says which invoice a payment is for, never
+  that it may be counted.
 - A payment only counts towards an invoice on its own chain.
 - Only an output the merchant's account alone can spend counts: a **key-path**
   stealth output (`pay_to` a stealth public key, the wallet daemon's default for a
-  transfer), not frozen, in the configured resource. A payer can instead lock an
-  output with a condition tree (`pay_to` `AccessRule`, `TemplateFunction` or
-  `Conditions`, TIP-0006), alone or next to a key path; whoever the conditions name,
-  for example the payer, can then spend it back after the store has shipped. Such an
-  output, a frozen one, one in another resource, and one whose spend authorization
-  the daemon does not report in a form the gateway knows (an older or newer daemon)
-  never pays an invoice. It is recorded on the invoice as `rejected` and logged once
-  with `PAYMENT NOT COUNTED ... NEEDS MANUAL REVIEW`; settle with the customer outside
-  the gateway. A frozen output is checked again on every poll and counts once it is
-  unfrozen. An output that a release before these checks had already counted as
-  confirmed stays counted (the ledger never takes a confirmed payment back) and is
-  logged instead with `PAYMENT COUNTED BEFORE THIS CHECK ... NEEDS MANUAL REVIEW`:
-  its invoice may have been paid, and the order shipped, with it.
+  transfer), not frozen, in the configured resource, that the wallet holds as the
+  account's own (`Unspent`, `LockedForSpend` or `LockedUnconfirmed`). A payer can
+  instead lock an output with a condition tree (`pay_to` `AccessRule`,
+  `TemplateFunction` or `Conditions`, TIP-0006), alone or next to a key path; whoever
+  the conditions name, for example the payer, can then spend it back after the store
+  has shipped. A payer can also send an output whose spend key is their own: the
+  wallet stores it as `Invalid`, and lists it as `Spent` once the payer has spent it
+  back. So none of these ever pays an invoice: an output locked by conditions, a
+  frozen one, one in another resource, one whose spend authorization the daemon does
+  not report in a form the gateway knows (an older or newer daemon), one the wallet
+  marks `Invalid`, one it lists as `Burnt` (the resource's issuer destroyed its
+  value), and one the gateway first sees as `Spent`, as the wallet's list cannot show
+  who spent it. It is recorded on the invoice as `rejected` and logged with
+  `PAYMENT NOT COUNTED ... NEEDS MANUAL REVIEW`; settle with the customer outside the
+  gateway, which has no way to accept it afterwards. An output first seen `Spent` is
+  most often one the merchant's own wallet spent while the gateway was not watching:
+  see "Ootle outputs first seen Spent" in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+- An output is decided when the gateway first sees it, and the decision stands:
+  - A refusal is never reversed. An output refused when first seen stays `rejected`
+    even if it later passes every check (a frozen output unfrozen, or an `Invalid`
+    one the wallet lists as `Unspent` again): a payer can make an output look clean
+    after it was refused. It is logged for review instead, once per run of the
+    gateway and again whenever the wallet lists it differently.
+  - A payment counted is never taken back. The merchant spending an output the
+    gateway counted is not reported. An output counted before that now fails a check
+    in another way (frozen, burnt or invalidated after it was counted), or that a
+    release before these checks counted while the wallet already listed it `Spent` or
+    `Burnt`, stays counted and is logged with `PAYMENT COUNTED BEFORE THIS CHECK ...
+    NEEDS MANUAL REVIEW`: its invoice may have been paid, and the order shipped,
+    with it.
+  - An output in a status this release does not know (a newer wallet daemon's) is
+    recorded as `seen`, which does not pay the invoice, and logged with `OOTLE OUTPUT
+    NOT COUNTED YET ... NEEDS MANUAL REVIEW`. It counts once the wallet lists it
+    `Unspent` or `LockedForSpend` on chain, and is refused if the wallet lists it
+    `Spent`, `Invalid` or `Burnt`.
+  - An output first seen while its invoice is held for a wallet check, or kept open
+    by the settle grace, is decided then too. A refusal is recorded at once, so it
+    stands across a restart of the gateway like any other. An output that would
+    count is only recorded once the invoice has been decided (it came after the
+    invoice's `expires_at`, so it never pays the invoice: it is reported as
+    `payment.late` or `payment.overpaid`). If the gateway restarts in between, it
+    decides that output again from what the wallet then lists: one the merchant's
+    wallet has spent meanwhile is then refused as first seen `Spent`, and no
+    `payment.late` is sent for it.
 - An output the gateway can never record is logged with `NEEDS MANUAL REVIEW` and
   skipped: it does not count towards its invoice, and it does not stop polls
   completing. In practice that is an output whose value, alone or added to what the
@@ -668,12 +704,12 @@ and can be paid again).
   default 60, `0` to disable). The grace period is for on-time payments only: a
   payment made after `expires_at` never counts towards the invoice, however soon it
   confirms. While the grace period keeps the invoice open, such a payment is not
-  recorded on it (it does not show in `amount_seen_utari` or
-  `amount_received_utari`); once the invoice has been decided it is recorded and
-  reported, as `payment.late` if the invoice expires (in the same step, so
-  `invoice.expired` already carries it) or as `payment.overpaid` if an on-time
-  payment confirms it. A time-locked on-time payment (see above) keeps the invoice
-  open for the grace period like any other unconfirmed one.
+  recorded on it unless the gateway refuses it (see below), and it does not show in
+  `amount_seen_utari` or `amount_received_utari`; once the invoice has been decided
+  it is recorded and reported, as `payment.late` if the invoice expires (in the
+  same step, so `invoice.expired` already carries it) or as `payment.overpaid` if an
+  on-time payment confirms it. A time-locked on-time payment (see above) keeps the
+  invoice open for the grace period like any other unconfirmed one.
 - **Expiry waits for the wallet.** An unpaid invoice is only expired once the gateway
   can tell that a payment made before its deadline would have been found. For Ootle
   that is a complete poll of the wallet daemon that counts and started at least two
@@ -727,7 +763,13 @@ and can be paid again).
   been decided. If the invoice is then expired
   (or cancelled), the payment is recorded in the same step, so `invoice.expired`
   carries any confirmed amount and the closed invoice shows the payment in
-  `amount_seen_utari` or `amount_received_utari` from the moment it closes. The one-minute margin, the two-minute
+  `amount_seen_utari` or `amount_received_utari` from the moment it closes. A
+  payment the gateway refuses (a layer-1 transaction the wallet reports rejected,
+  or an Ootle output it does not count) is recorded as `rejected` as soon as the
+  gateway has a date for it, which neither pays the invoice nor keeps it open: at
+  once for an Ootle output or a layer-1 transaction found by a wallet check; a
+  layer-1 rejection reported by a live event waits for the next wallet check, within
+  two minutes. The one-minute margin, the two-minute
   settle time, the 20-minute stuck limit, the 10-block catch-up allowance and the
   40-minute health limit are provisional. An invoice that is held keeps its status
   (usually `pending`; it can also be `seen` or `underpaid`) with an `expires_at` in the

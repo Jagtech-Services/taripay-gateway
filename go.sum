@@ -1,7 +1,7 @@
 filippo.io/edwards25519 v1.2.0 h1:crnVqOiS4jqYleHd9vaKZ+HKtHfllngJIiOpNpoJsjo=
 filippo.io/edwards25519 v1.2.0/go.mod h1:xzAOLCNug/yB62zG1bQ8uziwrIqIuxhctzJT18Q77mc=
-github.com/Jagtech-Services/go-tari-grpc-lib/v3 v3.5.0 h1:Ee0Xvlt1ZZxqwbfNnmVvUKY1D1JzHsu5sXwjVHh3bRk=
-github.com/Jagtech-Services/go-tari-grpc-lib/v3 v3.5.0/go.mod h1:u10EGCEfaamBMoCegJCf8VX2OIQYBoWTjTqRXwR0AtU=
+github.com/Jagtech-Services/go-tari-grpc-lib/v3 v3.5.1-0.20261213174734-9ce94a6809b5 h1:hmSady/UmZjOMY+Z0+0ww6jVzVgNXB/IIt3I/JsLS9U=
+github.com/Jagtech-Services/go-tari-grpc-lib/v3 v3.5.1-0.20261213174734-9ce94a6809b5/go.mod h1:GuZHHub0vdWeDyHneYMJMBKKj3T+Yc6bsxEYX2t+jeQ=
 github.com/Jagtech-Services/go-tari-lib/v3 v3.1.0 h1:nPnAb8qCA85leFHTzp/cGZAnho6ZTY2peO7zVZwUjgQ=
 github.com/Jagtech-Services/go-tari-lib/v3 v3.1.0/go.mod h1:KE4oFYazbP4Ralwsoxn/qXn3QwrInaThIZ8yo07Hzn0=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
@@ -34,6 +34,8 @@ github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UV
 github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
+golang.org/x/crypto v0.61.0 h1:+NM0C+V6ik1W6g+IfnOCluS/oMe9xRcsUPWL5QRmLqU=
+golang.org/x/crypto v0.61.0/go.mod h1:TGXmdml0XUWQoOrnHpTCpkjJrNiVRC+uPNmK7V7E5Zs=
 golang.org/x/net v0.65.0 h1:NiZK95UyWpPSIeZVsl5H2z+a8qIkbdgqW0FklA2Bpmw=
 golang.org/x/net v0.65.0/go.mod h1:ZX1VKpGHFtZWlJzoohc4zR6CQMLvEsAdDFWxAOLWRwQ=
 golang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=

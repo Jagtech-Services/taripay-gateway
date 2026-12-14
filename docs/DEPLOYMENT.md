@@ -264,7 +264,7 @@ Ootle (layer 2), all optional:
 | `TARIPAY_OOTLE_WALLETD_URL` | `-ootle-walletd-url` | `ootle_walletd_url` | none | No. Ootle invoices are off until it is set. |
 | `TARIPAY_OOTLE_WALLETD_API_KEY` **Secret** | - | `ootle_walletd_api_key` | none | Needed unless the wallet daemon runs with authentication `none`. |
 | `TARIPAY_OOTLE_ACCOUNT` | - | `ootle_account` | the wallet's default account | No. |
-| `TARIPAY_OOTLE_RESOURCE_ADDRESS` | - | `ootle_resource_address` | native Tari, `resource_0101010101010101010101010101010101010101010101010101010101010101` | No. `resource_` and 64 hex digits (prefix optional, any case); anything else stops the gateway. |
+| `TARIPAY_OOTLE_RESOURCE_ADDRESS` | - | `ootle_resource_address` | native Tari, `resource_0101010101010101010101010101010101010101010101010101010101010101` | No. `resource_` and 64 hex digits (prefix optional, any case); anything else stops the gateway. Any resource but native Tari draws a startup warning: see [Wallet daemon indexer trust](#wallet-daemon-indexer-trust). |
 | `TARIPAY_OOTLE_POLL_SECONDS` | - | `ootle_poll_seconds` | `15` | No. Minimum 1. |
 
 Do not unset `TARIPAY_OOTLE_WALLETD_URL`, or change `TARIPAY_OOTLE_ACCOUNT` or
@@ -798,10 +798,12 @@ and looks like this. Its shape was checked against the daemon's source code on
 - To replace a key, create a new one, put it in `.env`, run `docker compose up -d`, and
   then revoke the old one in the daemon.
 
-Without a key, the gateway asks the daemon for a read-only session by itself. That only
-works when the daemon's authentication is `none`. A daemon with `webauthn` refuses that
-request; going by the daemon's source code, the gateway's log then shows
-`wallet daemon error 500: No webauthn finish login request present in request!`.
+Without a key, the gateway asks the daemon for a read-only session by itself, once for
+each kind of call, and reuses it until shortly before it expires. That only works when
+the daemon's authentication is `none`. A daemon with `webauthn` refuses that request;
+going by the daemon's source code, the gateway's log then shows
+`walletd: accounts.get_default: anonymous auth: auth.request: daemon error 500: No webauthn finish login request present in request!`
+(`accounts.get` when `TARIPAY_OOTLE_ACCOUNT` is set).
 
 Then set these in `.env`:
 
@@ -809,6 +811,39 @@ Then set these in `.env`:
 TARIPAY_OOTLE_WALLETD_URL=http://walletd:5100
 TARIPAY_OOTLE_WALLETD_API_KEY=<the key the daemon showed you>
 ```
+
+#### Wallet daemon indexer trust
+
+The wallet daemon learns about payments from an Ootle indexer. Its `indexer_trust`
+setting says how far it believes what the indexer serves:
+
+- `trust`, the default, takes the indexer at its word. A dishonest or compromised
+  indexer can make the daemon list payments that were never made, and the gateway
+  counts them. Use your own indexer, or one whose operator you trust.
+- `verify` checks what the indexer serves against the network's validator sets. But
+  when an output is frozen or unfrozen, the daemon takes the new version back
+  without checking whose it is (not fixed in tari-ootle 0.57.0).
+  Whoever can freeze an output can then make one the gateway must refuse, such as a
+  payment whose spend key is the payer's own, look like an ordinary payment before
+  the gateway sees it, and it is counted.
+
+Native Tari, the default `TARIPAY_OOTLE_RESOURCE_ADDRESS`, has no owner, and nobody
+can mint, burn, recall or freeze it (tari-ootle
+`applications/tari_ootle_app_utilities/src/genesis_resources.rs`,
+`get_stealth_tari_resource`), so the `verify` gap does not reach it. Another
+resource's owner can freeze its outputs whatever its rules say, and can burn them if
+it also holds the resource's secret view key; its rules may let others do the same.
+Nobody can recall a payment: recall takes funds out of vaults only, and a payment is
+a stealth output. A payment frozen or burnt after the gateway counted it stays
+counted, although the order may have shipped. The gateway logs it with
+`PAYMENT COUNTED BEFORE THIS CHECK` once the wallet lists it frozen or burnt (see
+[What to watch](#what-to-watch)). A wallet daemon with `indexer_trust` `trust` can
+list a frozen output as `Spent` first, and nothing is logged until it lists it
+frozen: the merchant spending a counted payment is not reported, and the gateway
+cannot tell that `Spent` output from one the merchant spent. The gateway logs a
+startup warning when `TARIPAY_OOTLE_RESOURCE_ADDRESS` is not native Tari. Accept Ootle
+payments only in a resource nobody can freeze or burn, or check each Ootle payment by
+hand before you ship.
 
 #### What payers and you should expect
 
@@ -818,11 +853,32 @@ TARIPAY_OOTLE_WALLETD_API_KEY=<the key the daemon showed you>
   and the invoice simply stays unpaid. Tell payers to allow for the fee.
 - A payment counts only if it is an ordinary stealth transfer the merchant's account
   alone can spend (the daemon's default). A payer can lock the output with conditions
-  (`pay_to` other than a stealth public key) so that they could spend it back later;
-  the gateway never counts such an output, records it as `rejected` and logs
-  `PAYMENT NOT COUNTED`. See the README for the details. This rule depends on the
-  daemon reporting each output's `auth`, as the tested version does; with a daemon
-  that does not, no Ootle payment counts.
+  (`pay_to` other than a stealth public key), or send one whose spend key is their own
+  (the wallet marks it `Invalid`), so that they could spend it back later. The gateway
+  never counts such an output, nor a burnt one, nor one it first sees already spent:
+  it records it as `rejected` and logs `PAYMENT NOT COUNTED`, and the refusal stands
+  even if the output looks clean later. See the README for the details. This rule
+  depends on the daemon reporting each output's `status`, `auth`, `is_burnt`,
+  `is_frozen` and `is_on_chain`, as the tested version does. An answer that leaves
+  any of them out fails the whole poll: Ootle invoices past their deadline are held
+  open, none are issued, and `GET /health` reports `ootle_connected: false`, until the
+  daemon is upgraded to a version that reports them.
+- Move money out of the receiving account only while the gateway is running and
+  `GET /health` reports `ootle_connected: true`. A transfer picks the outputs it spends
+  by itself, so it can spend a payment the gateway has not counted yet: one that
+  arrived while the gateway was stopped or not connected, or in the seconds since its
+  last poll. The gateway then first sees that payment as spent, cannot tell that the
+  merchant's own wallet spent it, and does not count it, so its invoice can expire
+  unpaid although the money arrived. A restart of the gateway can do the same to a
+  late payment, even after a transfer made while the gateway was running and
+  connected: a payment that arrives after its invoice's `expires_at` while the
+  invoice is still open (kept open by the settle grace, or held for a wallet check)
+  is only recorded once the invoice has been decided (the log says it
+  `is left for a later wallet check`). If the merchant's wallet spends it before then,
+  and the gateway restarts after the spend but before the invoice has been decided,
+  the restarted gateway first sees it spent and refuses it, and no `payment.late` is
+  sent for it. After a transfer, look for such lines: see
+  [Ootle outputs first seen Spent](#ootle-outputs-first-seen-spent).
 
 ### Step 5: start it and check
 
@@ -1333,7 +1389,13 @@ Other lines that would repeat are logged once: `the layer-1 wallet reports no ch
 height yet` until the wallet reports one, each payment ID that matches no invoice
 (see `no invoice found for` below), and each payment first seen after the deadline of
 an invoice held for a wallet check (`is left for a later wallet check`; logged again
-only if its status, amount or date changes, or after a restart of the gateway). Refused requests to the admin UI and the invoice API are logged at most about
+only if its status, amount or date changes, or after a restart of the gateway). A
+payment the gateway refuses is recorded as `rejected`, which pays nothing, as soon as
+the gateway has a date for it, rather than left for later: at once for an Ootle output
+or a layer-1 transaction a wallet check finds, while a layer-1 rejection reported by
+a live event waits for the next wallet check, which dates it (logged as
+`it is left for the next wallet check`). Refused requests to the admin UI and the
+invoice API are logged at most about
 once a second, with a count of the refusals in between. Most lines that are not
 limited are tied to a single event rather than a timer: a failed webhook delivery
 attempt (`webhook: ... attempt N failed`; each delivery's retries are spaced from 30
@@ -1366,8 +1428,9 @@ Log lines worth an alert:
 | `WRONG CHAIN` | A payment on one network quoted the payment ID of an invoice on the other. It was not counted. |
 | `possible reorg` | The wallet now reports a payment the gateway already confirmed as not confirmed. The gateway keeps it as confirmed. Check it by hand. |
 | `NEEDS MANUAL REVIEW` | A payment could not be recorded and was skipped, or an invoice was closed without one of its transactions. Check it by hand. |
-| `PAYMENT NOT COUNTED` | An Ootle output carries an invoice's payment ID but the merchant's account cannot spend it alone: it is locked by a condition tree (the payer may be able to spend it back), it is frozen, it is in another resource, or the daemon did not say how it may be spent. It is recorded as `rejected` and does not pay the invoice. Do not ship against it; settle with the customer. Logged once per output and state per run of the gateway. |
-| `PAYMENT COUNTED BEFORE THIS CHECK` | The same, for an output a release before these checks had already counted as `confirmed`. The ledger never takes back a confirmed payment, so it stays counted and still pays its invoice; the order may have shipped against funds the merchant cannot rely on. Check the order and settle with the customer. Logged once per output and state per run of the gateway, so after each restart. |
+| `PAYMENT NOT COUNTED` | An Ootle output carries an invoice's payment ID but is not counted as a payment: the merchant's account cannot spend it alone (it is locked by a condition tree, so the payer may be able to spend it back; it is frozen; it is in another resource; or the daemon did not say how it may be spent), the wallet marked it `Invalid` (its spend key may be the payer's) or `Burnt`, or the gateway first saw it already `Spent` (see [Ootle outputs first seen Spent](#ootle-outputs-first-seen-spent); that includes a late payment the gateway had decided but not recorded yet, as it waited for the invoice to be decided, if the merchant's wallet spent it and the gateway then restarted before the invoice was decided: no `payment.late` is sent for it). It is recorded as `rejected` and does not pay the invoice. The refusal stands even if the output looks clean later: the line then says the gateway `refused when it first saw it`. Do not ship against it; settle with the customer. The gateway has no way to accept it afterwards. Logged once per output and state per run of the gateway. |
+| `PAYMENT COUNTED BEFORE THIS CHECK` | An Ootle output the gateway counted as `confirmed` now fails one of the checks above in a way that is not the merchant spending it: it was frozen, burnt or invalidated after it was counted, or a release before these checks counted it although the wallet already listed it `Spent` or `Burnt`, or although the merchant's account could not spend it alone. The ledger never takes back a confirmed payment, so it stays counted and still pays its invoice; the order may have shipped against funds the merchant cannot rely on. Check the order and settle with the customer. Expect these after upgrading: see [Upgrading to a version that refuses spent, burnt and invalid Ootle outputs](#upgrading-to-a-version-that-refuses-spent-burnt-and-invalid-ootle-outputs). Logged once per output and state per run of the gateway, so after each restart. |
+| `OOTLE OUTPUT NOT COUNTED YET` | An Ootle output carries an invoice's payment ID, but the wallet lists it in a status this release does not know, probably because the wallet daemon is newer than the gateway. It is recorded as `seen`, which does not pay the invoice. It counts once the wallet lists it as `Unspent` or `LockedForSpend` on chain, and is refused if the wallet lists it as `Spent`, `Invalid` or `Burnt`. If the line keeps coming back, the gateway needs an update for that daemon. Logged once per output and state per run of the gateway. |
 | `no invoice found for` | The wallet holds payments whose payment ID has the form this gateway issues for invoices, but no invoice in this database has it (payments without such a payment ID are not logged here). Expect it after a database restore (payments to invoices created after the backup) or with a database other than the one that issued them. On Ootle, every poll goes through all of the wallet's outputs, so the first poll after a restore logs the payments to invoices the restore lost. On layer 1 the periodic wallet checks only look up the payment IDs of invoices in the database, so the line comes only from a live wallet event received while the gateway and its database are up: a payment that reached the wallet before the restart, while the gateway was stopped or while the database was down is not logged unless the wallet sends a new event for it. Each poll or live event that met such payment IDs for the first time since the gateway started logs how many, on which chain, and every one of them, each with a transaction ID (`tx_id`, layer 1) or output ID (`output`, Ootle) and amount. A line names at most 20 (a provisional limit); more take more lines, each marked with the ones it names, such as `(21-40 of 57)`. Each payment ID is logged once per run of the gateway (it remembers the last 10,000, a provisional limit), so a restart logs them again. One poll or wallet pass names at most 10,000 (the same provisional limit) and ends with a `WARNING: no invoice found for N more payment ID(s)` line counting the rest: that many is unlikely to come from a restore, and more likely someone sending the wallet dust tagged with made-up payment IDs, which pays no invoice. Check each against the store's orders; to check an order whose invoice is missing, look its payment ID up in the wallet. |
 | `correlation_id` | An internal error. The same ID was returned to the caller. |
 
@@ -1378,6 +1441,65 @@ reconnects, except while it keeps failing), `closed-invoice look-back: checked .
 `ootle poll loop: checked ... new or changed output(s) against the ledger`,
 `ttl sweep loop: expired ... invoice(s)`, `webhook: ... delivered on attempt ...`,
 `succeeding again` and `expiry: no invoices are held for a wallet check any more`.
+
+### Ootle outputs first seen Spent
+
+The wallet daemon's list of received outputs says that an output is spent, not who
+spent it. An output the gateway first sees already `Spent` may be one the merchant's
+own wallet spent, or one the payer took back: the wallet stores an output whose spend
+key is the payer's as `Invalid`, and lists it as `Spent` once the payer spends it. The
+gateway cannot tell these apart, so it does not count the output. It records it as
+`rejected` and logs a line that starts like this, wrapped here:
+
+```
+eventwatcher: poll ootle: PAYMENT NOT COUNTED: invoice <id> (order_ref="<ref>") has
+an output <output> (value <value>, status Spent) carrying its payment ID that the
+wallet lists as Spent, with no other problem, before the gateway saw it Unspent on
+chain.
+```
+
+A genuine payment ends up like this when the merchant's wallet spends it before the
+gateway has counted it:
+
+- a transfer out of the receiving account while the gateway was stopped, while
+  `GET /health` reported `ootle_connected: false`, or in the seconds between the
+  payment arriving and the gateway's next poll (a transfer picks the outputs it
+  spends by itself);
+- a database restore: payments to invoices in the backup that the wallet has spent
+  since the backup are first seen `Spent` by the restored gateway (see
+  [Backups](#backups));
+- a restart of the gateway while a late payment waited to be recorded: a payment
+  that arrives after its invoice's `expires_at` while the invoice is still open (kept
+  open by the settle grace, or held for a wallet check) is decided at once but only
+  recorded once the invoice has been decided (the log says it
+  `is left for a later wallet check`). If the merchant's wallet spends it before then,
+  and the gateway restarts after the spend but before the invoice has been decided,
+  the restarted gateway first sees it `Spent`, even if the transfer was made while
+  the gateway was running and connected. No `payment.late` is sent for it.
+
+The output does not pay its invoice, which can expire unpaid, and the store may then
+ask the customer to pay again. For each such line:
+
+1. Note the invoice, the `order_ref`, the output and its value.
+2. Find out whether the merchant's wallet spent it: look through the receiving
+   account's transactions, in the daemon's web interface or with its
+   `transactions.list` method (which needs a key with `transactions:read`; the
+   gateway's read-only key does not have it), for a transfer out made after the
+   payment arrived that could have spent it.
+3. If the merchant's wallet spent it, the customer paid: settle the order in the store
+   by hand, and do not ask the customer to pay again.
+4. If nothing the merchant did spent it, treat it as a payment the payer took back,
+   and do not ship against it.
+
+The gateway has no way to accept such an output afterwards. It stays `rejected` in the
+ledger, its invoice does not count it, and the line is logged again after each restart
+of the gateway. Moving money out of the receiving account only while the gateway is
+running and connected avoids the first case (see
+[What payers and you should expect](#what-payers-and-you-should-expect)), but not the
+restart case. If a transfer may have spent a late payment left for a later wallet
+check, wait until the gateway has recorded it (it then logs
+`PAYMENT ON CLOSED INVOICE` with the same `tx_id`, the output) before you restart the
+gateway, or check its invoice by hand after the restart.
 
 ## Webhooks
 
@@ -1590,6 +1712,59 @@ a test database of 118 invoices on both chains, in every status, without errors,
 database with no wallet: the row held the creation time of the one open Ootle
 invoice.
 
+### Upgrading to a version that refuses spent, burnt and invalid Ootle outputs
+
+Earlier versions counted an Ootle output the wallet listed as `Spent` or `Burnt` as a
+payment, even the first time they saw it, and counted an output they had refused once
+it looked clean (a frozen output once it was unfrozen). The README describes the
+rules that replace this. A ledger row an earlier version confirmed stays confirmed,
+so nothing that was paid becomes unpaid. Expect, after the upgrade:
+
+- A `PAYMENT COUNTED BEFORE THIS CHECK` line, at the first poll and again after every
+  restart, for each Ootle payment an earlier version counted although the wallet
+  already listed it `Spent` or `Burnt`, and for each counted payment that now fails a
+  check in another way. Each of them may have paid an order with money the merchant
+  does not hold: check each order, and settle with the customer outside the gateway.
+- No line for a payment an earlier version refused and later counted: its ledger row
+  only shows the state it was counted in. To find these, search the logs of earlier
+  versions for `PAYMENT NOT COUNTED` lines whose invoice was later paid.
+- `PAYMENT NOT COUNTED` lines for new outputs that earlier versions would have counted:
+  outputs the wallet marks `Burnt`, and outputs first seen `Spent` (see
+  [Ootle outputs first seen Spent](#ootle-outputs-first-seen-spent)).
+
+### Upgrading to a version that reads the wallet daemon through go-tari-grpc-lib
+
+The gateway now talks to the Ootle wallet daemon through go-tari-grpc-lib's client
+instead of one of its own. The database and the settings are unchanged, and an output
+keeps the `tx_id` an earlier version recorded it under, so nothing is counted twice.
+What changes:
+
+- Errors from the wallet daemon calls start `walletd: <method>:` instead of
+  `ootle: <method>:`, and the daemon's own errors read `daemon error <code>: <message>`
+  instead of `wallet daemon error <code>: <message>`. Update any alert that matches the
+  old texts. The texts the troubleshooting table quotes, such as `HTTP 421`, are
+  still there.
+- Answers are read strictly. A result that comes with an HTTP status outside 2xx is
+  not trusted (the daemon sends every answer with 200, so something else wrote it; a
+  result with another 2xx status, such as a proxy's `203`, is read like the daemon's
+  own), an output that leaves out `status`, `auth`, `is_burnt`, `is_frozen` or
+  `is_on_chain` fails the whole poll, and so does an account whose address does not
+  pay the account's own component. Ootle is reported down until the daemon answers in
+  full; the tested version does.
+- An output the daemon flags `is_burnt` under another status, as rows written before
+  it had a `Burnt` status are, is refused as burnt (`PAYMENT NOT COUNTED`).
+- An output whose value does not fit in 64 bits is logged `can never be recorded and
+  is skipped` with `NEEDS MANUAL REVIEW`, like one above the ledger's limit. Earlier
+  versions failed every poll on it, which held Ootle down.
+- Without an API key, the gateway asks the daemon for a token once for each kind of
+  call and reuses it, instead of before every call. Each request opens a session the
+  daemon keeps (at most 1024, after which it ends the one closest to expiry), so polling
+  could end other sessions, such as your own sign-in.
+- At startup, an answer to the credentials check that is neither a token nor the
+  daemon's refusal, such as a proxy's error, is logged as
+  `could not check whether the Ootle wallet daemon asks for credentials`. Earlier
+  versions took it for a refusal and said nothing.
+
 ### Going back
 
 If the newer version changed the database, the older program does not know the newer
@@ -1765,6 +1940,11 @@ expect this afterwards:
   first poll. Layer-1 payments are dated by their blocks. Ootle payments are dated from
   the last counted poll the backup holds, so they count as on time for invoices that
   were open in it.
+- Except an Ootle payment that the merchant's wallet has spent since the backup: the
+  restored gateway first sees it `Spent`, cannot tell who spent it, and does not count
+  it. It logs `PAYMENT NOT COUNTED` for it, and its invoice can expire unpaid although
+  the customer paid. Go through these lines before the store bills anyone again: see
+  [Ootle outputs first seen Spent](#ootle-outputs-first-seen-spent).
 - An invoice that was closed after the backup is open again, and is decided again
   under the rules in [Held invoices](#held-invoices). The store can receive a webhook
   for the same event a second time, with a new `delivery_id`.
