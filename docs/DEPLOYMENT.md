@@ -822,7 +822,7 @@ setting says how far it believes what the indexer serves:
   counts them. Use your own indexer, or one whose operator you trust.
 - `verify` checks what the indexer serves against the network's validator sets. But
   when an output is frozen or unfrozen, the daemon takes the new version back
-  without checking whose it is (reported to the Ootle project; not fixed in 0.57.0).
+  without checking whose it is (not fixed in tari-ootle 0.57.0).
   Whoever can freeze an output can then make one the gateway must refuse, such as a
   payment whose spend key is the payer's own, look like an ordinary payment before
   the gateway sees it, and it is counted.
