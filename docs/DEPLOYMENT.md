@@ -1376,7 +1376,9 @@ Other lines that would repeat are logged once: `the layer-1 wallet reports no ch
 height yet` until the wallet reports one, each payment ID that matches no invoice
 (see `no invoice found for` below), and each payment first seen after the deadline of
 an invoice held for a wallet check (`is left for a later wallet check`; logged again
-only if its status, amount or date changes, or after a restart of the gateway). Refused requests to the admin UI and the invoice API are logged at most about
+only if its status, amount or date changes, or after a restart of the gateway). A
+payment the gateway refuses is not left for later: it is recorded as `rejected` at
+once. Refused requests to the admin UI and the invoice API are logged at most about
 once a second, with a count of the refusals in between. Most lines that are not
 limited are tied to a single event rather than a timer: a failed webhook delivery
 attempt (`webhook: ... attempt N failed`; each delivery's retries are spaced from 30

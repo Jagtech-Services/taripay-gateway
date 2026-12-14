@@ -436,7 +436,9 @@ var mergeableEvents = map[string]bool{
 //     on-time payment, it is not recorded yet (errHeldForWallet): the grace is for
 //     on-time payments only. Past the deadline, if the sweep has not closed the
 //     invoice yet, it is closed here first, unless expiry is still waiting for a
-//     wallet check: then the transaction is not recorded yet either.
+//     wallet check: then the transaction is not recorded yet either. A rejected
+//     one is not held in either case: it is recorded at once, as it can neither
+//     pay the invoice nor keep it open, and the invoice is left open.
 //   - A newly confirmed transaction on a closed invoice is still recorded in the
 //     received total and reported: "payment.overpaid" on a confirmed invoice,
 //     "payment.late" on an expired/cancelled/rejected one. The invoice's status is
@@ -468,6 +470,10 @@ func (w *Watcher) applyTransaction(ctx context.Context, paymentID, txID, status 
 //   - one first seen after the expires_at of an invoice that the settle grace
 //     keeps open for an on-time payment. The grace is for that payment: recorded,
 //     a late payment would count towards the invoice.
+//
+// A rejected transaction in the first or the last case is not held: it is recorded
+// at once (recordDecidedTx), with the invoice left open, so that the refusal is in
+// the ledger, and survives a restart of the gateway, before the invoice is decided.
 //
 // It is not a failure: callers leave the transaction for a later wallet check (a
 // Reconcile pass while the invoice is open, ReconcileClosed or a live event once it
@@ -631,8 +637,25 @@ func (w *Watcher) recordDecidedTx(ctx context.Context, tx pgx.Tx, inv *invoice.I
 	// still open. It never pays the invoice or changes its status.
 	txIsLate := summary.TxFirstSeenAt.After(inv.ExpiresAt)
 	if deadline := w.deadline(inv, summary); !isTerminalStatus(currentStatus) && txIsLate {
+		inGrace := !now.After(deadline)
+		if txStatus == invoice.StatusRejected && (inGrace || w.heldForWallet(chain, deadline)) {
+			// A refusal is recorded at once, although any other late
+			// transaction is left for a later wallet check here (below). A
+			// rejected row cannot decide the invoice: it adds nothing to
+			// amount_received_utari (only confirmed rows do), and it is
+			// neither seen nor on time in flight (LedgerSummaryTx counts seen
+			// rows only), so it neither pays the invoice nor keeps it open.
+			// The invoice's status is left as it is, and nothing is queued.
+			// Held instead, the refusal would live only in memory
+			// (Watcher.held, and the Ootle poller's heldBack): after a
+			// restart of the gateway before the invoice was decided, an
+			// Ootle output refused when it was first seen would be decided
+			// again from what the wallet then lists, and counted if it looked
+			// clean by then. Recorded, it stays refused (decideOotle).
+			return commit(currentStatus)
+		}
 		held := heldTx{txID: txID, txStatus: txStatus, walletStatus: status, amount: amount, observedAt: observedAt}
-		if !now.After(deadline) {
+		if inGrace {
 			// The settle grace keeps the invoice open for an on-time payment
 			// still waiting to confirm. The grace is for that payment only:
 			// recorded now, a confirmed late payment would count towards the

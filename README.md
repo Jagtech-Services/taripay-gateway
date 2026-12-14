@@ -530,9 +530,14 @@ Ootle invoices follow the same lifecycle and send the same webhooks as layer-1 o
     `Unspent` or `LockedForSpend` on chain, and is refused if the wallet lists it
     `Spent`, `Invalid` or `Burnt`.
   - An output first seen while its invoice is held for a wallet check, or kept open
-    by the settle grace, is decided then too, although it is only recorded once the
-    invoice has been decided. If the gateway restarts in between, it decides the
-    output again from what the wallet then lists.
+    by the settle grace, is decided then too. A refusal is recorded at once, so it
+    stands across a restart of the gateway like any other. An output that would
+    count is only recorded once the invoice has been decided (it came after the
+    invoice's `expires_at`, so it never pays the invoice: it is reported as
+    `payment.late` or `payment.overpaid`). If the gateway restarts in between, it
+    decides that output again from what the wallet then lists: one the merchant's
+    wallet has spent meanwhile is then refused as first seen `Spent`, and no
+    `payment.late` is sent for it.
 - An output the gateway can never record is logged with `NEEDS MANUAL REVIEW` and
   skipped: it does not count towards its invoice, and it does not stop polls
   completing. In practice that is an output whose value, alone or added to what the
@@ -755,7 +760,10 @@ and can be paid again).
   settle grace period. A payment made after the deadline
   does not close a held invoice either (nor one the settle grace period keeps open): it
   is recorded, and reported as late or as an overpayment, only once the invoice has
-  been decided. If the invoice is then expired
+  been decided. A payment the gateway refuses (a layer-1 transaction the wallet
+  reports rejected, or an Ootle output it does not count) is recorded as `rejected`
+  at once instead, which neither pays the invoice nor keeps it open. If the invoice
+  is then expired
   (or cancelled), the payment is recorded in the same step, so `invoice.expired`
   carries any confirmed amount and the closed invoice shows the payment in
   `amount_seen_utari` or `amount_received_utari` from the moment it closes. The one-minute margin, the two-minute

@@ -108,14 +108,20 @@ func (w *Watcher) NewOotlePoller(list ListOotleOutputsFunc) *OotlePoller {
 // been listed before that.
 //
 // decision is what the last poll decided for it (decideOotle), which nothing has
-// recorded yet: the ledger has no row for a held output. The next poll decides
-// against it as if it were the output's ledger row, so that an output is decided
-// when it is first seen whether or not its invoice was holding it, and a refusal
-// made while it was held is never reversed. The watcher remembers the same
-// decision to record it when the invoice closes (Watcher.held), but it forgets it
-// when another payment closes the invoice; the poller keeps it until the output is
-// recorded. Neither survives a restart of the gateway: a held output is decided
-// again from what the wallet then lists.
+// recorded yet: the ledger has no row for a held output. It is never a refusal:
+// recordDecidedTx records a rejected output at once, held or not, so a refusal is
+// in the ledger and survives a restart of the gateway. What is held is an output
+// decided confirmed or seen. The next poll decides against it as if it were the
+// output's ledger row, so that an output is decided when it is first seen whether
+// or not its invoice was holding it: one decided confirmed stays counted if the
+// merchant's wallet then spends it, and one decided seen is refused if it then
+// shows a problem. The watcher remembers the same decision to record it when the
+// invoice closes (Watcher.held), but it forgets it when another payment closes the
+// invoice; the poller keeps it until the output is recorded. Neither survives a
+// restart of the gateway: after one, a held output is decided again from what the
+// wallet then lists, so one decided confirmed that the merchant's wallet has spent
+// since is refused as first seen Spent, and no payment.late is sent for it
+// (docs/DEPLOYMENT.md, "Ootle outputs first seen Spent").
 type heldOutput struct {
 	dated    time.Time
 	decision ledgerDecision
@@ -139,9 +145,10 @@ func (p *OotlePoller) WithResource(resource string) *OotlePoller {
 // (neverRecordable) is the exception: it is logged for manual review and skipped,
 // and does not stop the pass counting. An output first seen after the deadline of
 // an invoice the expiry sweep is holding, or after the expires_at of one the settle
-// grace keeps open for an on-time payment, is not a failure either: it is left for
-// a pass after the invoice has been decided (errHeldForWallet), and keeps the date
-// the pass that first saw it gave it. Nor is an output whose payment ID matches no
+// grace keeps open for an on-time payment, is not a failure either: unless it is
+// refused, which is recorded at once, it is left for a pass after the invoice has
+// been decided (errHeldForWallet), and keeps the date the pass that first saw it
+// gave it (see heldOutput). Nor is an output whose payment ID matches no
 // invoice in this database: it is set aside as the list is read (outputSieve,
 // which looks payment IDs up a batch at a time), and its payment ID is logged once
 // per run of the gateway, together with the others the pass met (unknownPayments).
@@ -279,10 +286,11 @@ func (p *OotlePoller) Poll(ctx context.Context) (int, error) {
 		}
 		if errors.Is(err, errHeldForWallet) {
 			// Late on an invoice expiry is holding, or that the settle grace
-			// keeps open: left (uncached) for a poll after the invoice has
-			// been decided. Not a failure, or the poll that decides it could
-			// never complete. It keeps the date this poll gave it, and what
-			// this poll decided for it; what decideOotle reports is logged once
+			// keeps open, and not refused (a refusal is recorded at once):
+			// left (uncached) for a poll after the invoice has been decided.
+			// Not a failure, or the poll that decides it could never
+			// complete. It keeps the date this poll gave it, and what this
+			// poll decided for it; what decideOotle reports is logged once
 			// that is recorded.
 			held.decision = decision
 			p.heldBack[txID] = held
