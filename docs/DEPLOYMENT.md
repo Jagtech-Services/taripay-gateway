@@ -831,14 +831,19 @@ Native Tari, the default `TARIPAY_OOTLE_RESOURCE_ADDRESS`, has no owner, and nob
 can mint, burn, recall or freeze it (tari-ootle
 `applications/tari_ootle_app_utilities/src/genesis_resources.rs`,
 `get_stealth_tari_resource`), so the `verify` gap does not reach it. Another
-resource's owner can freeze its outputs whatever its rules say, and its rules may let
-others freeze or recall them. Its payments can also be taken back after they were
-counted: an output frozen or recalled after the gateway counted it looks like one the
-merchant spent, so the payment stays counted and nothing is reported, although the
-order may have shipped. The gateway logs a startup warning when
-`TARIPAY_OOTLE_RESOURCE_ADDRESS` is not native Tari. Accept Ootle payments only in a
-resource nobody can freeze or recall, or check each Ootle payment by hand before you
-ship.
+resource's owner can freeze its outputs whatever its rules say, and can burn them if
+it also holds the resource's secret view key; its rules may let others do the same.
+Nobody can recall a payment: recall takes funds out of vaults only, and a payment is
+a stealth output. A payment frozen or burnt after the gateway counted it stays
+counted, although the order may have shipped. The gateway logs it with
+`PAYMENT COUNTED BEFORE THIS CHECK` once the wallet lists it frozen or burnt (see
+[What to watch](#what-to-watch)). A wallet daemon with `indexer_trust` `trust` can
+list a frozen output as `Spent` first, and nothing is logged until it lists it
+frozen: the merchant spending a counted payment is not reported, and the gateway
+cannot tell that `Spent` output from one the merchant spent. The gateway logs a
+startup warning when `TARIPAY_OOTLE_RESOURCE_ADDRESS` is not native Tari. Accept Ootle
+payments only in a resource nobody can freeze or burn, or check each Ootle payment by
+hand before you ship.
 
 #### What payers and you should expect
 
