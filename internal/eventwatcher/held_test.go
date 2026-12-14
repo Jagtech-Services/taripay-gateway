@@ -212,6 +212,49 @@ func TestExpiryGate_HeldTransactionThatCannotBeRecordedDoesNotBlockExpiry(t *tes
 	}
 }
 
+// A late layer-1 payment held for a wallet check as seen, which the next wallet
+// check finds rejected but cannot record: what was held for it is dropped all the
+// same, so a cancel before the next check does not record it as seen and the
+// cancelled invoice shows nothing in flight. The closed-invoice look-back then
+// records the refusal.
+func TestCancel_DoesNotRecordAHeldPaymentWhoseRefusalFailed(t *testing.T) {
+	wallet := newFakeWallet(100)
+	store, w, wantWebhooks := gatedWatcher(t, wallet, 0, 0)
+	ctx := context.Background()
+	inv := heldOverdueInvoice(t, store, w, wallet, "order-held-refusal-failed")
+	late := minedTxn(oneSidedUnconfirmed, 12, 1000, 98)
+	late.Timestamp = uint64(time.Now().Add(-30 * time.Second).Unix())
+	wallet.txns[inv.PaymentID] = []*tari_generated.TransactionInfo{late}
+	w.handleEvent(ctx, inboundEventWithAmount(inv.PaymentID, "One-Sided Unconfirmed", "12", 1000))
+	if held := w.held.list(inv.PaymentID); len(held) != 1 || held[0].txStatus != invoice.StatusSeen {
+		t.Fatalf("held = %+v, want the payment held as seen", held)
+	}
+
+	// The wallet now reports it rejected, and recording that fails.
+	late.Status = tari_generated.TransactionStatus_TRANSACTION_STATUS_REJECTED
+	failNextLedgerInsert(t, store)
+	if _, err := w.Reconcile(ctx, wallet.lookup); err == nil || !strings.Contains(err.Error(), "test: transient ledger failure") {
+		t.Fatalf("Reconcile() error = %v, want the refusal's failure", err)
+	}
+	if held := w.held.list(inv.PaymentID); len(held) != 0 {
+		t.Errorf("held = %+v, want nothing: the refusal supersedes it", held)
+	}
+	if _, err := w.Cancel(ctx, inv.ID); err != nil {
+		t.Fatalf("Cancel() error = %v", err)
+	}
+	if snap := mustSnapshot(t, store, inv); snap.Invoice.Status != invoice.StatusCancelled || snap.AmountSeenUTari != 0 {
+		t.Errorf("after cancel: status %q seen %d, want cancelled / 0: the cancel recorded the payment as seen", snap.Invoice.Status, snap.AmountSeenUTari)
+	}
+
+	if _, err := w.ReconcileClosed(ctx, wallet.lookup, time.Now().Add(-24*time.Hour)); err != nil {
+		t.Fatalf("ReconcileClosed() error = %v", err)
+	}
+	if row := ledgerRowOf(t, store, inv.ID, "12"); row == nil || row.Status != invoice.StatusRejected {
+		t.Errorf("ledger row %+v after the look-back, want rejected", row)
+	}
+	wantWebhooks(EventInvoiceCancelled)
+}
+
 // A transient failure recording a held transaction leaves the invoice for the next
 // sweep, rather than expiring it without the payment.
 func TestExpiryGate_HeldTransactionRecordFailureIsRetried(t *testing.T) {

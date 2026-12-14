@@ -869,3 +869,40 @@ func TestOotlePoll_HeldOutputWhoseRefusalFailsStaysRefused(t *testing.T) {
 		}
 	}
 }
+
+// The same when the poll that refuses the output is the one that closes its
+// invoice: the wallet check has been made, so recording the refusal expires the
+// invoice, and the commit fails. The sweep then expires the invoice without what
+// was held for the output, and the next poll records the refusal on the expired
+// invoice although the output now looks clean.
+func TestOotlePoll_HeldOutputRefusedAsItExpiresItsInvoiceStaysRefused(t *testing.T) {
+	store, w, inv, wallet, p, wantWebhooks := heldOotleSetup(t, "order-refusal-expires-failed")
+	ctx := context.Background()
+	wallet.outputs = []walletd.UTXO{out("utxo-late", 1000, inv.PaymentID, walletd.OutputLockedUnconfirmed, false)}
+	mustPoll(t, p, 0)
+
+	now := time.Now()
+	w.noteOotlePoll(now, now, true) // the wallet check is made
+	failNextLedgerCommit(t, store)
+	wallet.outputs[0].IsFrozen = true
+	if _, err := p.Poll(ctx); err == nil || !strings.Contains(err.Error(), "test: commit failed") {
+		t.Fatalf("Poll() error = %v, want the refusal's commit to fail", err)
+	}
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusPending {
+		t.Fatalf("Status = %q after the failed poll, want pending: its expiry was not committed", got.Status)
+	}
+	mustExpire(t, w, 1)
+	if row := ledgerRowOf(t, store, inv.ID, txID("utxo-late")); row != nil {
+		t.Errorf("ledger row %+v once the invoice expired, want none: the sweep recorded what was held in the refusal's place", row)
+	}
+
+	wallet.outputs[0] = out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)
+	mustPoll(t, p, 1)
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 0 {
+		t.Errorf("Status = %q, received = %d; want expired, 0", got.Status, got.AmountReceivedUTari)
+	}
+	if row := mustLedgerRow(t, store, inv, txID("utxo-late")); row.Status != invoice.StatusRejected {
+		t.Errorf("ledger row %+v, want rejected as the failed poll decided", row)
+	}
+	wantWebhooks(EventInvoiceExpired)
+}
