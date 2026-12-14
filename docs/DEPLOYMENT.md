@@ -1390,8 +1390,12 @@ height yet` until the wallet reports one, each payment ID that matches no invoic
 (see `no invoice found for` below), and each payment first seen after the deadline of
 an invoice held for a wallet check (`is left for a later wallet check`; logged again
 only if its status, amount or date changes, or after a restart of the gateway). A
-payment the gateway refuses is not left for later: it is recorded as `rejected` at
-once. Refused requests to the admin UI and the invoice API are logged at most about
+payment the gateway refuses is recorded as `rejected`, which pays nothing, as soon as
+the gateway has a date for it, rather than left for later: at once for an Ootle output
+or a layer-1 transaction a wallet check finds, while a layer-1 rejection reported by
+a live event waits for the next wallet check, which dates it (logged as
+`it is left for the next wallet check`). Refused requests to the admin UI and the
+invoice API are logged at most about
 once a second, with a count of the refusals in between. Most lines that are not
 limited are tied to a single event rather than a timer: a failed webhook delivery
 attempt (`webhook: ... attempt N failed`; each delivery's retries are spaced from 30

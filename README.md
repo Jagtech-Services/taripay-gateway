@@ -704,12 +704,12 @@ and can be paid again).
   default 60, `0` to disable). The grace period is for on-time payments only: a
   payment made after `expires_at` never counts towards the invoice, however soon it
   confirms. While the grace period keeps the invoice open, such a payment is not
-  recorded on it (it does not show in `amount_seen_utari` or
-  `amount_received_utari`); once the invoice has been decided it is recorded and
-  reported, as `payment.late` if the invoice expires (in the same step, so
-  `invoice.expired` already carries it) or as `payment.overpaid` if an on-time
-  payment confirms it. A time-locked on-time payment (see above) keeps the invoice
-  open for the grace period like any other unconfirmed one.
+  recorded on it unless the gateway refuses it (see below), and it does not show in
+  `amount_seen_utari` or `amount_received_utari`; once the invoice has been decided
+  it is recorded and reported, as `payment.late` if the invoice expires (in the
+  same step, so `invoice.expired` already carries it) or as `payment.overpaid` if an
+  on-time payment confirms it. A time-locked on-time payment (see above) keeps the
+  invoice open for the grace period like any other unconfirmed one.
 - **Expiry waits for the wallet.** An unpaid invoice is only expired once the gateway
   can tell that a payment made before its deadline would have been found. For Ootle
   that is a complete poll of the wallet daemon that counts and started at least two
@@ -765,8 +765,11 @@ and can be paid again).
   carries any confirmed amount and the closed invoice shows the payment in
   `amount_seen_utari` or `amount_received_utari` from the moment it closes. A
   payment the gateway refuses (a layer-1 transaction the wallet reports rejected,
-  or an Ootle output it does not count) is not held: it is recorded as `rejected`
-  at once, which neither pays the invoice nor keeps it open. The one-minute margin, the two-minute
+  or an Ootle output it does not count) is recorded as `rejected` as soon as the
+  gateway has a date for it, which neither pays the invoice nor keeps it open: at
+  once for an Ootle output or a layer-1 transaction found by a wallet check; a
+  layer-1 rejection reported by a live event waits for the next wallet check, within
+  two minutes. The one-minute margin, the two-minute
   settle time, the 20-minute stuck limit, the 10-block catch-up allowance and the
   40-minute health limit are provisional. An invoice that is held keeps its status
   (usually `pending`; it can also be `seen` or `underpaid`) with an `expires_at` in the
