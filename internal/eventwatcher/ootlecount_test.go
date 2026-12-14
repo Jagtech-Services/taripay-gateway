@@ -467,6 +467,15 @@ func heldOotleSetup(t *testing.T, orderRef string) (*invoice.Store, *Watcher, *i
 	return store, w, inv, wallet, w.NewOotlePoller(wallet.list), wantWebhooks
 }
 
+// restartedOotle is the gateway of heldOotleSetup after a restart: a fresh watcher
+// and poller, with nothing held in memory, and the stores kept.
+func restartedOotle(store *invoice.Store, list ListOotleOutputsFunc) (*Watcher, *OotlePoller) {
+	w := NewWatcher(store, webhook.NewStore(store.Pool()), &spySender{}, testCallbackURL, nil).
+		WithExpiryGate(nil, DefaultWalletCheckMargin, 0, 0).
+		WithOotleListLag(DefaultOotleListLag)
+	return w, w.NewOotlePoller(list)
+}
+
 // heldRefusals are the refusals the held-output tests make: an output the wallet
 // marks Invalid, and a frozen one. Either can look clean later: an Invalid output
 // the wallet validates again, a frozen one once it is unfrozen.
@@ -531,39 +540,54 @@ func TestOotlePoll_HeldRefusedOutputStaysRefused(t *testing.T) {
 // A refusal made while its invoice held the output survives a restart of the
 // gateway before the invoice is decided: the restarted gateway (nothing held in
 // memory) finds it in the ledger and keeps it although the output now looks
-// clean, the expiry counts nothing, and no payment.late goes out.
+// clean, the expiry counts nothing, and no payment.late goes out. The same for an
+// output first held back as seen and refused by a later poll: nothing is held
+// for it once it is refused.
 func TestOotlePoll_HeldRefusalSurvivesARestart(t *testing.T) {
 	for _, tc := range heldRefusals {
-		t.Run(tc.name, func(t *testing.T) {
-			store, _, inv, wallet, p, wantWebhooks := heldOotleSetup(t, "order-held-refusal-restart-"+tc.name)
-			o := out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)
-			tc.edit(&o)
-			wallet.outputs = []walletd.UTXO{o}
-			mustPoll(t, p, 1)
+		for _, heldFirst := range []bool{false, true} {
+			name, ref := tc.name, "order-held-refusal-restart-"+tc.name
+			if heldFirst {
+				name, ref = name+", held as seen first", ref+"-held-first"
+			}
+			t.Run(name, func(t *testing.T) {
+				store, w, inv, wallet, p, wantWebhooks := heldOotleSetup(t, ref)
+				o := out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)
+				if heldFirst {
+					o = out("utxo-late", 1000, inv.PaymentID, walletd.OutputLockedUnconfirmed, false)
+					wallet.outputs = []walletd.UTXO{o}
+					mustPoll(t, p, 0)
+					if got := p.heldBack[txID("utxo-late")].decision.txStatus; got != invoice.StatusSeen {
+						t.Fatalf("held back as %q, want seen", got)
+					}
+				}
+				tc.edit(&o)
+				wallet.outputs = []walletd.UTXO{o}
+				mustPoll(t, p, 1)
+				if len(p.heldBack) != 0 || len(w.held.list(inv.PaymentID)) != 0 {
+					t.Errorf("heldBack = %v, held = %v; want nothing held once the output is refused", p.heldBack, w.held.list(inv.PaymentID))
+				}
 
-			// The restart: a fresh watcher and poller, the stores kept.
-			w2 := NewWatcher(store, webhook.NewStore(store.Pool()), &spySender{}, testCallbackURL, nil).
-				WithExpiryGate(nil, DefaultWalletCheckMargin, 0, 0).
-				WithOotleListLag(DefaultOotleListLag)
-			p2 := w2.NewOotlePoller(wallet.list)
-			wallet.outputs[0] = out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)
-			logs := captureLog(t)
-			mustPoll(t, p2, 1)
-			answeredFor(p2, DefaultOotleListLag)
-			mustPoll(t, p2, 0) // counts, and releases the invoice
-			mustExpire(t, w2, 1)
+				w2, p2 := restartedOotle(store, wallet.list)
+				wallet.outputs[0] = out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)
+				logs := captureLog(t)
+				mustPoll(t, p2, 1)
+				answeredFor(p2, DefaultOotleListLag)
+				mustPoll(t, p2, 0) // counts, and releases the invoice
+				mustExpire(t, w2, 1)
 
-			if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 0 {
-				t.Errorf("Status = %q, received = %d; want expired, 0", got.Status, got.AmountReceivedUTari)
-			}
-			if row := mustLedgerRow(t, store, inv, txID("utxo-late")); row.Status != invoice.StatusRejected {
-				t.Errorf("ledger row %+v, want rejected", row)
-			}
-			if !strings.Contains(logs.String(), "that the gateway refused when it first saw it") {
-				t.Errorf("the restarted gateway did not report the refusal:\n%s", logs.String())
-			}
-			wantWebhooks(EventInvoiceExpired)
-		})
+				if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 0 {
+					t.Errorf("Status = %q, received = %d; want expired, 0", got.Status, got.AmountReceivedUTari)
+				}
+				if row := mustLedgerRow(t, store, inv, txID("utxo-late")); row.Status != invoice.StatusRejected {
+					t.Errorf("ledger row %+v, want rejected", row)
+				}
+				if !strings.Contains(logs.String(), "that the gateway refused when it first saw it") {
+					t.Errorf("the restarted gateway did not report the refusal:\n%s", logs.String())
+				}
+				wantWebhooks(EventInvoiceExpired)
+			})
+		}
 	}
 }
 
@@ -586,6 +610,39 @@ func TestOotlePoll_HeldCountedOutputMovedStaysCounted(t *testing.T) {
 		t.Errorf("ledger row %+v, want confirmed as first seen", row)
 	}
 	wantWebhooks(EventInvoiceExpired, EventPaymentLate)
+}
+
+// The same output moved before the invoice is decided, with a restart of the
+// gateway after the move: what was decided for it was never recorded, so the
+// restarted gateway first sees it Spent and refuses it, the invoice expires unpaid,
+// and no payment.late goes out (docs/DEPLOYMENT.md, "Ootle outputs first seen
+// Spent").
+func TestOotlePoll_HeldCountedOutputMovedBeforeARestartIsRefused(t *testing.T) {
+	store, _, inv, wallet, p, wantWebhooks := heldOotleSetup(t, "order-held-moved-restart")
+	wallet.outputs = []walletd.UTXO{out("utxo-late", 1000, inv.PaymentID, walletd.OutputUnspent, true)}
+	mustPoll(t, p, 0)
+	if got := p.heldBack[txID("utxo-late")].decision.txStatus; got != invoice.StatusConfirmed {
+		t.Fatalf("held back as %q, want confirmed", got)
+	}
+	wallet.outputs[0].Status = walletd.OutputSpent
+
+	w2, p2 := restartedOotle(store, wallet.list)
+	logs := captureLog(t)
+	mustPoll(t, p2, 1)
+	if row := mustLedgerRow(t, store, inv, txID("utxo-late")); row.Status != invoice.StatusRejected {
+		t.Fatalf("ledger row %+v, want rejected as first seen Spent", row)
+	}
+	if !strings.Contains(logs.String(), "before the gateway saw it Unspent on chain") {
+		t.Errorf("the refusal was not reported as first seen Spent:\n%s", logs.String())
+	}
+	answeredFor(p2, DefaultOotleListLag)
+	mustPoll(t, p2, 0) // counts, and releases the invoice
+	mustExpire(t, w2, 1)
+
+	if got := mustInvoice(t, store, inv.ID); got.Status != invoice.StatusExpired || got.AmountReceivedUTari != 0 {
+		t.Errorf("Status = %q, received = %d; want expired, 0", got.Status, got.AmountReceivedUTari)
+	}
+	wantWebhooks(EventInvoiceExpired)
 }
 
 // A late output refused while the settle grace keeps its invoice open is recorded
